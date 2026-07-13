@@ -1,0 +1,18 @@
+{
+  "name": "hallan-picking-backend",
+  "version": "1.0.0",
+  "description": "Backend API for Hallan Picking Sheets - connects directly to Oracle Autonomous DB",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.19.2",
+    "cors": "^2.8.5",
+    "oracledb": "^6.5.1",
+    "adm-zip": "^0.5.14"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
