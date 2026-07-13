@@ -72,23 +72,83 @@ function lower(rows) {
 }
 
 /* ---------------------------------------------------------
-   ROUTES
+   Lenient search helpers: split into words, match any order,
+   tolerate small spelling differences (e.g. "masoori" vs "masroori")
    --------------------------------------------------------- */
+function levenshtein(a, b) {
+  const m = a.length, n = b.length;
+  const dp = Array.from({ length: m + 1 }, (_, i) => [i, ...Array(n).fill(0)]);
+  for (let j = 0; j <= n; j++) dp[0][j] = j;
+  for (let i = 1; i <= m; i++) {
+    for (let j = 1; j <= n; j++) {
+      dp[i][j] = a[i - 1] === b[j - 1]
+        ? dp[i - 1][j - 1]
+        : 1 + Math.min(dp[i - 1][j - 1], dp[i - 1][j], dp[i][j - 1]);
+    }
+  }
+  return dp[m][n];
+}
+
+function wordFuzzyMatches(queryWord, nameWords) {
+  // exact substring match (fast path) or small edit-distance match against any word in the name
+  const qLower = queryWord.toLowerCase();
+  const maxEdits = qLower.length <= 3 ? 0 : qLower.length <= 6 ? 1 : 2;
+  for (const nw of nameWords) {
+    if (nw.includes(qLower) || qLower.includes(nw)) return true;
+    if (levenshtein(qLower, nw) <= maxEdits) return true;
+  }
+  return false;
+}
+
+function scoreMatch(query, name) {
+  const queryWords = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const nameWords = name.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  let totalDistance = 0;
+  for (const qw of queryWords) {
+    if (!wordFuzzyMatches(qw, nameWords)) return null; // every query word must match something
+    // accumulate best-case distance for ranking purposes
+    let best = Infinity;
+    for (const nw of nameWords) best = Math.min(best, levenshtein(qw, nw));
+    totalDistance += best;
+  }
+  return totalDistance;
+}
+
+
 
 app.get('/health', (req, res) => res.json({ status: 'ok' }));
 
-// ---- Stock search (autocomplete) ----
+// ---- Stock search (autocomplete) — lenient: matches words in any order, tolerates small typos ----
 app.get('/api/stock/search', async (req, res) => {
-  const q = req.query.q || '';
+  const q = (req.query.q || '').trim();
+  if (!q) return res.json({ items: [] });
   try {
+    // Pull a broad candidate set using an OR of each word (fast, uses the DB),
+    // then rank/filter precisely in JS with fuzzy word matching.
+    const words = q.toLowerCase().split(/\s+/).filter(Boolean);
+    const binds = {};
+    const orClauses = words.map((w, i) => {
+      binds['w' + i] = w;
+      return `UPPER(NAME) LIKE '%' || UPPER(:w${i}) || '%'`;
+    }).join(' OR ');
+
     const result = await withConnection(conn => conn.execute(
       `SELECT NAME, QUANTITY, REORDERLEVEL, MAXSTOCKLEVEL, DEPTID
        FROM VESTOCK
-       WHERE UPPER(NAME) LIKE '%' || UPPER(:q) || '%'
-       FETCH FIRST 25 ROWS ONLY`,
-      { q }
+       WHERE ${orClauses}
+       FETCH FIRST 300 ROWS ONLY`,
+      binds
     ));
-    res.json({ items: lower(result.rows) });
+
+    const candidates = lower(result.rows);
+    const scored = candidates
+      .map(row => ({ row, score: scoreMatch(q, row.name) }))
+      .filter(x => x.score !== null)
+      .sort((a, b) => a.score - b.score)
+      .slice(0, 25)
+      .map(x => x.row);
+
+    res.json({ items: scored });
   } catch (e) {
     console.error(e);
     res.status(500).json({ error: e.message });
