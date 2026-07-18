@@ -123,20 +123,28 @@ app.get('/api/stock/search', async (req, res) => {
   const q = (req.query.q || '').trim();
   if (!q) return res.json({ items: [] });
   try {
-    // Pull a broad candidate set using an OR of each word (fast, uses the DB),
-    // then rank/filter precisely in JS with fuzzy word matching.
+    // Pull a broad candidate set, ranked by how many query words each row matches,
+    // so common words (like "10kg" or "atta") don't crowd out the actual target
+    // before our precise fuzzy-matching step gets to see it.
     const words = q.toLowerCase().split(/\s+/).filter(Boolean);
     const binds = {};
-    const orClauses = words.map((w, i) => {
+    const matchExprs = words.map((w, i) => {
       binds['w' + i] = w;
-      return `UPPER(NAME) LIKE '%' || UPPER(:w${i}) || '%'`;
-    }).join(' OR ');
+      return `CASE WHEN UPPER(NAME) LIKE '%' || UPPER(:w${i}) || '%' THEN 1 ELSE 0 END`;
+    });
+    const orClauses = words.map((w, i) => `UPPER(NAME) LIKE '%' || UPPER(:w${i}) || '%'`).join(' OR ');
+    const matchCountExpr = matchExprs.join(' + ');
 
     const result = await withConnection(conn => conn.execute(
       `SELECT NAME, QUANTITY, REORDERLEVEL, MAXSTOCKLEVEL, DEPTID
-       FROM VESTOCK
-       WHERE ${orClauses}
-       FETCH FIRST 300 ROWS ONLY`,
+       FROM (
+         SELECT NAME, QUANTITY, REORDERLEVEL, MAXSTOCKLEVEL, DEPTID,
+                (${matchCountExpr}) AS MATCH_COUNT
+         FROM VESTOCK
+         WHERE ${orClauses}
+       )
+       ORDER BY MATCH_COUNT DESC
+       FETCH FIRST 500 ROWS ONLY`,
       binds
     ));
 
