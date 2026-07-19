@@ -187,7 +187,7 @@ app.get('/api/stock/barcode/:code', async (req, res) => {
   try {
     const result = await withConnection(conn => conn.execute(
       `SELECT s.STOCKID, s.NAME, s.QUANTITY, s.REORDERLEVEL, s.MAXSTOCKLEVEL, s.DEPTID, b.BARCODE
-       FROM VEBARCODE b
+       FROM VEBARCODES b
        JOIN VESTOCK s ON s.STOCKID = b.STOCKID
        WHERE b.BARCODE = :code`,
       { code }
