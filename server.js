@@ -1,21 +1,22 @@
+
 const express = require('express');
 const cors = require('cors');
 const oracledb = require('oracledb');
 const fs = require('fs');
 const path = require('path');
 const AdmZip = require('adm-zip');
-
+ 
 const app = express();
 app.use(cors());
 app.use(express.json());
-
+ 
 const PORT = process.env.PORT || 3000;
-
+ 
 /* ---------------------------------------------------------
    STEP 1: Unpack the wallet (sent as base64 env var) to disk
    --------------------------------------------------------- */
 const WALLET_DIR = path.join('/tmp', 'wallet');
-
+ 
 function setupWallet() {
   if (fs.existsSync(WALLET_DIR)) return; // already unpacked (warm instance)
   const b64 = process.env.WALLET_ZIP_BASE64;
@@ -31,7 +32,7 @@ function setupWallet() {
   console.log('Wallet unpacked to', WALLET_DIR);
 }
 setupWallet();
-
+ 
 /* ---------------------------------------------------------
    STEP 2: Create a connection pool at startup
    --------------------------------------------------------- */
@@ -50,9 +51,9 @@ async function initPool() {
   });
   console.log('Oracle connection pool created');
 }
-
+ 
 oracledb.outFormat = oracledb.OUT_FORMAT_OBJECT;
-
+ 
 async function withConnection(fn) {
   const conn = await pool.getConnection();
   try {
@@ -61,7 +62,7 @@ async function withConnection(fn) {
     await conn.close();
   }
 }
-
+ 
 function lower(rows) {
   // convert column names to lowercase to match frontend expectations
   return rows.map(r => {
@@ -70,7 +71,7 @@ function lower(rows) {
     return out;
   });
 }
-
+ 
 /* ---------------------------------------------------------
    Lenient search helpers: split into words, match any order,
    tolerate small spelling differences (e.g. "masoori" vs "masroori")
@@ -88,7 +89,7 @@ function levenshtein(a, b) {
   }
   return dp[m][n];
 }
-
+ 
 function wordFuzzyMatches(queryWord, nameWords) {
   // exact substring match (fast path) or small edit-distance match against any word in the name
   const qLower = queryWord.toLowerCase();
@@ -99,7 +100,7 @@ function wordFuzzyMatches(queryWord, nameWords) {
   }
   return false;
 }
-
+ 
 function scoreMatch(query, name) {
   const queryWords = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const nameWords = name.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
@@ -113,11 +114,11 @@ function scoreMatch(query, name) {
   }
   return totalDistance;
 }
-
-
-
+ 
+ 
+ 
 app.get('/health', (req, res) => res.json({ status: 'ok' }));
-
+ 
 // ---- Stock search (autocomplete) — lenient: matches words in any order, tolerates small typos ----
 app.get('/api/stock/search', async (req, res) => {
   const q = (req.query.q || '').trim();
@@ -134,7 +135,7 @@ app.get('/api/stock/search', async (req, res) => {
     });
     const orClauses = words.map((w, i) => `UPPER(NAME) LIKE '%' || UPPER(:w${i}) || '%'`).join(' OR ');
     const matchCountExpr = matchExprs.join(' + ');
-
+ 
     const result = await withConnection(conn => conn.execute(
       `SELECT NAME, QUANTITY, REORDERLEVEL, MAXSTOCKLEVEL, DEPTID
        FROM (
@@ -147,7 +148,7 @@ app.get('/api/stock/search', async (req, res) => {
        FETCH FIRST 500 ROWS ONLY`,
       binds
     ));
-
+ 
     const candidates = lower(result.rows);
     const scored = candidates
       .map(row => ({ row, score: scoreMatch(q, row.name) }))
@@ -155,14 +156,14 @@ app.get('/api/stock/search', async (req, res) => {
       .sort((a, b) => a.score - b.score)
       .slice(0, 25)
       .map(x => x.row);
-
+ 
     res.json({ items: scored });
   } catch (e) {
     console.error(e);
     res.status(500).json({ error: e.message });
   }
 });
-
+ 
 // ---- Single item live stock ----
 app.get('/api/stock/item', async (req, res) => {
   const name = req.query.name || '';
@@ -177,7 +178,28 @@ app.get('/api/stock/item', async (req, res) => {
     res.status(500).json({ error: e.message });
   }
 });
-
+ 
+// ---- Barcode lookup: barcode -> stock item ----
+// Requires a VEBARCODE table (BARCODE, STOCKID) synced from Firebird. See test_oracle.py.
+app.get('/api/stock/barcode/:code', async (req, res) => {
+  const code = (req.params.code || '').trim();
+  if (!code) return res.json({ item: null });
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT s.STOCKID, s.NAME, s.QUANTITY, s.REORDERLEVEL, s.MAXSTOCKLEVEL, s.DEPTID, b.BARCODE
+       FROM VEBARCODE b
+       JOIN VESTOCK s ON s.STOCKID = b.STOCKID
+       WHERE b.BARCODE = :code`,
+      { code }
+    ));
+    const rows = lower(result.rows);
+    res.json({ item: rows[0] || null });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+ 
 // ---- Categories: list ----
 app.get('/api/categories', async (req, res) => {
   try {
@@ -191,7 +213,7 @@ app.get('/api/categories', async (req, res) => {
     res.status(500).json({ error: e.message });
   }
 });
-
+ 
 // ---- Categories: create ----
 app.post('/api/categories', async (req, res) => {
   const { category_name, list_type } = req.body;
@@ -213,7 +235,7 @@ app.post('/api/categories', async (req, res) => {
     res.status(500).json({ error: e.message });
   }
 });
-
+ 
 // ---- Items: list ----
 app.get('/api/items', async (req, res) => {
   try {
@@ -230,7 +252,7 @@ app.get('/api/items', async (req, res) => {
     res.status(500).json({ error: e.message });
   }
 });
-
+ 
 // ---- Items: add ----
 app.post('/api/items', async (req, res) => {
   const { category_id, item_name, qty_required } = req.body;
@@ -253,7 +275,7 @@ app.post('/api/items', async (req, res) => {
     res.status(500).json({ error: e.message });
   }
 });
-
+ 
 // ---- Items: update quantity ----
 app.put('/api/items/:id', async (req, res) => {
   const { id } = req.params;
@@ -270,7 +292,7 @@ app.put('/api/items/:id', async (req, res) => {
     res.status(500).json({ error: e.message });
   }
 });
-
+ 
 // ---- Items: delete ----
 app.delete('/api/items/:id', async (req, res) => {
   const { id } = req.params;
@@ -286,7 +308,184 @@ app.delete('/api/items/:id', async (req, res) => {
     res.status(500).json({ error: e.message });
   }
 });
-
+ 
+/* ---------------------------------------------------------
+   RETAIL LISTS (Making List + Picking List workflow)
+   Requires RETAIL_LISTS and RETAIL_LIST_ITEMS tables — see retail_schema.sql
+   --------------------------------------------------------- */
+ 
+// ---- Lists: list all (with item + picked counts) ----
+app.get('/api/retail/lists', async (req, res) => {
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT l.LIST_ID, l.LIST_NAME, l.STATUS, l.STARTED_AT, l.FINALIZED_AT, l.PICK_STARTED_AT, l.CLOSED_AT,
+              (SELECT COUNT(*) FROM RETAIL_LIST_ITEMS i WHERE i.LIST_ID = l.LIST_ID) AS ITEM_COUNT,
+              (SELECT COUNT(*) FROM RETAIL_LIST_ITEMS i WHERE i.LIST_ID = l.LIST_ID AND i.PICKED = 1) AS PICKED_COUNT
+       FROM RETAIL_LISTS l
+       ORDER BY l.STARTED_AT DESC`
+    ));
+    res.json({ items: lower(result.rows) });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+ 
+// ---- Lists: create ----
+app.post('/api/retail/lists', async (req, res) => {
+  const { list_name } = req.body;
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `INSERT INTO RETAIL_LISTS (LIST_NAME) VALUES (:list_name)
+       RETURNING LIST_ID INTO :new_id`,
+      {
+        list_name: (list_name && list_name.trim()) || 'Untitled List',
+        new_id: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT }
+      },
+      { autoCommit: true }
+    ));
+    res.json({ new_id: result.outBinds.new_id[0] });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+ 
+// ---- Lists: get one, with its items ----
+app.get('/api/retail/lists/:id', async (req, res) => {
+  const { id } = req.params;
+  try {
+    const listRes = await withConnection(conn => conn.execute(
+      `SELECT LIST_ID, LIST_NAME, STATUS, STARTED_AT, FINALIZED_AT, PICK_STARTED_AT, CLOSED_AT
+       FROM RETAIL_LISTS WHERE LIST_ID = :id`, { id }
+    ));
+    const itemsRes = await withConnection(conn => conn.execute(
+      `SELECT ITEM_ROW_ID, LIST_ID, ITEM_NAME, STOCKID, BARCODE, QTY_ADDED, PICKED, ADDED_AT
+       FROM RETAIL_LIST_ITEMS WHERE LIST_ID = :id ORDER BY ADDED_AT`, { id }
+    ));
+    res.json({ list: lower(listRes.rows)[0] || null, items: lower(itemsRes.rows) });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+ 
+// ---- List items: add from a barcode scan — merges into an existing row if already on the list ----
+app.post('/api/retail/lists/:id/items', async (req, res) => {
+  const { id } = req.params;
+  const { item_name, stockid, barcode, qty_added } = req.body;
+  const qty = qty_added || 1;
+  try {
+    await withConnection(async conn => {
+      const existing = await conn.execute(
+        `SELECT ITEM_ROW_ID, QTY_ADDED FROM RETAIL_LIST_ITEMS
+         WHERE LIST_ID = :id AND (BARCODE = :barcode OR ITEM_NAME = :item_name)`,
+        { id, barcode: barcode || null, item_name }
+      );
+      const rows = lower(existing.rows);
+      if (rows.length > 0) {
+        await conn.execute(
+          `UPDATE RETAIL_LIST_ITEMS SET QTY_ADDED = :qty WHERE ITEM_ROW_ID = :rowId`,
+          { qty: rows[0].qty_added + qty, rowId: rows[0].item_row_id },
+          { autoCommit: true }
+        );
+      } else {
+        await conn.execute(
+          `INSERT INTO RETAIL_LIST_ITEMS (LIST_ID, ITEM_NAME, STOCKID, BARCODE, QTY_ADDED)
+           VALUES (:id, :item_name, :stockid, :barcode, :qty)`,
+          { id, item_name, stockid: stockid || null, barcode: barcode || null, qty },
+          { autoCommit: true }
+        );
+      }
+    });
+    res.json({ ok: true });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+ 
+// ---- List items: update qty and/or picked flag ----
+app.put('/api/retail/lists/:id/items/:itemId', async (req, res) => {
+  const { itemId } = req.params;
+  const { qty_added, picked } = req.body;
+  const sets = [];
+  const binds = { itemId };
+  if (qty_added !== undefined) { sets.push('QTY_ADDED = :qty_added'); binds.qty_added = qty_added; }
+  if (picked !== undefined) { sets.push('PICKED = :picked'); binds.picked = picked ? 1 : 0; }
+  if (sets.length === 0) return res.json({ ok: true });
+  try {
+    await withConnection(conn => conn.execute(
+      `UPDATE RETAIL_LIST_ITEMS SET ${sets.join(', ')} WHERE ITEM_ROW_ID = :itemId`,
+      binds, { autoCommit: true }
+    ));
+    res.json({ ok: true });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+ 
+// ---- List items: delete ----
+app.delete('/api/retail/lists/:id/items/:itemId', async (req, res) => {
+  const { itemId } = req.params;
+  try {
+    await withConnection(conn => conn.execute(
+      `DELETE FROM RETAIL_LIST_ITEMS WHERE ITEM_ROW_ID = :itemId`,
+      { itemId }, { autoCommit: true }
+    ));
+    res.json({ ok: true });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+ 
+// ---- Lists: finalize (Making List done -> ready for Picking List) ----
+app.post('/api/retail/lists/:id/finalize', async (req, res) => {
+  const { id } = req.params;
+  try {
+    await withConnection(conn => conn.execute(
+      `UPDATE RETAIL_LISTS SET STATUS = 'FINALIZED', FINALIZED_AT = SYSTIMESTAMP WHERE LIST_ID = :id`,
+      { id }, { autoCommit: true }
+    ));
+    res.json({ ok: true });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+ 
+// ---- Lists: mark picking as started (sets the picking timer's zero point, once) ----
+app.post('/api/retail/lists/:id/start-picking', async (req, res) => {
+  const { id } = req.params;
+  try {
+    await withConnection(conn => conn.execute(
+      `UPDATE RETAIL_LISTS SET PICK_STARTED_AT = COALESCE(PICK_STARTED_AT, SYSTIMESTAMP) WHERE LIST_ID = :id`,
+      { id }, { autoCommit: true }
+    ));
+    res.json({ ok: true });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+ 
+// ---- Lists: close (end of the making session, or end of picking) ----
+app.post('/api/retail/lists/:id/close', async (req, res) => {
+  const { id } = req.params;
+  try {
+    await withConnection(conn => conn.execute(
+      `UPDATE RETAIL_LISTS SET STATUS = 'CLOSED', CLOSED_AT = SYSTIMESTAMP WHERE LIST_ID = :id`,
+      { id }, { autoCommit: true }
+    ));
+    res.json({ ok: true });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+ 
 /* ---------------------------------------------------------
    STARTUP
    --------------------------------------------------------- */
@@ -298,3 +497,4 @@ initPool()
     console.error('Failed to create Oracle pool:', err);
     process.exit(1);
   });
+ 
