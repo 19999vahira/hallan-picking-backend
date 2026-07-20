@@ -1,4 +1,3 @@
-
 const express = require('express');
 const cors = require('cors');
 const oracledb = require('oracledb');
@@ -312,15 +311,26 @@ app.delete('/api/items/:id', async (req, res) => {
 /* ---------------------------------------------------------
    RETAIL LISTS (Making List + Picking List workflow)
    Requires RETAIL_LISTS and RETAIL_LIST_ITEMS tables — see retail_schema.sql
+   RETAIL_LIST_ITEMS now also needs a QTY_PICKED column — see the
+   ALTER TABLE statement noted above this file.
    --------------------------------------------------------- */
  
-// ---- Lists: list all (with item + picked counts) ----
+// ---- Lists: list all (with item + fully-picked counts) ----
 app.get('/api/retail/lists', async (req, res) => {
   try {
     const result = await withConnection(conn => conn.execute(
-      `SELECT l.LIST_ID, l.LIST_NAME, l.STATUS, l.STARTED_AT, l.FINALIZED_AT, l.PICK_STARTED_AT, l.CLOSED_AT,
+      `SELECT l.LIST_ID, l.LIST_NAME, l.STATUS, l.CREATED_BY, l.PICKED_BY,
+              l.STARTED_AT, l.FINALIZED_AT, l.PICK_STARTED_AT, l.CLOSED_AT,
+              NVL(l.MAKING_SECONDS, 0) AS MAKING_SECONDS,
+              NVL(l.PICKING_SECONDS, 0) AS PICKING_SECONDS,
               (SELECT COUNT(*) FROM RETAIL_LIST_ITEMS i WHERE i.LIST_ID = l.LIST_ID) AS ITEM_COUNT,
-              (SELECT COUNT(*) FROM RETAIL_LIST_ITEMS i WHERE i.LIST_ID = l.LIST_ID AND i.PICKED = 1) AS PICKED_COUNT
+              (SELECT COUNT(*) FROM RETAIL_LIST_ITEMS i
+                 WHERE i.LIST_ID = l.LIST_ID
+                   AND NVL(i.QTY_PICKED, 0) >= i.QTY_ADDED) AS PICKED_COUNT,
+              (SELECT COUNT(*) FROM RETAIL_LIST_ITEMS i
+                 WHERE i.LIST_ID = l.LIST_ID
+                   AND NVL(i.QTY_PICKED, 0) > 0
+                   AND NVL(i.QTY_PICKED, 0) < i.QTY_ADDED) AS PARTIAL_COUNT
        FROM RETAIL_LISTS l
        ORDER BY l.STARTED_AT DESC`
     ));
@@ -333,13 +343,14 @@ app.get('/api/retail/lists', async (req, res) => {
  
 // ---- Lists: create ----
 app.post('/api/retail/lists', async (req, res) => {
-  const { list_name } = req.body;
+  const { list_name, created_by } = req.body;
   try {
     const result = await withConnection(conn => conn.execute(
-      `INSERT INTO RETAIL_LISTS (LIST_NAME) VALUES (:list_name)
+      `INSERT INTO RETAIL_LISTS (LIST_NAME, CREATED_BY) VALUES (:list_name, :created_by)
        RETURNING LIST_ID INTO :new_id`,
       {
         list_name: (list_name && list_name.trim()) || 'Untitled List',
+        created_by: (created_by && created_by.trim()) || null,
         new_id: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT }
       },
       { autoCommit: true }
@@ -351,16 +362,20 @@ app.post('/api/retail/lists', async (req, res) => {
   }
 });
  
-// ---- Lists: get one, with its items ----
+// ---- Lists: get one, with its items (now including QTY_PICKED) ----
 app.get('/api/retail/lists/:id', async (req, res) => {
   const { id } = req.params;
   try {
     const listRes = await withConnection(conn => conn.execute(
-      `SELECT LIST_ID, LIST_NAME, STATUS, STARTED_AT, FINALIZED_AT, PICK_STARTED_AT, CLOSED_AT
+      `SELECT LIST_ID, LIST_NAME, STATUS, CREATED_BY, PICKED_BY,
+              STARTED_AT, FINALIZED_AT, PICK_STARTED_AT, CLOSED_AT,
+              NVL(MAKING_SECONDS, 0) AS MAKING_SECONDS,
+              NVL(PICKING_SECONDS, 0) AS PICKING_SECONDS
        FROM RETAIL_LISTS WHERE LIST_ID = :id`, { id }
     ));
     const itemsRes = await withConnection(conn => conn.execute(
-      `SELECT ITEM_ROW_ID, LIST_ID, ITEM_NAME, STOCKID, BARCODE, QTY_ADDED, PICKED, ADDED_AT
+      `SELECT ITEM_ROW_ID, LIST_ID, ITEM_NAME, STOCKID, BARCODE, QTY_ADDED,
+              NVL(QTY_PICKED, 0) AS QTY_PICKED, PICKED, ADDED_AT
        FROM RETAIL_LIST_ITEMS WHERE LIST_ID = :id ORDER BY ADDED_AT`, { id }
     ));
     res.json({ list: lower(listRes.rows)[0] || null, items: lower(itemsRes.rows) });
@@ -391,8 +406,8 @@ app.post('/api/retail/lists/:id/items', async (req, res) => {
         );
       } else {
         await conn.execute(
-          `INSERT INTO RETAIL_LIST_ITEMS (LIST_ID, ITEM_NAME, STOCKID, BARCODE, QTY_ADDED)
-           VALUES (:id, :item_name, :stockid, :barcode, :qty)`,
+          `INSERT INTO RETAIL_LIST_ITEMS (LIST_ID, ITEM_NAME, STOCKID, BARCODE, QTY_ADDED, QTY_PICKED)
+           VALUES (:id, :item_name, :stockid, :barcode, :qty, 0)`,
           { id, item_name, stockid: stockid || null, barcode: barcode || null, qty },
           { autoCommit: true }
         );
@@ -405,13 +420,14 @@ app.post('/api/retail/lists/:id/items', async (req, res) => {
   }
 });
  
-// ---- List items: update qty and/or picked flag ----
+// ---- List items: update qty added, qty picked (partial pick), and/or picked flag ----
 app.put('/api/retail/lists/:id/items/:itemId', async (req, res) => {
   const { itemId } = req.params;
-  const { qty_added, picked } = req.body;
+  const { qty_added, qty_picked, picked } = req.body;
   const sets = [];
   const binds = { itemId };
   if (qty_added !== undefined) { sets.push('QTY_ADDED = :qty_added'); binds.qty_added = qty_added; }
+  if (qty_picked !== undefined) { sets.push('QTY_PICKED = :qty_picked'); binds.qty_picked = qty_picked; }
   if (picked !== undefined) { sets.push('PICKED = :picked'); binds.picked = picked ? 1 : 0; }
   if (sets.length === 0) return res.json({ ok: true });
   try {
@@ -456,15 +472,63 @@ app.post('/api/retail/lists/:id/finalize', async (req, res) => {
   }
 });
  
-// ---- Lists: mark picking as started (sets the picking timer's zero point, once) ----
-app.post('/api/retail/lists/:id/start-picking', async (req, res) => {
+// ---- Lists: reopen a finalized list back into Making List (undo an accidental finalize) ----
+app.post('/api/retail/lists/:id/reopen', async (req, res) => {
   const { id } = req.params;
   try {
     await withConnection(conn => conn.execute(
-      `UPDATE RETAIL_LISTS SET PICK_STARTED_AT = COALESCE(PICK_STARTED_AT, SYSTIMESTAMP) WHERE LIST_ID = :id`,
+      `UPDATE RETAIL_LISTS SET STATUS = 'OPEN', FINALIZED_AT = NULL
+       WHERE LIST_ID = :id AND STATUS = 'FINALIZED'`,
       { id }, { autoCommit: true }
     ));
     res.json({ ok: true });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+ 
+// ---- Lists: mark picking as started (sets the picking timer's zero point, once) and note who's picking ----
+app.post('/api/retail/lists/:id/start-picking', async (req, res) => {
+  const { id } = req.params;
+  const { picked_by } = req.body || {};
+  try {
+    await withConnection(conn => conn.execute(
+      `UPDATE RETAIL_LISTS
+       SET PICK_STARTED_AT = COALESCE(PICK_STARTED_AT, SYSTIMESTAMP),
+           PICKED_BY = COALESCE(:picked_by, PICKED_BY)
+       WHERE LIST_ID = :id`,
+      { id, picked_by: (picked_by && picked_by.trim()) || null },
+      { autoCommit: true }
+    ));
+    res.json({ ok: true });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+ 
+// ---- Lists: add elapsed *active* seconds to making or picking time ----
+// The frontend calls this every ~20s while a list is actually open on screen (and flushes on
+// close/hide/tab-away), so MAKING_SECONDS / PICKING_SECONDS reflect real working time, not
+// wall-clock time since the list was first created.
+app.post('/api/retail/lists/:id/track-time', async (req, res) => {
+  const { id } = req.params;
+  const { phase, seconds } = req.body || {};
+  const secs = Math.max(0, Math.min(3600, Math.floor(Number(seconds) || 0))); // sanity cap per call
+  if (secs <= 0 || (phase !== 'making' && phase !== 'picking')) {
+    return res.json({ ok: true, skipped: true });
+  }
+  const col = phase === 'making' ? 'MAKING_SECONDS' : 'PICKING_SECONDS';
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `UPDATE RETAIL_LISTS SET ${col} = NVL(${col}, 0) + :secs WHERE LIST_ID = :id
+       RETURNING ${col} INTO :new_total`,
+      { id, secs, new_total: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT } },
+      { autoCommit: true }
+    ));
+    const total = result.outBinds.new_total ? result.outBinds.new_total[0] : null;
+    res.json({ ok: true, total_seconds: total });
   } catch (e) {
     console.error(e);
     res.status(500).json({ error: e.message });
@@ -497,4 +561,3 @@ initPool()
     console.error('Failed to create Oracle pool:', err);
     process.exit(1);
   });
- 
