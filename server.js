@@ -199,6 +199,27 @@ app.get('/api/stock/barcode/:code', async (req, res) => {
   }
 });
  
+/* ---------------------------------------------------------
+   WHOLESALE PRICING LIST (read-only reference list)
+   Populated by test_oracle.py from the Wholesale/Trade 3 CTE query
+   against Firebird — this endpoint just reads the synced Oracle table.
+   Requires the WHOLESALE_PRICING table — see the CREATE TABLE statement
+   noted alongside this file.
+   --------------------------------------------------------- */
+app.get('/api/wholesale/pricing', async (req, res) => {
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT STOCK_NAME, SUPPCOST_NET, PRICE_NET, PRICENAME, DEPARTMENT_NAME
+       FROM WHOLESALE_PRICING
+       ORDER BY DEPARTMENT_NAME, STOCK_NAME`
+    ));
+    res.json({ items: lower(result.rows) });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+ 
 // ---- Categories: list ----
 app.get('/api/categories', async (req, res) => {
   try {
