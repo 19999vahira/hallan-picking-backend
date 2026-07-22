@@ -3,6 +3,7 @@ const cors = require('cors');
 const oracledb = require('oracledb');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const AdmZip = require('adm-zip');
  
 const app = express();
@@ -224,28 +225,49 @@ app.get('/api/wholesale/pricing', async (req, res) => {
    WHOLESALE PRICING PASSWORD
    Lets the password be changed from inside the portal instead of being
    hardcoded in the frontend, so it stays in sync across every device.
+   The plaintext password is NEVER stored — only a salted scrypt hash
+   (format "salt:hash", both hex) goes in APP_SETTINGS, so nobody reading
+   the database directly — including with full DB access — can see it.
    Requires an APP_SETTINGS table:
      CREATE TABLE APP_SETTINGS (
        SETTING_KEY   VARCHAR2(50) PRIMARY KEY,
        SETTING_VALUE VARCHAR2(200)
      );
-     INSERT INTO APP_SETTINGS (SETTING_KEY, SETTING_VALUE)
-       VALUES ('WHOLESALE_PASSWORD', 'hallan2026');
-   Until that row exists, verify/change fall back to the 'hallan2026' default.
+   No seed row is required — if the row is missing, verify/change fall
+   back to comparing against the 'hallan2026' default; the very first
+   successful password change writes the hashed row from then on.
    --------------------------------------------------------- */
 const DEFAULT_WHOLESALE_PASSWORD = 'hallan2026';
-async function getWholesalePassword(conn) {
+const SCRYPT_KEYLEN = 64;
+
+function hashPassword(password) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(password, salt, SCRYPT_KEYLEN).toString('hex');
+  return `${salt}:${hash}`;
+}
+function verifyPasswordAgainstStored(password, stored) {
+  if (!stored) return password === DEFAULT_WHOLESALE_PASSWORD;
+  if (!stored.includes(':')) {
+    // Row predates hashing (e.g. an earlier plaintext seed insert) — compare directly.
+    // It gets upgraded to a hash automatically on the next successful password change.
+    return password === stored;
+  }
+  const hash = crypto.scryptSync(password, stored.split(':')[0], SCRYPT_KEYLEN);
+  const storedHash = Buffer.from(stored.split(':')[1], 'hex');
+  return hash.length === storedHash.length && crypto.timingSafeEqual(hash, storedHash);
+}
+async function getStoredWholesalePassword(conn) {
   const result = await conn.execute(
     `SELECT SETTING_VALUE FROM APP_SETTINGS WHERE SETTING_KEY = 'WHOLESALE_PASSWORD'`
   );
   const rows = lower(result.rows);
-  return rows.length ? rows[0].setting_value : DEFAULT_WHOLESALE_PASSWORD;
+  return rows.length ? rows[0].setting_value : null;
 }
 app.post('/api/wholesale/auth/verify', async (req, res) => {
   const { password } = req.body || {};
   try {
-    const current = await withConnection(conn => getWholesalePassword(conn));
-    res.json({ ok: password === current });
+    const stored = await withConnection(conn => getStoredWholesalePassword(conn));
+    res.json({ ok: verifyPasswordAgainstStored(password, stored) });
   } catch (e) {
     console.error(e);
     res.status(500).json({ error: e.message });
@@ -258,19 +280,19 @@ app.post('/api/wholesale/auth/change', async (req, res) => {
   }
   try {
     await withConnection(async conn => {
-      const current = await getWholesalePassword(conn);
-      if (old_password !== current) {
+      const stored = await getStoredWholesalePassword(conn);
+      if (!verifyPasswordAgainstStored(old_password, stored)) {
         const err = new Error('Current password is incorrect');
         err.statusCode = 401;
         throw err;
       }
       await conn.execute(
         `MERGE INTO APP_SETTINGS s
-         USING (SELECT 'WHOLESALE_PASSWORD' AS k, :new_password AS v FROM dual) d
+         USING (SELECT 'WHOLESALE_PASSWORD' AS k, :new_hash AS v FROM dual) d
          ON (s.SETTING_KEY = d.k)
          WHEN MATCHED THEN UPDATE SET s.SETTING_VALUE = d.v
          WHEN NOT MATCHED THEN INSERT (SETTING_KEY, SETTING_VALUE) VALUES (d.k, d.v)`,
-        { new_password: new_password.trim() },
+        { new_hash: hashPassword(new_password.trim()) },
         { autoCommit: true }
       );
     });
