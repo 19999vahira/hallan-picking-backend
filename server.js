@@ -457,6 +457,357 @@ app.delete('/api/items/:id', async (req, res) => {
 });
  
 /* ---------------------------------------------------------
+   LOCATION (Zone > Shelf > Row > Products)
+   Requires these tables — run once against Oracle before deploying:
+
+     CREATE TABLE LOCATION_ZONES (
+       ZONE_ID    NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+       ZONE_NAME  VARCHAR2(100) NOT NULL,
+       SORT_ORDER NUMBER DEFAULT 0
+     );
+     CREATE TABLE LOCATION_SHELVES (
+       SHELF_ID   NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+       ZONE_ID    NUMBER NOT NULL REFERENCES LOCATION_ZONES(ZONE_ID),
+       SHELF_NAME VARCHAR2(100) NOT NULL,
+       SORT_ORDER NUMBER DEFAULT 0
+     );
+     CREATE TABLE LOCATION_ROWS (
+       ROW_ID     NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+       SHELF_ID   NUMBER NOT NULL REFERENCES LOCATION_SHELVES(SHELF_ID),
+       ROW_NAME   VARCHAR2(50) NOT NULL,
+       BARCODE    VARCHAR2(100),
+       SORT_ORDER NUMBER DEFAULT 0
+     );
+     CREATE TABLE LOCATION_PRODUCTS (
+       PRODUCT_ROW_ID NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+       ROW_ID         NUMBER NOT NULL REFERENCES LOCATION_ROWS(ROW_ID),
+       ITEM_NAME      VARCHAR2(200) NOT NULL,
+       STOCKID        NUMBER,
+       BARCODE        VARCHAR2(100),
+       QUANTITY       NUMBER DEFAULT 1,
+       ADDED_AT       TIMESTAMP DEFAULT SYSTIMESTAMP
+     );
+
+   Deletes cascade manually (child rows removed before parent) rather
+   than relying on DB-level ON DELETE CASCADE, to match the pattern
+   already used for PICK_CATEGORIES / PICK_CATEGORY_ITEMS above.
+   --------------------------------------------------------- */
+
+// ---- Zones: list ----
+app.get('/api/location/zones', async (req, res) => {
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT ZONE_ID, ZONE_NAME, SORT_ORDER FROM LOCATION_ZONES ORDER BY SORT_ORDER, ZONE_NAME`
+    ));
+    res.json({ items: lower(result.rows) });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ---- Zones: create ----
+app.post('/api/location/zones', async (req, res) => {
+  const { zone_name } = req.body;
+  if (!zone_name || !zone_name.trim()) return res.status(400).json({ error: 'zone_name is required' });
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `INSERT INTO LOCATION_ZONES (ZONE_NAME) VALUES (:zone_name)
+       RETURNING ZONE_ID INTO :new_id`,
+      { zone_name: zone_name.trim(), new_id: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT } },
+      { autoCommit: true }
+    ));
+    res.json({ new_id: result.outBinds.new_id[0] });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ---- Zones: rename ----
+app.put('/api/location/zones/:id', async (req, res) => {
+  const { id } = req.params;
+  const { zone_name } = req.body;
+  if (!zone_name || !zone_name.trim()) return res.status(400).json({ error: 'zone_name is required' });
+  try {
+    await withConnection(conn => conn.execute(
+      `UPDATE LOCATION_ZONES SET ZONE_NAME = :zone_name WHERE ZONE_ID = :id`,
+      { zone_name: zone_name.trim(), id }, { autoCommit: true }
+    ));
+    res.json({ ok: true });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ---- Zones: delete (cascades to shelves, rows, products) ----
+app.delete('/api/location/zones/:id', async (req, res) => {
+  const { id } = req.params;
+  try {
+    await withConnection(async conn => {
+      await conn.execute(
+        `DELETE FROM LOCATION_PRODUCTS WHERE ROW_ID IN (
+           SELECT ROW_ID FROM LOCATION_ROWS WHERE SHELF_ID IN (
+             SELECT SHELF_ID FROM LOCATION_SHELVES WHERE ZONE_ID = :id))`,
+        { id }, { autoCommit: true }
+      );
+      await conn.execute(
+        `DELETE FROM LOCATION_ROWS WHERE SHELF_ID IN (
+           SELECT SHELF_ID FROM LOCATION_SHELVES WHERE ZONE_ID = :id)`,
+        { id }, { autoCommit: true }
+      );
+      await conn.execute(
+        `DELETE FROM LOCATION_SHELVES WHERE ZONE_ID = :id`,
+        { id }, { autoCommit: true }
+      );
+      await conn.execute(
+        `DELETE FROM LOCATION_ZONES WHERE ZONE_ID = :id`,
+        { id }, { autoCommit: true }
+      );
+    });
+    res.json({ ok: true });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ---- Shelves: list (all — frontend filters by zone_id) ----
+app.get('/api/location/shelves', async (req, res) => {
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT SHELF_ID, ZONE_ID, SHELF_NAME, SORT_ORDER FROM LOCATION_SHELVES ORDER BY ZONE_ID, SORT_ORDER, SHELF_NAME`
+    ));
+    res.json({ items: lower(result.rows) });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ---- Shelves: create ----
+app.post('/api/location/shelves', async (req, res) => {
+  const { zone_id, shelf_name } = req.body;
+  if (!zone_id) return res.status(400).json({ error: 'zone_id is required' });
+  if (!shelf_name || !shelf_name.trim()) return res.status(400).json({ error: 'shelf_name is required' });
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `INSERT INTO LOCATION_SHELVES (ZONE_ID, SHELF_NAME) VALUES (:zone_id, :shelf_name)
+       RETURNING SHELF_ID INTO :new_id`,
+      { zone_id, shelf_name: shelf_name.trim(), new_id: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT } },
+      { autoCommit: true }
+    ));
+    res.json({ new_id: result.outBinds.new_id[0] });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ---- Shelves: rename ----
+app.put('/api/location/shelves/:id', async (req, res) => {
+  const { id } = req.params;
+  const { shelf_name } = req.body;
+  if (!shelf_name || !shelf_name.trim()) return res.status(400).json({ error: 'shelf_name is required' });
+  try {
+    await withConnection(conn => conn.execute(
+      `UPDATE LOCATION_SHELVES SET SHELF_NAME = :shelf_name WHERE SHELF_ID = :id`,
+      { shelf_name: shelf_name.trim(), id }, { autoCommit: true }
+    ));
+    res.json({ ok: true });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ---- Shelves: delete (cascades to rows, products) ----
+app.delete('/api/location/shelves/:id', async (req, res) => {
+  const { id } = req.params;
+  try {
+    await withConnection(async conn => {
+      await conn.execute(
+        `DELETE FROM LOCATION_PRODUCTS WHERE ROW_ID IN (
+           SELECT ROW_ID FROM LOCATION_ROWS WHERE SHELF_ID = :id)`,
+        { id }, { autoCommit: true }
+      );
+      await conn.execute(
+        `DELETE FROM LOCATION_ROWS WHERE SHELF_ID = :id`,
+        { id }, { autoCommit: true }
+      );
+      await conn.execute(
+        `DELETE FROM LOCATION_SHELVES WHERE SHELF_ID = :id`,
+        { id }, { autoCommit: true }
+      );
+    });
+    res.json({ ok: true });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ---- Rows: list (all — frontend filters by shelf_id) ----
+app.get('/api/location/rows', async (req, res) => {
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT ROW_ID, SHELF_ID, ROW_NAME, BARCODE, SORT_ORDER FROM LOCATION_ROWS ORDER BY SHELF_ID, SORT_ORDER, ROW_NAME`
+    ));
+    res.json({ items: lower(result.rows) });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ---- Rows: create ----
+app.post('/api/location/rows', async (req, res) => {
+  const { shelf_id, row_name, barcode } = req.body;
+  if (!shelf_id) return res.status(400).json({ error: 'shelf_id is required' });
+  if (!row_name || !row_name.trim()) return res.status(400).json({ error: 'row_name is required' });
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `INSERT INTO LOCATION_ROWS (SHELF_ID, ROW_NAME, BARCODE) VALUES (:shelf_id, :row_name, :barcode)
+       RETURNING ROW_ID INTO :new_id`,
+      { shelf_id, row_name: row_name.trim(), barcode: (barcode && barcode.trim()) || null,
+        new_id: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT } },
+      { autoCommit: true }
+    ));
+    res.json({ new_id: result.outBinds.new_id[0] });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ---- Rows: rename and/or set its own location barcode ----
+app.put('/api/location/rows/:id', async (req, res) => {
+  const { id } = req.params;
+  const { row_name, barcode } = req.body;
+  const sets = [];
+  const binds = { id };
+  if (row_name !== undefined) {
+    if (!row_name.trim()) return res.status(400).json({ error: 'row_name cannot be blank' });
+    sets.push('ROW_NAME = :row_name'); binds.row_name = row_name.trim();
+  }
+  if (barcode !== undefined) { sets.push('BARCODE = :barcode'); binds.barcode = (barcode && String(barcode).trim()) || null; }
+  if (sets.length === 0) return res.json({ ok: true });
+  try {
+    await withConnection(conn => conn.execute(
+      `UPDATE LOCATION_ROWS SET ${sets.join(', ')} WHERE ROW_ID = :id`,
+      binds, { autoCommit: true }
+    ));
+    res.json({ ok: true });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ---- Rows: delete (cascades to products) ----
+app.delete('/api/location/rows/:id', async (req, res) => {
+  const { id } = req.params;
+  try {
+    await withConnection(async conn => {
+      await conn.execute(
+        `DELETE FROM LOCATION_PRODUCTS WHERE ROW_ID = :id`,
+        { id }, { autoCommit: true }
+      );
+      await conn.execute(
+        `DELETE FROM LOCATION_ROWS WHERE ROW_ID = :id`,
+        { id }, { autoCommit: true }
+      );
+    });
+    res.json({ ok: true });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ---- Products: list (all — frontend filters by row_id) ----
+app.get('/api/location/products', async (req, res) => {
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT PRODUCT_ROW_ID, ROW_ID, ITEM_NAME, STOCKID, BARCODE, QUANTITY, ADDED_AT
+       FROM LOCATION_PRODUCTS ORDER BY ROW_ID, ADDED_AT`
+    ));
+    res.json({ items: lower(result.rows) });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ---- Products: add (from search or barcode scan) — merges into an existing row on this shelf-row if already present ----
+app.post('/api/location/products', async (req, res) => {
+  const { row_id, item_name, stockid, barcode, quantity } = req.body;
+  const qty = quantity || 1;
+  if (!row_id) return res.status(400).json({ error: 'row_id is required' });
+  if (!item_name) return res.status(400).json({ error: 'item_name is required' });
+  try {
+    await withConnection(async conn => {
+      const existing = await conn.execute(
+        `SELECT PRODUCT_ROW_ID, QUANTITY FROM LOCATION_PRODUCTS
+         WHERE ROW_ID = :row_id AND (BARCODE = :barcode OR ITEM_NAME = :item_name)`,
+        { row_id, barcode: barcode || null, item_name }
+      );
+      const rows = lower(existing.rows);
+      if (rows.length > 0) {
+        await conn.execute(
+          `UPDATE LOCATION_PRODUCTS SET QUANTITY = :qty WHERE PRODUCT_ROW_ID = :rowId`,
+          { qty: rows[0].quantity + qty, rowId: rows[0].product_row_id },
+          { autoCommit: true }
+        );
+      } else {
+        await conn.execute(
+          `INSERT INTO LOCATION_PRODUCTS (ROW_ID, ITEM_NAME, STOCKID, BARCODE, QUANTITY)
+           VALUES (:row_id, :item_name, :stockid, :barcode, :qty)`,
+          { row_id, item_name, stockid: stockid || null, barcode: barcode || null, qty },
+          { autoCommit: true }
+        );
+      }
+    });
+    res.json({ ok: true });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ---- Products: update quantity ----
+app.put('/api/location/products/:id', async (req, res) => {
+  const { id } = req.params;
+  const { quantity } = req.body;
+  try {
+    await withConnection(conn => conn.execute(
+      `UPDATE LOCATION_PRODUCTS SET QUANTITY = :quantity WHERE PRODUCT_ROW_ID = :id`,
+      { quantity, id }, { autoCommit: true }
+    ));
+    res.json({ ok: true });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ---- Products: remove from a row ----
+app.delete('/api/location/products/:id', async (req, res) => {
+  const { id } = req.params;
+  try {
+    await withConnection(conn => conn.execute(
+      `DELETE FROM LOCATION_PRODUCTS WHERE PRODUCT_ROW_ID = :id`,
+      { id }, { autoCommit: true }
+    ));
+    res.json({ ok: true });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+/* ---------------------------------------------------------
    RETAIL LISTS (Making List + Picking List workflow)
    Requires RETAIL_LISTS and RETAIL_LIST_ITEMS tables — see retail_schema.sql
    RETAIL_LIST_ITEMS now also needs a QTY_PICKED column — see the
