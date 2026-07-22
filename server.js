@@ -219,6 +219,70 @@ app.get('/api/wholesale/pricing', async (req, res) => {
     res.status(500).json({ error: e.message });
   }
 });
+
+/* ---------------------------------------------------------
+   WHOLESALE PRICING PASSWORD
+   Lets the password be changed from inside the portal instead of being
+   hardcoded in the frontend, so it stays in sync across every device.
+   Requires an APP_SETTINGS table:
+     CREATE TABLE APP_SETTINGS (
+       SETTING_KEY   VARCHAR2(50) PRIMARY KEY,
+       SETTING_VALUE VARCHAR2(200)
+     );
+     INSERT INTO APP_SETTINGS (SETTING_KEY, SETTING_VALUE)
+       VALUES ('WHOLESALE_PASSWORD', 'hallan2026');
+   Until that row exists, verify/change fall back to the 'hallan2026' default.
+   --------------------------------------------------------- */
+const DEFAULT_WHOLESALE_PASSWORD = 'hallan2026';
+async function getWholesalePassword(conn) {
+  const result = await conn.execute(
+    `SELECT SETTING_VALUE FROM APP_SETTINGS WHERE SETTING_KEY = 'WHOLESALE_PASSWORD'`
+  );
+  const rows = lower(result.rows);
+  return rows.length ? rows[0].setting_value : DEFAULT_WHOLESALE_PASSWORD;
+}
+app.post('/api/wholesale/auth/verify', async (req, res) => {
+  const { password } = req.body || {};
+  try {
+    const current = await withConnection(conn => getWholesalePassword(conn));
+    res.json({ ok: password === current });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+app.post('/api/wholesale/auth/change', async (req, res) => {
+  const { old_password, new_password } = req.body || {};
+  if (!new_password || !new_password.trim()) {
+    return res.status(400).json({ error: 'new_password is required' });
+  }
+  try {
+    await withConnection(async conn => {
+      const current = await getWholesalePassword(conn);
+      if (old_password !== current) {
+        const err = new Error('Current password is incorrect');
+        err.statusCode = 401;
+        throw err;
+      }
+      await conn.execute(
+        `MERGE INTO APP_SETTINGS s
+         USING (SELECT 'WHOLESALE_PASSWORD' AS k, :new_password AS v FROM dual) d
+         ON (s.SETTING_KEY = d.k)
+         WHEN MATCHED THEN UPDATE SET s.SETTING_VALUE = d.v
+         WHEN NOT MATCHED THEN INSERT (SETTING_KEY, SETTING_VALUE) VALUES (d.k, d.v)`,
+        { new_password: new_password.trim() },
+        { autoCommit: true }
+      );
+    });
+    res.json({ ok: true });
+  } catch (e) {
+    if (e.statusCode === 401) {
+      return res.status(401).json({ error: e.message });
+    }
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
  
 // ---- Categories: list ----
 app.get('/api/categories', async (req, res) => {
