@@ -436,9 +436,12 @@ app.get('/api/retail/lists/:id', async (req, res) => {
        FROM RETAIL_LISTS WHERE LIST_ID = :id`, { id }
     ));
     const itemsRes = await withConnection(conn => conn.execute(
-      `SELECT ITEM_ROW_ID, LIST_ID, ITEM_NAME, STOCKID, BARCODE, QTY_ADDED,
-              NVL(QTY_PICKED, 0) AS QTY_PICKED, PICKED, ADDED_AT
-       FROM RETAIL_LIST_ITEMS WHERE LIST_ID = :id ORDER BY ADDED_AT`, { id }
+      `SELECT i.ITEM_ROW_ID, i.LIST_ID, i.ITEM_NAME, i.STOCKID, i.BARCODE, i.QTY_ADDED,
+              NVL(i.QTY_PICKED, 0) AS QTY_PICKED, i.PICKED, i.ADDED_AT,
+              s.QUANTITY AS STOCK_AVAILABLE
+       FROM RETAIL_LIST_ITEMS i
+       LEFT JOIN VESTOCK s ON s.STOCKID = i.STOCKID
+       WHERE i.LIST_ID = :id ORDER BY i.ADDED_AT`, { id }
     ));
     res.json({ list: lower(listRes.rows)[0] || null, items: lower(itemsRes.rows) });
   } catch (e) {
