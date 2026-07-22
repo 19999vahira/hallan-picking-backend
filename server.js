@@ -256,6 +256,47 @@ app.post('/api/categories', async (req, res) => {
   }
 });
  
+// ---- Categories: rename ----
+app.put('/api/categories/:id', async (req, res) => {
+  const { id } = req.params;
+  const { category_name } = req.body;
+  if (!category_name || !category_name.trim()) {
+    return res.status(400).json({ error: 'category_name is required' });
+  }
+  try {
+    await withConnection(conn => conn.execute(
+      `UPDATE PICK_CATEGORIES SET CATEGORY_NAME = :category_name WHERE CATEGORY_ID = :id`,
+      { category_name: category_name.trim(), id },
+      { autoCommit: true }
+    ));
+    res.json({ ok: true });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+ 
+// ---- Categories: delete (also removes every item filed under it) ----
+app.delete('/api/categories/:id', async (req, res) => {
+  const { id } = req.params;
+  try {
+    await withConnection(async conn => {
+      await conn.execute(
+        `DELETE FROM PICK_CATEGORY_ITEMS WHERE CATEGORY_ID = :id`,
+        { id }, { autoCommit: true }
+      );
+      await conn.execute(
+        `DELETE FROM PICK_CATEGORIES WHERE CATEGORY_ID = :id`,
+        { id }, { autoCommit: true }
+      );
+    });
+    res.json({ ok: true });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+ 
 // ---- Items: list ----
 app.get('/api/items', async (req, res) => {
   try {
