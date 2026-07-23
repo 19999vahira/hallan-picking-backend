@@ -199,6 +199,86 @@ app.get('/api/stock/barcode/:code', async (req, res) => {
     res.status(500).json({ error: e.message });
   }
 });
+
+/* ---------------------------------------------------------
+   STOCK INFO (search by product name OR barcode, used by the
+   "Stock Info" home tile; also used to resolve where a product
+   is stored via the Location lookup below)
+   --------------------------------------------------------- */
+
+// ---- Combined search: tries an exact barcode match first, then falls
+//      back to the same fuzzy name search used elsewhere, with each
+//      row's barcode (if any) attached ----
+app.get('/api/stock/full-search', async (req, res) => {
+  const q = (req.query.q || '').trim();
+  if (!q) return res.json({ items: [] });
+  try {
+    const barcodeHit = await withConnection(conn => conn.execute(
+      `SELECT s.STOCKID, s.NAME, s.QUANTITY, b.BARCODE
+       FROM VEBARCODES b JOIN VESTOCK s ON s.STOCKID = b.STOCKID
+       WHERE b.BARCODE = :q`,
+      { q }
+    ));
+    let items = lower(barcodeHit.rows);
+    if (items.length === 0) {
+      const words = q.toLowerCase().split(/\s+/).filter(Boolean);
+      const binds = {};
+      const matchExprs = words.map((w, i) => {
+        binds['w' + i] = w;
+        return `CASE WHEN UPPER(s.NAME) LIKE '%' || UPPER(:w${i}) || '%' THEN 1 ELSE 0 END`;
+      });
+      const orClauses = words.map((w, i) => `UPPER(s.NAME) LIKE '%' || UPPER(:w${i}) || '%'`).join(' OR ');
+      const matchCountExpr = matchExprs.join(' + ');
+      const result = await withConnection(conn => conn.execute(
+        `SELECT * FROM (
+           SELECT s.STOCKID, s.NAME, s.QUANTITY,
+                  (SELECT MIN(b.BARCODE) FROM VEBARCODES b WHERE b.STOCKID = s.STOCKID) AS BARCODE,
+                  (${matchCountExpr}) AS MATCH_COUNT
+           FROM VESTOCK s
+           WHERE ${orClauses}
+         )
+         ORDER BY MATCH_COUNT DESC
+         FETCH FIRST 30 ROWS ONLY`,
+        binds
+      ));
+      items = lower(result.rows);
+    }
+    res.json({ items });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ---- Where is it stored? Joins LOCATION_PRODUCTS up to Zone / Shelf / Row ----
+app.get('/api/location/lookup', async (req, res) => {
+  const { stockid, barcode, name } = req.query;
+  const conds = [];
+  const binds = {};
+  if (stockid) { conds.push('p.STOCKID = :stockid'); binds.stockid = stockid; }
+  if (barcode) { conds.push('p.BARCODE = :barcode'); binds.barcode = barcode; }
+  if (name) { conds.push('UPPER(p.ITEM_NAME) = UPPER(:name)'); binds.name = name; }
+  if (conds.length === 0) return res.json({ items: [] });
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT p.PRODUCT_ROW_ID, p.ITEM_NAME, p.BARCODE,
+              r.ROW_ID, r.ROW_NAME, r.BARCODE AS ROW_BARCODE,
+              sh.SHELF_ID, sh.SHELF_NAME,
+              z.ZONE_ID, z.ZONE_NAME
+       FROM LOCATION_PRODUCTS p
+       JOIN LOCATION_ROWS r ON r.ROW_ID = p.ROW_ID
+       JOIN LOCATION_SHELVES sh ON sh.SHELF_ID = r.SHELF_ID
+       JOIN LOCATION_ZONES z ON z.ZONE_ID = sh.ZONE_ID
+       WHERE ${conds.join(' OR ')}
+       ORDER BY z.ZONE_NAME, sh.SHELF_NAME, r.ROW_NAME`,
+      binds
+    ));
+    res.json({ items: lower(result.rows) });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
  
 /* ---------------------------------------------------------
    WHOLESALE PRICING LIST (read-only reference list)
@@ -740,31 +820,23 @@ app.get('/api/location/products', async (req, res) => {
   }
 });
 
-// ---- Products: add (from search or barcode scan) — merges into an existing row on this shelf-row if already present ----
+// ---- Products: add (from search or barcode scan) — a simple deletable block, one per product per row ----
 app.post('/api/location/products', async (req, res) => {
-  const { row_id, item_name, stockid, barcode, quantity } = req.body;
-  const qty = quantity || 1;
+  const { row_id, item_name, stockid, barcode } = req.body;
   if (!row_id) return res.status(400).json({ error: 'row_id is required' });
   if (!item_name) return res.status(400).json({ error: 'item_name is required' });
   try {
     await withConnection(async conn => {
       const existing = await conn.execute(
-        `SELECT PRODUCT_ROW_ID, QUANTITY FROM LOCATION_PRODUCTS
+        `SELECT PRODUCT_ROW_ID FROM LOCATION_PRODUCTS
          WHERE ROW_ID = :row_id AND (BARCODE = :barcode OR ITEM_NAME = :item_name)`,
         { row_id, barcode: barcode || null, item_name }
       );
-      const rows = lower(existing.rows);
-      if (rows.length > 0) {
-        await conn.execute(
-          `UPDATE LOCATION_PRODUCTS SET QUANTITY = :qty WHERE PRODUCT_ROW_ID = :rowId`,
-          { qty: rows[0].quantity + qty, rowId: rows[0].product_row_id },
-          { autoCommit: true }
-        );
-      } else {
+      if (lower(existing.rows).length === 0) {
         await conn.execute(
           `INSERT INTO LOCATION_PRODUCTS (ROW_ID, ITEM_NAME, STOCKID, BARCODE, QUANTITY)
-           VALUES (:row_id, :item_name, :stockid, :barcode, :qty)`,
-          { row_id, item_name, stockid: stockid || null, barcode: barcode || null, qty },
+           VALUES (:row_id, :item_name, :stockid, :barcode, 1)`,
+          { row_id, item_name, stockid: stockid || null, barcode: barcode || null },
           { autoCommit: true }
         );
       }
