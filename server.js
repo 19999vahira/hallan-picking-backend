@@ -201,6 +201,85 @@ app.get('/api/stock/barcode/:code', async (req, res) => {
 });
  
 /* ---------------------------------------------------------
+   STOCK INFO: one search box, barcode or name, returns
+   Stock Name / Barcode / Location / In Stock in one shot.
+   "Location" is pulled from LOCATION_AISLE_ITEMS (see the
+   Store Locations section below) if the item has been filed
+   in a zone/shelf/aisle; otherwise it comes back blank.
+   --------------------------------------------------------- */
+app.get('/api/stock/info', async (req, res) => {
+  const q = (req.query.q || '').trim();
+  if (!q) return res.json({ items: [] });
+  try {
+    const items = await withConnection(async conn => {
+      // 1) Exact barcode match, if any — always ranked first
+      const barcodeResult = await conn.execute(
+        `SELECT s.STOCKID FROM VEBARCODES b JOIN VESTOCK s ON s.STOCKID = b.STOCKID WHERE b.BARCODE = :q`,
+        { q }
+      );
+      const barcodeMatchIds = lower(barcodeResult.rows).map(r => r.stockid);
+
+      // 2) Fuzzy multi-word name match, same ranking approach as /api/stock/search
+      const words = q.toLowerCase().split(/\s+/).filter(Boolean);
+      const binds = {};
+      const matchExprs = words.map((w, i) => {
+        binds['w' + i] = w;
+        return `CASE WHEN UPPER(NAME) LIKE '%' || UPPER(:w${i}) || '%' THEN 1 ELSE 0 END`;
+      });
+      const orClauses = words.map((w, i) => `UPPER(NAME) LIKE '%' || UPPER(:w${i}) || '%'`).join(' OR ');
+      const nameResult = orClauses ? await conn.execute(
+        `SELECT STOCKID FROM (
+           SELECT STOCKID, (${matchExprs.join(' + ')}) AS MATCH_COUNT
+           FROM VESTOCK WHERE ${orClauses}
+         )
+         ORDER BY MATCH_COUNT DESC
+         FETCH FIRST 40 ROWS ONLY`,
+        binds
+      ) : { rows: [] };
+
+      // Merge: barcode match(es) first, then name matches, de-duplicated, order preserved
+      const seen = new Set();
+      const orderedIds = [];
+      barcodeMatchIds.forEach(id => { if (!seen.has(id)) { seen.add(id); orderedIds.push(id); } });
+      lower(nameResult.rows).forEach(r => { if (!seen.has(r.stockid)) { seen.add(r.stockid); orderedIds.push(r.stockid); } });
+      if (orderedIds.length === 0) return [];
+
+      // 3) Pull full detail for the matched stockids: name, quantity, all barcodes, location
+      const idBinds = {};
+      const idPlaceholders = orderedIds.map((id, i) => { idBinds['id' + i] = id; return ':id' + i; }).join(',');
+      const detailResult = await conn.execute(
+        `SELECT s.STOCKID, s.NAME, s.QUANTITY,
+                bc.BARCODES,
+                loc.LOCATIONS
+         FROM VESTOCK s
+         LEFT JOIN (
+           SELECT STOCKID, LISTAGG(BARCODE, ', ') WITHIN GROUP (ORDER BY BARCODE) AS BARCODES
+           FROM VEBARCODES GROUP BY STOCKID
+         ) bc ON bc.STOCKID = s.STOCKID
+         LEFT JOIN (
+           SELECT li.STOCKID, li.ITEM_NAME,
+                  LISTAGG(z.ZONE_NAME || ' / ' || sh.SHELF_NAME || ' / Aisle ' || a.AISLE_NAME, '; ')
+                    WITHIN GROUP (ORDER BY z.ZONE_NAME, sh.SHELF_NAME, a.AISLE_NAME) AS LOCATIONS
+           FROM LOCATION_AISLE_ITEMS li
+           JOIN LOCATION_AISLES a ON a.AISLE_ID = li.AISLE_ID
+           JOIN LOCATION_SHELVES sh ON sh.SHELF_ID = a.SHELF_ID
+           JOIN LOCATION_ZONES z ON z.ZONE_ID = sh.ZONE_ID
+           GROUP BY li.STOCKID, li.ITEM_NAME
+         ) loc ON (loc.STOCKID = s.STOCKID) OR (loc.STOCKID IS NULL AND loc.ITEM_NAME = s.NAME)
+         WHERE s.STOCKID IN (${idPlaceholders})`,
+        idBinds
+      );
+      const byId = new Map(lower(detailResult.rows).map(r => [r.stockid, r]));
+      return orderedIds.map(id => byId.get(id)).filter(Boolean);
+    });
+    res.json({ items });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+ 
+/* ---------------------------------------------------------
    WHOLESALE PRICING LIST (read-only reference list)
    Populated by test_oracle.py from the Wholesale/Trade 3 CTE query
    against Firebird — this endpoint just reads the synced Oracle table.
