@@ -633,6 +633,113 @@ app.delete('/api/location/items/:id', async (req, res) => {
     res.json({ ok: true });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
+
+/* ---------------------------------------------------------
+   SHELF REPLENISHMENT
+   A per-shelf "sales since I last checked" counter. Staff hit Begin at a
+   shelf to start the clock; Print List becomes available and shows every
+   sale (from VESALES) of a product filed under that shelf's rows since
+   the clock started; printing resets the clock to that moment so the next
+   print only shows what's sold since then.
+
+   IMPORTANT — VESALES needs a sale date/time column to make the "since
+   last reset" filter work. The column used below, TRANS_DATE, is a
+   placeholder — replace it with the real column name from your Firebird
+   VESALES table (e.g. TRANSDATE, SALEDATE, DATE_TIME) in both the SQL
+   below and in test_oracle.py's VESALES sync.
+
+   Requires these tables:
+     CREATE TABLE VESALES (
+       TRANSID    NUMBER,
+       STOCKID    NUMBER,
+       SELL_QTY   NUMBER,
+       TRANS_DATE DATE            -- TODO: rename to match your real column
+     );
+     CREATE TABLE SHELF_REPLENISHMENT (
+       SHELF_ID   NUMBER PRIMARY KEY REFERENCES LOCATION_SHELVES(SHELF_ID),
+       STARTED_AT TIMESTAMP
+     );
+   --------------------------------------------------------- */
+
+// ---- Shelf replenishment: get current status (started_at or null) ----
+app.get('/api/location/shelves/:shelfId/replenishment', async (req, res) => {
+  const { shelfId } = req.params;
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT STARTED_AT FROM SHELF_REPLENISHMENT WHERE SHELF_ID = :shelfId`,
+      { shelfId }
+    ));
+    const rows = lower(result.rows);
+    res.json({ started_at: rows.length ? rows[0].started_at : null });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Shelf replenishment: begin (or restart) the clock for a shelf ----
+app.post('/api/location/shelves/:shelfId/replenishment/begin', async (req, res) => {
+  const { shelfId } = req.params;
+  try {
+    await withConnection(conn => conn.execute(
+      `MERGE INTO SHELF_REPLENISHMENT s
+       USING (SELECT :shelfId AS k FROM dual) d
+       ON (s.SHELF_ID = d.k)
+       WHEN MATCHED THEN UPDATE SET s.STARTED_AT = SYSTIMESTAMP
+       WHEN NOT MATCHED THEN INSERT (SHELF_ID, STARTED_AT) VALUES (d.k, SYSTIMESTAMP)`,
+      { shelfId },
+      { autoCommit: true }
+    ));
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Shelf replenishment: print — returns everything sold under this shelf
+//      since the clock started, then resets the clock to now ----
+app.post('/api/location/shelves/:shelfId/replenishment/print', async (req, res) => {
+  const { shelfId } = req.params;
+  try {
+    const items = await withConnection(async conn => {
+      const stateResult = await conn.execute(
+        `SELECT STARTED_AT FROM SHELF_REPLENISHMENT WHERE SHELF_ID = :shelfId`,
+        { shelfId }
+      );
+      const stateRows = lower(stateResult.rows);
+      if (!stateRows.length || !stateRows[0].started_at) {
+        const err = new Error('Replenishment has not been started for this shelf yet');
+        err.statusCode = 400;
+        throw err;
+      }
+      const startedAt = stateRows[0].started_at;
+
+      const salesResult = await conn.execute(
+        `SELECT s.NAME AS ITEM_NAME, SUM(v.SELL_QTY) AS QTY_SOLD
+         FROM VESALES v
+         JOIN VESTOCK s ON s.STOCKID = v.STOCKID
+         WHERE v.STOCKID IN (
+           SELECT DISTINCT li.STOCKID
+           FROM LOCATION_ROW_ITEMS li
+           JOIN LOCATION_ROWS r ON r.ROW_ID = li.ROW_ID
+           WHERE r.SHELF_ID = :shelfId AND li.STOCKID IS NOT NULL
+         )
+         AND v.TRANS_DATE >= :startedAt
+         GROUP BY s.NAME
+         ORDER BY s.NAME`,
+        { shelfId, startedAt }
+      );
+
+      await conn.execute(
+        `UPDATE SHELF_REPLENISHMENT SET STARTED_AT = SYSTIMESTAMP WHERE SHELF_ID = :shelfId`,
+        { shelfId },
+        { autoCommit: true }
+      );
+
+      return lower(salesResult.rows);
+    });
+    res.json({ items });
+  } catch (e) {
+    if (e.statusCode === 400) return res.status(400).json({ error: e.message });
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
  
 // ---- Categories: list ----
 app.get('/api/categories', async (req, res) => {
