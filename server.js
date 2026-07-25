@@ -598,8 +598,8 @@ app.get('/api/location/rows/:rowId/items', async (req, res) => {
               s.QUANTITY AS STOCK_AVAILABLE
        FROM LOCATION_ROW_ITEMS i
        LEFT JOIN VESTOCK s ON s.STOCKID = i.STOCKID OR (i.STOCKID IS NULL AND s.NAME = i.ITEM_NAME)
-       WHERE i.ROW_ID = :rowId ORDER BY i.ITEM_NAME`,
-      { rowId }
+       WHERE i.ROW_ID = :rid ORDER BY i.ITEM_NAME`,
+      { rid: rowId }
     ));
     res.json({ items: lower(result.rows) });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
@@ -612,10 +612,10 @@ app.post('/api/location/rows/:rowId/items', async (req, res) => {
   try {
     const result = await withConnection(conn => conn.execute(
       `INSERT INTO LOCATION_ROW_ITEMS (ROW_ID, ITEM_NAME, STOCKID, BARCODE)
-       VALUES (:rowId, :item_name, :stockid, :barcode)
+       VALUES (:rid, :item_name, :stockid, :barcode)
        RETURNING ITEM_ROW_ID INTO :new_id`,
       {
-        rowId, item_name: item_name.trim(), stockid: stockid || null, barcode: barcode || null,
+        rid: rowId, item_name: item_name.trim(), stockid: stockid || null, barcode: barcode || null,
         new_id: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT }
       },
       { autoCommit: true }
@@ -879,8 +879,8 @@ app.post('/api/retail/lists/:id/items', async (req, res) => {
       const rows = lower(existing.rows);
       if (rows.length > 0) {
         await conn.execute(
-          `UPDATE RETAIL_LIST_ITEMS SET QTY_ADDED = :qty WHERE ITEM_ROW_ID = :rowId`,
-          { qty: rows[0].qty_added + qty, rowId: rows[0].item_row_id },
+          `UPDATE RETAIL_LIST_ITEMS SET QTY_ADDED = :qty WHERE ITEM_ROW_ID = :rid`,
+          { qty: rows[0].qty_added + qty, rid: rows[0].item_row_id },
           { autoCommit: true }
         );
       } else {
