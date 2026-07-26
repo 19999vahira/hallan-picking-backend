@@ -735,7 +735,7 @@ app.post('/api/location/shelves/:shelfId/replenishment/print', async (req, res) 
       const printedAt = new Date();
 
       const salesResult = await conn.execute(
-        `SELECT s.NAME AS ITEM_NAME, SUM(v.SELL_QTY) AS QTY_SOLD
+        `SELECT s.NAME AS ITEM_NAME, SUM(v.SELL_QTY) AS QTY_SOLD, s.QUANTITY AS STOCK_AVAILABLE
          FROM VESALES v
          JOIN VESTOCK s ON s.STOCKID = v.STOCKID
          WHERE v.STOCKID IN (
@@ -745,7 +745,7 @@ app.post('/api/location/shelves/:shelfId/replenishment/print', async (req, res) 
            WHERE r.SHELF_ID = :shelfId AND li.STOCKID IS NOT NULL
          )
          AND v.TRANS_DATE >= :startedAt
-         GROUP BY s.NAME
+         GROUP BY s.NAME, s.QUANTITY
          ORDER BY s.NAME`,
         { shelfId, startedAt }
       );
