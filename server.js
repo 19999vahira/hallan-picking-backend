@@ -53,6 +53,7 @@ async function initPool() {
 }
  
 oracledb.outFormat = oracledb.OUT_FORMAT_OBJECT;
+oracledb.fetchAsString = [oracledb.CLOB];
  
 async function withConnection(fn) {
   const conn = await pool.getConnection();
@@ -640,7 +641,9 @@ app.delete('/api/location/items/:id', async (req, res) => {
    shelf to start the clock; Print List becomes available and shows every
    sale (from VESALES) of a product filed under that shelf's rows since
    the clock started; printing resets the clock to that moment so the next
-   print only shows what's sold since then.
+   print only shows what's sold since then. The last list that was printed
+   is saved too, so it can be reprinted on demand without affecting the
+   clock — useful if the printer jams and the original never came out.
 
    IMPORTANT — VESALES needs a sale date/time column to make the "since
    last reset" filter work. The column used below, TRANS_DATE, is a
@@ -656,8 +659,18 @@ app.delete('/api/location/items/:id', async (req, res) => {
        TRANS_DATE DATE            -- TODO: rename to match your real column
      );
      CREATE TABLE SHELF_REPLENISHMENT (
-       SHELF_ID   NUMBER PRIMARY KEY REFERENCES LOCATION_SHELVES(SHELF_ID),
-       STARTED_AT TIMESTAMP
+       SHELF_ID         NUMBER PRIMARY KEY REFERENCES LOCATION_SHELVES(SHELF_ID),
+       STARTED_AT       TIMESTAMP,
+       LAST_PRINT_ITEMS CLOB,
+       LAST_PRINT_FROM  TIMESTAMP,
+       LAST_PRINT_TO    TIMESTAMP
+     );
+   If you already created SHELF_REPLENISHMENT without the last three
+   columns, add them instead of recreating the table:
+     ALTER TABLE SHELF_REPLENISHMENT ADD (
+       LAST_PRINT_ITEMS CLOB,
+       LAST_PRINT_FROM  TIMESTAMP,
+       LAST_PRINT_TO    TIMESTAMP
      );
    --------------------------------------------------------- */
 
@@ -674,17 +687,27 @@ app.get('/api/location/shelves/:shelfId/replenishment', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
-// ---- Shelf replenishment: begin (or restart) the clock for a shelf ----
+// ---- Shelf replenishment: begin (or restart) the clock for a shelf.
+//      Pass started_at (ISO datetime string) to set it manually instead of now —
+//      e.g. after a printer issue, to backdate the clock to when it actually started. ----
 app.post('/api/location/shelves/:shelfId/replenishment/begin', async (req, res) => {
   const { shelfId } = req.params;
+  const { started_at } = req.body || {};
+  let startedAt = new Date();
+  if (started_at) {
+    startedAt = new Date(started_at);
+    if (isNaN(startedAt.getTime())) {
+      return res.status(400).json({ error: 'Invalid date/time' });
+    }
+  }
   try {
     await withConnection(conn => conn.execute(
       `MERGE INTO SHELF_REPLENISHMENT s
        USING (SELECT :shelfId AS k FROM dual) d
        ON (s.SHELF_ID = d.k)
-       WHEN MATCHED THEN UPDATE SET s.STARTED_AT = SYSTIMESTAMP
-       WHEN NOT MATCHED THEN INSERT (SHELF_ID, STARTED_AT) VALUES (d.k, SYSTIMESTAMP)`,
-      { shelfId },
+       WHEN MATCHED THEN UPDATE SET s.STARTED_AT = :startedAt
+       WHEN NOT MATCHED THEN INSERT (SHELF_ID, STARTED_AT) VALUES (d.k, :startedAt)`,
+      { shelfId, startedAt },
       { autoCommit: true }
     ));
     res.json({ ok: true });
@@ -692,7 +715,8 @@ app.post('/api/location/shelves/:shelfId/replenishment/begin', async (req, res) 
 });
 
 // ---- Shelf replenishment: print — returns everything sold under this shelf
-//      since the clock started, then resets the clock to now ----
+//      since the clock started, saves it as the "last printed list", then
+//      resets the clock to now ----
 app.post('/api/location/shelves/:shelfId/replenishment/print', async (req, res) => {
   const { shelfId } = req.params;
   try {
@@ -708,6 +732,7 @@ app.post('/api/location/shelves/:shelfId/replenishment/print', async (req, res) 
         throw err;
       }
       const startedAt = stateRows[0].started_at;
+      const printedAt = new Date();
 
       const salesResult = await conn.execute(
         `SELECT s.NAME AS ITEM_NAME, SUM(v.SELL_QTY) AS QTY_SOLD
@@ -724,14 +749,20 @@ app.post('/api/location/shelves/:shelfId/replenishment/print', async (req, res) 
          ORDER BY s.NAME`,
         { shelfId, startedAt }
       );
+      const resultItems = lower(salesResult.rows);
 
       await conn.execute(
-        `UPDATE SHELF_REPLENISHMENT SET STARTED_AT = SYSTIMESTAMP WHERE SHELF_ID = :shelfId`,
-        { shelfId },
+        `UPDATE SHELF_REPLENISHMENT
+         SET STARTED_AT = :printedAt,
+             LAST_PRINT_ITEMS = :lastPrintItems,
+             LAST_PRINT_FROM = :startedAt,
+             LAST_PRINT_TO = :printedAt
+         WHERE SHELF_ID = :shelfId`,
+        { shelfId, startedAt, printedAt, lastPrintItems: JSON.stringify(resultItems) },
         { autoCommit: true }
       );
 
-      return lower(salesResult.rows);
+      return resultItems;
     });
     res.json({ items });
   } catch (e) {
@@ -739,6 +770,28 @@ app.post('/api/location/shelves/:shelfId/replenishment/print', async (req, res) 
     console.error(e);
     res.status(500).json({ error: e.message });
   }
+});
+
+// ---- Shelf replenishment: fetch the last list that was printed, to reprint it
+//      (e.g. the printer jammed) without touching the clock ----
+app.get('/api/location/shelves/:shelfId/replenishment/last-print', async (req, res) => {
+  const { shelfId } = req.params;
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT LAST_PRINT_ITEMS, LAST_PRINT_FROM, LAST_PRINT_TO
+       FROM SHELF_REPLENISHMENT WHERE SHELF_ID = :shelfId`,
+      { shelfId }
+    ));
+    const rows = lower(result.rows);
+    if (!rows.length || !rows[0].last_print_items) {
+      return res.json({ items: null });
+    }
+    res.json({
+      items: JSON.parse(rows[0].last_print_items),
+      from: rows[0].last_print_from,
+      to: rows[0].last_print_to
+    });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
  
 // ---- Categories: list ----
