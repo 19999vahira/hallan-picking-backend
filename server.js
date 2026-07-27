@@ -290,7 +290,7 @@ app.get('/api/stock/info', async (req, res) => {
 app.get('/api/wholesale/pricing', async (req, res) => {
   try {
     const result = await withConnection(conn => conn.execute(
-      `SELECT STOCK_NAME, SUPPCOST_NET, PRICE_NET, PRICENAME, DEPARTMENT_NAME
+      `SELECT STOCK_NAME, SUPPCOST_NET, PRICE_NET, PRICENAME, DEPARTMENT_NAME, VATID
        FROM WHOLESALE_PRICING
        ORDER BY DEPARTMENT_NAME, STOCK_NAME`
     ));
@@ -788,18 +788,25 @@ app.post('/api/location/shelves/:shelfId/replenishment/print', async (req, res) 
         else if (total > 0) toCarry.push({ stockid, total });
       });
 
-      // Look up item names for whatever's printable
+      // Look up name + current stock for whatever's printable
       let printItems = [];
       if (toPrint.length) {
         const idBinds = {};
         const placeholders = toPrint.map((r, i) => { idBinds['id' + i] = r.stockid; return ':id' + i; }).join(',');
         const nameResult = await conn.execute(
-          `SELECT STOCKID, NAME FROM VESTOCK WHERE STOCKID IN (${placeholders})`,
+          `SELECT STOCKID, NAME, QUANTITY FROM VESTOCK WHERE STOCKID IN (${placeholders})`,
           idBinds
         );
-        const nameMap = new Map(lower(nameResult.rows).map(r => [r.stockid, r.name]));
+        const infoMap = new Map(lower(nameResult.rows).map(r => [r.stockid, r]));
         printItems = toPrint
-          .map(r => ({ item_name: nameMap.get(r.stockid) || ('Stock #' + r.stockid), qty_sold: r.total }))
+          .map(r => {
+            const info = infoMap.get(r.stockid);
+            return {
+              item_name: info ? info.name : ('Stock #' + r.stockid),
+              qty_sold: r.total,
+              stock_available: info ? info.quantity : null
+            };
+          })
           .sort((a, b) => a.item_name.localeCompare(b.item_name));
 
         // These have now been printed — clear their carry-forward
