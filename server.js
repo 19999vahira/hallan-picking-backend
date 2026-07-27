@@ -290,7 +290,7 @@ app.get('/api/stock/info', async (req, res) => {
 app.get('/api/wholesale/pricing', async (req, res) => {
   try {
     const result = await withConnection(conn => conn.execute(
-      `SELECT STOCK_NAME, SUPPCOST_NET, PRICE_NET, PRICENAME, DEPARTMENT_NAME, VATID
+      `SELECT STOCK_NAME, SUPPCOST_NET, PRICE_NET, PRICENAME, DEPARTMENT_NAME
        FROM WHOLESALE_PRICING
        ORDER BY DEPARTMENT_NAME, STOCK_NAME`
     ));
@@ -645,6 +645,15 @@ app.delete('/api/location/items/:id', async (req, res) => {
    is saved too, so it can be reprinted on demand without affecting the
    clock — useful if the printer jams and the original never came out.
 
+   MINIMUM PRINT QUANTITY — an item only makes it onto the printed list once
+   its total (this window's sales + anything carried over from before) is
+   at least MIN_PRINT_QTY. Below that, it's saved as a carry-forward amount
+   instead of printed, so a single stray sale doesn't trigger a special trip
+   to restock just one item — it waits, silently accumulating, until there's
+   enough of it (or it's joined by another sale of the same item) to be
+   worth printing. Once an item crosses the threshold it prints in full
+   (window sales + everything carried) and its carry-forward resets to zero.
+
    IMPORTANT — VESALES needs a sale date/time column to make the "since
    last reset" filter work. The column used below, TRANS_DATE, is a
    placeholder — replace it with the real column name from your Firebird
@@ -665,6 +674,12 @@ app.delete('/api/location/items/:id', async (req, res) => {
        LAST_PRINT_FROM  TIMESTAMP,
        LAST_PRINT_TO    TIMESTAMP
      );
+     CREATE TABLE SHELF_REPLEN_CARRY (
+       SHELF_ID  NUMBER NOT NULL REFERENCES LOCATION_SHELVES(SHELF_ID),
+       STOCKID   NUMBER NOT NULL,
+       CARRY_QTY NUMBER NOT NULL,
+       PRIMARY KEY (SHELF_ID, STOCKID)
+     );
    If you already created SHELF_REPLENISHMENT without the last three
    columns, add them instead of recreating the table:
      ALTER TABLE SHELF_REPLENISHMENT ADD (
@@ -673,6 +688,7 @@ app.delete('/api/location/items/:id', async (req, res) => {
        LAST_PRINT_TO    TIMESTAMP
      );
    --------------------------------------------------------- */
+const REPLEN_MIN_PRINT_QTY = 2;
 
 // ---- Shelf replenishment: get current status (started_at or null) ----
 app.get('/api/location/shelves/:shelfId/replenishment', async (req, res) => {
@@ -714,9 +730,11 @@ app.post('/api/location/shelves/:shelfId/replenishment/begin', async (req, res) 
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
-// ---- Shelf replenishment: print — returns everything sold under this shelf
-//      since the clock started, saves it as the "last printed list", then
-//      resets the clock to now ----
+// ---- Shelf replenishment: print — combines this window's sales with anything
+//      carried over from before; only items whose total reaches
+//      REPLEN_MIN_PRINT_QTY are printed (and have their carry-forward cleared).
+//      Everything else is saved as a carry-forward amount for next time.
+//      Always resets the clock to now, saves the printed snapshot for reprinting. ----
 app.post('/api/location/shelves/:shelfId/replenishment/print', async (req, res) => {
   const { shelfId } = req.params;
   try {
@@ -734,10 +752,11 @@ app.post('/api/location/shelves/:shelfId/replenishment/print', async (req, res) 
       const startedAt = stateRows[0].started_at;
       const printedAt = new Date();
 
+      // New sales this window, grouped by stockid (DISTINCT-filtered first so a
+      // product filed in more than one row under this shelf isn't double-counted)
       const salesResult = await conn.execute(
-        `SELECT s.NAME AS ITEM_NAME, SUM(v.SELL_QTY) AS QTY_SOLD, s.QUANTITY AS STOCK_AVAILABLE
+        `SELECT v.STOCKID, SUM(v.SELL_QTY) AS QTY_SOLD
          FROM VESALES v
-         JOIN VESTOCK s ON s.STOCKID = v.STOCKID
          WHERE v.STOCKID IN (
            SELECT DISTINCT li.STOCKID
            FROM LOCATION_ROW_ITEMS li
@@ -745,11 +764,64 @@ app.post('/api/location/shelves/:shelfId/replenishment/print', async (req, res) 
            WHERE r.SHELF_ID = :shelfId AND li.STOCKID IS NOT NULL
          )
          AND v.TRANS_DATE >= :startedAt
-         GROUP BY s.NAME, s.QUANTITY
-         ORDER BY s.NAME`,
+         GROUP BY v.STOCKID`,
         { shelfId, startedAt }
       );
-      const resultItems = lower(salesResult.rows);
+      const newSales = lower(salesResult.rows);
+
+      // Whatever was below-threshold and carried over from previous prints
+      const carryResult = await conn.execute(
+        `SELECT STOCKID, CARRY_QTY FROM SHELF_REPLEN_CARRY WHERE SHELF_ID = :shelfId`,
+        { shelfId }
+      );
+      const carryRows = lower(carryResult.rows);
+
+      // Merge into one total per stockid
+      const totals = new Map();
+      newSales.forEach(r => totals.set(r.stockid, (totals.get(r.stockid) || 0) + Number(r.qty_sold)));
+      carryRows.forEach(r => totals.set(r.stockid, (totals.get(r.stockid) || 0) + Number(r.carry_qty)));
+
+      const toPrint = [];   // { stockid, total }
+      const toCarry = [];   // { stockid, total } — total is always < REPLEN_MIN_PRINT_QTY here
+      totals.forEach((total, stockid) => {
+        if (total >= REPLEN_MIN_PRINT_QTY) toPrint.push({ stockid, total });
+        else if (total > 0) toCarry.push({ stockid, total });
+      });
+
+      // Look up item names for whatever's printable
+      let printItems = [];
+      if (toPrint.length) {
+        const idBinds = {};
+        const placeholders = toPrint.map((r, i) => { idBinds['id' + i] = r.stockid; return ':id' + i; }).join(',');
+        const nameResult = await conn.execute(
+          `SELECT STOCKID, NAME FROM VESTOCK WHERE STOCKID IN (${placeholders})`,
+          idBinds
+        );
+        const nameMap = new Map(lower(nameResult.rows).map(r => [r.stockid, r.name]));
+        printItems = toPrint
+          .map(r => ({ item_name: nameMap.get(r.stockid) || ('Stock #' + r.stockid), qty_sold: r.total }))
+          .sort((a, b) => a.item_name.localeCompare(b.item_name));
+
+        // These have now been printed — clear their carry-forward
+        const clearBinds = {};
+        const clearPlaceholders = toPrint.map((r, i) => { clearBinds['cid' + i] = r.stockid; return ':cid' + i; }).join(',');
+        await conn.execute(
+          `DELETE FROM SHELF_REPLEN_CARRY WHERE SHELF_ID = :shelfId AND STOCKID IN (${clearPlaceholders})`,
+          { shelfId, ...clearBinds }
+        );
+      }
+
+      // Everything still below threshold gets saved (or re-saved) as the new carry amount
+      for (const r of toCarry) {
+        await conn.execute(
+          `MERGE INTO SHELF_REPLEN_CARRY c
+           USING (SELECT :shelfId AS s, :stockid AS k FROM dual) d
+           ON (c.SHELF_ID = d.s AND c.STOCKID = d.k)
+           WHEN MATCHED THEN UPDATE SET c.CARRY_QTY = :qty
+           WHEN NOT MATCHED THEN INSERT (SHELF_ID, STOCKID, CARRY_QTY) VALUES (d.s, d.k, :qty)`,
+          { shelfId, stockid: r.stockid, qty: r.total }
+        );
+      }
 
       await conn.execute(
         `UPDATE SHELF_REPLENISHMENT
@@ -758,11 +830,11 @@ app.post('/api/location/shelves/:shelfId/replenishment/print', async (req, res) 
              LAST_PRINT_FROM = :startedAt,
              LAST_PRINT_TO = :printedAt
          WHERE SHELF_ID = :shelfId`,
-        { shelfId, startedAt, printedAt, lastPrintItems: JSON.stringify(resultItems) },
+        { shelfId, startedAt, printedAt, lastPrintItems: JSON.stringify(printItems) },
         { autoCommit: true }
       );
 
-      return resultItems;
+      return printItems;
     });
     res.json({ items });
   } catch (e) {
