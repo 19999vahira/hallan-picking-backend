@@ -5,12 +5,19 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const AdmZip = require('adm-zip');
+const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
  
 const app = express();
 app.use(cors());
 app.use(express.json());
+
+// Serves the staff portal's static frontend (rewired index.html) at /staff-portal/
+app.use('/staff-portal', express.static(path.join(__dirname, 'staff-portal-frontend')));
  
 const PORT = process.env.PORT || 3000;
+const JWT_SECRET = process.env.JWT_SECRET || 'change-me-in-render-env-vars';
+const TOKEN_TTL = '12h';
  
 /* ---------------------------------------------------------
    STEP 1: Unpack the wallet (sent as base64 env var) to disk
@@ -53,7 +60,6 @@ async function initPool() {
 }
  
 oracledb.outFormat = oracledb.OUT_FORMAT_OBJECT;
-oracledb.fetchAsString = [oracledb.CLOB];
  
 async function withConnection(fn) {
   const conn = await pool.getConnection();
@@ -290,7 +296,7 @@ app.get('/api/stock/info', async (req, res) => {
 app.get('/api/wholesale/pricing', async (req, res) => {
   try {
     const result = await withConnection(conn => conn.execute(
-      `SELECT STOCK_NAME, SUPPCOST_NET, PRICE_NET, PRICENAME, DEPARTMENT_NAME, VATID
+      `SELECT STOCK_NAME, SUPPCOST_NET, PRICE_NET, PRICENAME, DEPARTMENT_NAME
        FROM WHOLESALE_PRICING
        ORDER BY DEPARTMENT_NAME, STOCK_NAME`
     ));
@@ -599,8 +605,8 @@ app.get('/api/location/rows/:rowId/items', async (req, res) => {
               s.QUANTITY AS STOCK_AVAILABLE
        FROM LOCATION_ROW_ITEMS i
        LEFT JOIN VESTOCK s ON s.STOCKID = i.STOCKID OR (i.STOCKID IS NULL AND s.NAME = i.ITEM_NAME)
-       WHERE i.ROW_ID = :rid ORDER BY i.ITEM_NAME`,
-      { rid: rowId }
+       WHERE i.ROW_ID = :rowId ORDER BY i.ITEM_NAME`,
+      { rowId }
     ));
     res.json({ items: lower(result.rows) });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
@@ -613,10 +619,10 @@ app.post('/api/location/rows/:rowId/items', async (req, res) => {
   try {
     const result = await withConnection(conn => conn.execute(
       `INSERT INTO LOCATION_ROW_ITEMS (ROW_ID, ITEM_NAME, STOCKID, BARCODE)
-       VALUES (:rid, :item_name, :stockid, :barcode)
+       VALUES (:rowId, :item_name, :stockid, :barcode)
        RETURNING ITEM_ROW_ID INTO :new_id`,
       {
-        rid: rowId, item_name: item_name.trim(), stockid: stockid || null, barcode: barcode || null,
+        rowId, item_name: item_name.trim(), stockid: stockid || null, barcode: barcode || null,
         new_id: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT }
       },
       { autoCommit: true }
@@ -634,6 +640,7 @@ app.delete('/api/location/items/:id', async (req, res) => {
     res.json({ ok: true });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
+ 
 
 /* ---------------------------------------------------------
    SHELF REPLENISHMENT
@@ -654,18 +661,16 @@ app.delete('/api/location/items/:id', async (req, res) => {
    worth printing. Once an item crosses the threshold it prints in full
    (window sales + everything carried) and its carry-forward resets to zero.
 
-   IMPORTANT — VESALES needs a sale date/time column to make the "since
-   last reset" filter work. The column used below, TRANS_DATE, is a
-   placeholder — replace it with the real column name from your Firebird
-   VESALES table (e.g. TRANSDATE, SALEDATE, DATE_TIME) in both the SQL
-   below and in test_oracle.py's VESALES sync.
+   VESALES.TRANS_DATE (Oracle-side) holds the sale datetime, populated by
+   test_oracle.py joining Firebird's VESALES to its VETRANS header table on
+   TRANSID (VESALES itself has no date column — it's a line-items table).
 
    Requires these tables:
      CREATE TABLE VESALES (
        TRANSID    NUMBER,
        STOCKID    NUMBER,
        SELL_QTY   NUMBER,
-       TRANS_DATE DATE            -- TODO: rename to match your real column
+       TRANS_DATE DATE
      );
      CREATE TABLE SHELF_REPLENISHMENT (
        SHELF_ID         NUMBER PRIMARY KEY REFERENCES LOCATION_SHELVES(SHELF_ID),
@@ -872,7 +877,7 @@ app.get('/api/location/shelves/:shelfId/replenishment/last-print', async (req, r
     });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
- 
+
 // ---- Categories: list ----
 app.get('/api/categories', async (req, res) => {
   try {
@@ -1118,8 +1123,8 @@ app.post('/api/retail/lists/:id/items', async (req, res) => {
       const rows = lower(existing.rows);
       if (rows.length > 0) {
         await conn.execute(
-          `UPDATE RETAIL_LIST_ITEMS SET QTY_ADDED = :qty WHERE ITEM_ROW_ID = :rid`,
-          { qty: rows[0].qty_added + qty, rid: rows[0].item_row_id },
+          `UPDATE RETAIL_LIST_ITEMS SET QTY_ADDED = :qty WHERE ITEM_ROW_ID = :rowId`,
+          { qty: rows[0].qty_added + qty, rowId: rows[0].item_row_id },
           { autoCommit: true }
         );
       } else {
@@ -1268,6 +1273,319 @@ app.post('/api/retail/lists/:id/close', async (req, res) => {
   }
 });
  
+/* ===========================================================
+   STAFF PORTAL API (Phase 1: auth, leave, lateness, illness)
+   =========================================================== */
+
+function legacyHash(password, salt) {
+  return crypto.createHash('sha256').update(String(password) + String(salt)).digest('hex');
+}
+
+function staffAuthMiddleware(req, res, next) {
+  const header = req.headers.authorization || '';
+  const token = header.startsWith('Bearer ') ? header.slice(7) : null;
+  if (!token) return res.status(401).json({ ok: false, error: 'Not signed in' });
+  try {
+    req.staffUser = jwt.verify(token, JWT_SECRET);
+    next();
+  } catch (e) {
+    return res.status(401).json({ ok: false, error: 'Session expired, please sign in again' });
+  }
+}
+
+function requireStaffRole(...roles) {
+  return (req, res, next) => {
+    if (!req.staffUser || !roles.includes(req.staffUser.role)) {
+      return res.status(403).json({ ok: false, error: 'Not permitted for this role' });
+    }
+    next();
+  };
+}
+
+app.get('/api/staff/health', (req, res) => res.json({ status: 'ok', area: 'staff-portal' }));
+
+// ---- Login: { employeeId, password, role } ----
+app.post('/api/staff/login', async (req, res) => {
+  const { employeeId, password, role } = req.body || {};
+  if (!employeeId || !password || !role) {
+    return res.status(400).json({ ok: false, error: 'Employee ID, password and role are required' });
+  }
+  try {
+    const result = await withConnection(async (conn) => {
+      const empRs = await conn.execute(
+        `SELECT employee_id, full_name, email, department, position, phone,
+                holiday_allocation, holiday_taken, holiday_balance
+           FROM staff_employees WHERE employee_id = :id AND active = 1`,
+        { id: employeeId }
+      );
+      if (empRs.rows.length === 0) return { ok: false, error: 'Employee not found' };
+      const emp = lower(empRs.rows)[0];
+
+      const authRs = await conn.execute(
+        `SELECT password_hash, legacy_salt, legacy_hash FROM staff_auth WHERE employee_id = :id`,
+        { id: employeeId }
+      );
+      if (authRs.rows.length === 0) return { ok: false, error: 'No password set for this account yet' };
+      const auth = lower(authRs.rows)[0];
+
+      let passwordOk = false;
+      if (auth.password_hash) {
+        passwordOk = await bcrypt.compare(password, auth.password_hash);
+      }
+      if (!passwordOk && auth.legacy_hash && auth.legacy_salt) {
+        if (legacyHash(password, auth.legacy_salt) === auth.legacy_hash) {
+          passwordOk = true;
+          const newHash = await bcrypt.hash(password, 10);
+          await conn.execute(
+            `UPDATE staff_auth SET password_hash = :h, legacy_salt = NULL, legacy_hash = NULL, updated_at = SYSTIMESTAMP
+             WHERE employee_id = :id`,
+            { h: newHash, id: employeeId }
+          );
+          await conn.commit();
+        }
+      }
+      if (!passwordOk) return { ok: false, error: 'Incorrect password' };
+
+      const dept = (emp.department || '').toLowerCase().replace(/\s+/g, '');
+      const isManager = dept.includes('manage');
+      const isHR = dept.includes('hr');
+
+      if (role === 'manager' && !isManager) {
+        return { ok: false, error: 'Your department does not allow Manager access. Please select the correct role.' };
+      }
+      if (role === 'hr' && !isHR) {
+        return { ok: false, error: 'You are not a member of the HR department. Please select the correct role.' };
+      }
+      if (role === 'staff' && (isManager || isHR)) {
+        return { ok: false, error: `Please select the ${isManager ? 'Manager' : 'HR'} role according to your department.` };
+      }
+
+      const token = jwt.sign(
+        { employeeId: emp.employee_id, role, name: emp.full_name },
+        JWT_SECRET,
+        { expiresIn: TOKEN_TTL }
+      );
+
+      return {
+        ok: true,
+        token,
+        emp: {
+          id: emp.employee_id,
+          name: emp.full_name,
+          email: emp.email,
+          department: emp.department,
+          position: emp.position,
+          phone: emp.phone,
+          holidayAllocation: emp.holiday_allocation,
+          holidayTaken: emp.holiday_taken,
+          holidayBalance: emp.holiday_balance
+        },
+        role,
+        isAdmin: role === 'hr',
+        isManager: role === 'manager'
+      };
+    });
+
+    if (!result.ok) return res.status(401).json(result);
+    res.json(result);
+  } catch (err) {
+    console.error('staff login error', err);
+    res.status(500).json({ ok: false, error: 'Login failed, please try again' });
+  }
+});
+
+app.get('/api/staff/me', staffAuthMiddleware, async (req, res) => {
+  try {
+    const emp = await withConnection(async (conn) => {
+      const rs = await conn.execute(
+        `SELECT employee_id, full_name, email, department, position, phone,
+                holiday_allocation, holiday_taken, holiday_balance
+           FROM staff_employees WHERE employee_id = :id`,
+        { id: req.staffUser.employeeId }
+      );
+      return lower(rs.rows)[0];
+    });
+    res.json({ ok: true, emp, role: req.staffUser.role });
+  } catch (err) {
+    console.error('staff me error', err);
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+// ---- Dashboard summary ----
+app.get('/api/staff/dashboard-summary', staffAuthMiddleware, async (req, res) => {
+  try {
+    const summary = await withConnection(async (conn) => {
+      const rs = await conn.execute(`
+        SELECT status, COUNT(*) AS cnt
+          FROM staff_leave_requests
+         GROUP BY status`);
+      const rows = lower(rs.rows);
+      const out = { pending: 0, approved: 0, declined: 0, totalRequests: 0 };
+      for (const r of rows) {
+        out[r.status] = Number(r.cnt);
+        out.totalRequests += Number(r.cnt);
+      }
+      return out;
+    });
+    res.json({ ok: true, ...summary });
+  } catch (err) {
+    console.error('staff dashboard-summary error', err);
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+// ---- Leave / holiday requests ----
+app.get('/api/staff/leave-requests', staffAuthMiddleware, async (req, res) => {
+  try {
+    const isHRorManager = ['hr', 'manager'].includes(req.staffUser.role);
+    const rows = await withConnection(async (conn) => {
+      const rs = isHRorManager
+        ? await conn.execute(`
+            SELECT r.request_id, r.employee_id, e.full_name, r.start_date, r.end_date,
+                   r.days_requested, r.status, r.reason, r.created_at
+              FROM staff_leave_requests r
+              JOIN staff_employees e ON e.employee_id = r.employee_id
+             ORDER BY r.created_at DESC`)
+        : await conn.execute(`
+            SELECT request_id, employee_id, start_date, end_date, days_requested, status, reason, created_at
+              FROM staff_leave_requests
+             WHERE employee_id = :id
+             ORDER BY created_at DESC`,
+            { id: req.staffUser.employeeId });
+      return lower(rs.rows);
+    });
+    res.json({ ok: true, requests: rows });
+  } catch (err) {
+    console.error('staff leave-requests list error', err);
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.post('/api/staff/leave-requests', staffAuthMiddleware, async (req, res) => {
+  const { startDate, endDate, daysRequested, reason } = req.body || {};
+  if (!startDate || !endDate) {
+    return res.status(400).json({ ok: false, error: 'Start and end date are required' });
+  }
+  try {
+    const newId = await withConnection(async (conn) => {
+      const result = await conn.execute(
+        `INSERT INTO staff_leave_requests
+           (employee_id, start_date, end_date, days_requested, reason)
+         VALUES (:emp, TO_DATE(:sd,'YYYY-MM-DD'), TO_DATE(:ed,'YYYY-MM-DD'), :days, :reason)
+         RETURNING request_id INTO :new_id`,
+        {
+          emp: req.staffUser.employeeId,
+          sd: startDate,
+          ed: endDate,
+          days: daysRequested || null,
+          reason: reason || null,
+          new_id: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT }
+        }
+      );
+      await conn.commit();
+      return result.outBinds.new_id[0];
+    });
+    res.json({ ok: true, requestId: newId });
+  } catch (err) {
+    console.error('staff leave-requests create error', err);
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.patch('/api/staff/leave-requests/:id/status', staffAuthMiddleware, requireStaffRole('hr', 'manager'), async (req, res) => {
+  const { status } = req.body || {};
+  if (!['approved', 'declined', 'pending'].includes(status)) {
+    return res.status(400).json({ ok: false, error: 'Invalid status' });
+  }
+  try {
+    await withConnection(async (conn) => {
+      await conn.execute(
+        `UPDATE staff_leave_requests
+            SET status = :status, decided_by = :by, decided_at = SYSTIMESTAMP
+          WHERE request_id = :id`,
+        { status, by: req.staffUser.employeeId, id: req.params.id }
+      );
+      await conn.commit();
+    });
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('staff leave-requests status error', err);
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+// ---- Lateness / illness reporting ----
+app.post('/api/staff/lateness', staffAuthMiddleware, async (req, res) => {
+  const { expectedTime, reason } = req.body || {};
+  try {
+    await withConnection(async (conn) => {
+      await conn.execute(
+        `INSERT INTO staff_lateness_reports (employee_id, expected_time, reason)
+         VALUES (:emp, :et, :reason)`,
+        { emp: req.staffUser.employeeId, et: expectedTime || null, reason: reason || null }
+      );
+      await conn.commit();
+    });
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('staff lateness error', err);
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.post('/api/staff/illness', staffAuthMiddleware, async (req, res) => {
+  const { expectedReturn, reason } = req.body || {};
+  try {
+    await withConnection(async (conn) => {
+      await conn.execute(
+        `INSERT INTO staff_illness_reports (employee_id, expected_return, reason)
+         VALUES (:emp, TO_DATE(:er,'YYYY-MM-DD'), :reason)`,
+        { emp: req.staffUser.employeeId, er: expectedReturn || null, reason: reason || null }
+      );
+      await conn.commit();
+    });
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('staff illness error', err);
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+// ---- ONE-TIME SETUP: seed a default password (= the employee's own Staff ID)
+//      for every staff_employees row that doesn't have a staff_auth row yet.
+//      Protected by STAFF_SEED_SECRET (set this env var on Render first).
+//      Call once after importing employee data, then consider removing this
+//      route or rotating STAFF_SEED_SECRET so it can't be called again. ----
+app.post('/api/staff/seed-default-passwords', async (req, res) => {
+  const { admin_secret } = req.body || {};
+  if (!process.env.STAFF_SEED_SECRET || admin_secret !== process.env.STAFF_SEED_SECRET) {
+    return res.status(403).json({ ok: false, error: 'Not permitted' });
+  }
+  try {
+    const seededIds = await withConnection(async (conn) => {
+      const empRs = await conn.execute(`SELECT employee_id FROM staff_employees`);
+      const empIds = lower(empRs.rows).map(r => r.employee_id);
+      const authRs = await conn.execute(`SELECT employee_id FROM staff_auth`);
+      const haveAuth = new Set(lower(authRs.rows).map(r => r.employee_id));
+      const toSeed = empIds.filter(id => !haveAuth.has(id));
+      for (const id of toSeed) {
+        const hash = await bcrypt.hash(String(id), 10); // default password = the employee's own Staff ID
+        await conn.execute(
+          `INSERT INTO staff_auth (employee_id, password_hash) VALUES (:id, :hash)`,
+          { id, hash }
+        );
+      }
+      await conn.commit();
+      return toSeed;
+    });
+    res.json({ ok: true, seeded_count: seededIds.length, seeded_ids: seededIds });
+  } catch (err) {
+    console.error('staff seed-default-passwords error', err);
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
 /* ---------------------------------------------------------
    STARTUP
    --------------------------------------------------------- */
