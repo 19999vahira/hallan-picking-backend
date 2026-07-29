@@ -1029,12 +1029,276 @@ app.delete('/api/items/:id', async (req, res) => {
 });
  
 /* ---------------------------------------------------------
+   SUPPLIER ORDERS
+   Search a supplier, then:
+     - Basic List: items that supplier supplies, ranked by sales over a
+       chosen number of weeks (from VESALES, joined via SUPPLIER_STOCK).
+     - Advanced List: a reorder suggestion per item — NOT real machine
+       learning, to be upfront about it. It's a recency-weighted average of
+       historical weekly sales (60% weight on the more recent half of the
+       chosen lookback window, 40% on the older half), projected across the
+       order cycle (time since last delivery, or 4 weeks if that isn't set
+       yet). Also shows a plain flat-average estimate alongside it for
+       comparison, current stock, and actual demand since the last delivery.
+     - Compare: predicted vs previous-period vs current-period actual sales.
+   Last delivery date is set manually per supplier (no delivery-records
+   table identified yet) — same manual-time pattern as Shelf Replenishment.
+   Requires these tables:
+     CREATE TABLE SUPPLIERS (
+       SUPPID NUMBER PRIMARY KEY,
+       NAME   VARCHAR2(200)
+     );
+     CREATE TABLE SUPPLIER_STOCK (
+       STOCKID NUMBER NOT NULL,
+       SUPPID  NUMBER NOT NULL,
+       PRIMARY KEY (STOCKID, SUPPID)
+     );
+     CREATE TABLE SUPPLIER_LAST_DELIVERY (
+       SUPPID           NUMBER PRIMARY KEY REFERENCES SUPPLIERS(SUPPID),
+       LAST_DELIVERY_AT TIMESTAMP
+     );
+   Password reuses the same APP_SETTINGS table as Wholesale Pricing, under
+   a different key ('SUPPLIER_ORDERS_PASSWORD') — no extra table needed.
+   --------------------------------------------------------- */
+const DEFAULT_SUPPLIER_ORDERS_PASSWORD = 'hallan2026';
+async function getStoredSupplierOrdersPassword(conn) {
+  const result = await conn.execute(
+    `SELECT SETTING_VALUE FROM APP_SETTINGS WHERE SETTING_KEY = 'SUPPLIER_ORDERS_PASSWORD'`
+  );
+  const rows = lower(result.rows);
+  return rows.length ? rows[0].setting_value : null;
+}
+app.post('/api/supplier-orders/auth/verify', async (req, res) => {
+  const { password } = req.body || {};
+  try {
+    const stored = await withConnection(conn => getStoredSupplierOrdersPassword(conn));
+    const ok = stored ? verifyPasswordAgainstStored(password, stored) : password === DEFAULT_SUPPLIER_ORDERS_PASSWORD;
+    res.json({ ok });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+app.post('/api/supplier-orders/auth/change', async (req, res) => {
+  const { old_password, new_password } = req.body || {};
+  if (!new_password || !new_password.trim()) {
+    return res.status(400).json({ error: 'new_password is required' });
+  }
+  try {
+    await withConnection(async conn => {
+      const stored = await getStoredSupplierOrdersPassword(conn);
+      const oldOk = stored ? verifyPasswordAgainstStored(old_password, stored) : old_password === DEFAULT_SUPPLIER_ORDERS_PASSWORD;
+      if (!oldOk) {
+        const err = new Error('Current password is incorrect');
+        err.statusCode = 401;
+        throw err;
+      }
+      await conn.execute(
+        `MERGE INTO APP_SETTINGS s
+         USING (SELECT 'SUPPLIER_ORDERS_PASSWORD' AS k, :new_hash AS v FROM dual) d
+         ON (s.SETTING_KEY = d.k)
+         WHEN MATCHED THEN UPDATE SET s.SETTING_VALUE = d.v
+         WHEN NOT MATCHED THEN INSERT (SETTING_KEY, SETTING_VALUE) VALUES (d.k, d.v)`,
+        { new_hash: hashPassword(new_password.trim()) },
+        { autoCommit: true }
+      );
+    });
+    res.json({ ok: true });
+  } catch (e) {
+    if (e.statusCode === 401) return res.status(401).json({ error: e.message });
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ---- Supplier search ----
+app.get('/api/suppliers/search', async (req, res) => {
+  const q = (req.query.q || '').trim();
+  if (!q) return res.json({ items: [] });
+  try {
+    const words = q.toLowerCase().split(/\s+/).filter(Boolean);
+    const binds = {};
+    const matchExprs = words.map((w, i) => {
+      binds['w' + i] = w;
+      return `CASE WHEN UPPER(NAME) LIKE '%' || UPPER(:w${i}) || '%' THEN 1 ELSE 0 END`;
+    });
+    const orClauses = words.map((w, i) => `UPPER(NAME) LIKE '%' || UPPER(:w${i}) || '%'`).join(' OR ');
+    const result = await withConnection(conn => conn.execute(
+      `SELECT SUPPID, NAME FROM (
+         SELECT SUPPID, NAME, (${matchExprs.join(' + ')}) AS MATCH_COUNT
+         FROM SUPPLIERS WHERE ${orClauses}
+       )
+       ORDER BY MATCH_COUNT DESC, NAME
+       FETCH FIRST 25 ROWS ONLY`,
+      binds
+    ));
+    res.json({ items: lower(result.rows) });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Last delivery: get / set manually ----
+app.get('/api/suppliers/:suppId/last-delivery', async (req, res) => {
+  const { suppId } = req.params;
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT LAST_DELIVERY_AT FROM SUPPLIER_LAST_DELIVERY WHERE SUPPID = :suppId`,
+      { suppId }
+    ));
+    const rows = lower(result.rows);
+    res.json({ last_delivery_at: rows.length ? rows[0].last_delivery_at : null });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+app.post('/api/suppliers/:suppId/last-delivery', async (req, res) => {
+  const { suppId } = req.params;
+  const { last_delivery_at } = req.body || {};
+  const parsed = last_delivery_at ? new Date(last_delivery_at) : new Date();
+  if (isNaN(parsed.getTime())) return res.status(400).json({ error: 'Invalid date/time' });
+  try {
+    await withConnection(conn => conn.execute(
+      `MERGE INTO SUPPLIER_LAST_DELIVERY s
+       USING (SELECT :suppId AS k FROM dual) d
+       ON (s.SUPPID = d.k)
+       WHEN MATCHED THEN UPDATE SET s.LAST_DELIVERY_AT = :dt
+       WHEN NOT MATCHED THEN INSERT (SUPPID, LAST_DELIVERY_AT) VALUES (d.k, :dt)`,
+      { suppId, dt: parsed },
+      { autoCommit: true }
+    ));
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Basic List: items this supplier supplies, ranked by sales over N weeks ----
+app.get('/api/suppliers/:suppId/basic-list', async (req, res) => {
+  const { suppId } = req.params;
+  const weeks = Number(req.query.weeks) || 4;
+  try {
+    const since = new Date(Date.now() - weeks * 7 * 86400000);
+    const result = await withConnection(conn => conn.execute(
+      `SELECT s.STOCKID, s.NAME, NVL(SUM(v.SELL_QTY), 0) AS QTY_SOLD
+       FROM SUPPLIER_STOCK ss
+       JOIN VESTOCK s ON s.STOCKID = ss.STOCKID
+       LEFT JOIN VESALES v ON v.STOCKID = ss.STOCKID AND v.TRANS_DATE >= :since
+       WHERE ss.SUPPID = :suppId
+       GROUP BY s.STOCKID, s.NAME
+       ORDER BY QTY_SOLD DESC, s.NAME`,
+      { suppId, since }
+    ));
+    res.json({ items: lower(result.rows), weeks });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Advanced List: reorder suggestion per item ----
+app.get('/api/suppliers/:suppId/advanced-list', async (req, res) => {
+  const { suppId } = req.params;
+  const months = Number(req.query.months) || 6;
+  try {
+    const data = await withConnection(async conn => {
+      const deliveryResult = await conn.execute(
+        `SELECT LAST_DELIVERY_AT FROM SUPPLIER_LAST_DELIVERY WHERE SUPPID = :suppId`,
+        { suppId }
+      );
+      const deliveryRows = lower(deliveryResult.rows);
+      const lastDeliveryAt = deliveryRows.length ? deliveryRows[0].last_delivery_at : null;
+
+      const now = new Date();
+      const lookbackDays = months * 30;
+      const startDate = new Date(now - lookbackDays * 86400000);
+      const midDate = new Date(now - (lookbackDays / 2) * 86400000);
+      const sinceDeliveryDate = lastDeliveryAt || new Date(now - 36500 * 86400000); // effectively "never" if unset
+
+      const result = await conn.execute(
+        `SELECT s.STOCKID, s.NAME, s.QUANTITY AS CURRENT_STOCK,
+                NVL(SUM(CASE WHEN v.TRANS_DATE >= :midDate THEN v.SELL_QTY ELSE 0 END), 0) AS RECENT_QTY,
+                NVL(SUM(CASE WHEN v.TRANS_DATE >= :startDate AND v.TRANS_DATE < :midDate THEN v.SELL_QTY ELSE 0 END), 0) AS OLDER_QTY,
+                NVL(SUM(CASE WHEN v.TRANS_DATE >= :sinceDeliveryDate THEN v.SELL_QTY ELSE 0 END), 0) AS SINCE_DELIVERY_QTY
+         FROM SUPPLIER_STOCK ss
+         JOIN VESTOCK s ON s.STOCKID = ss.STOCKID
+         LEFT JOIN VESALES v ON v.STOCKID = ss.STOCKID AND v.TRANS_DATE >= :startDate
+         WHERE ss.SUPPID = :suppId
+         GROUP BY s.STOCKID, s.NAME, s.QUANTITY
+         ORDER BY s.NAME`,
+        { suppId, startDate, midDate, sinceDeliveryDate }
+      );
+
+      const halfWeeks = lookbackDays / 2 / 7;
+      const orderCycleWeeks = lastDeliveryAt
+        ? Math.max(1, (now - new Date(lastDeliveryAt)) / (7 * 86400000))
+        : 4;
+
+      const items = lower(result.rows).map(r => {
+        const recentRate = r.recent_qty / halfWeeks;
+        const olderRate = r.older_qty / halfWeeks;
+        const trendWeightedRate = 0.6 * recentRate + 0.4 * olderRate;
+        const flatRate = (r.recent_qty + r.older_qty) / (halfWeeks * 2);
+        return {
+          item_name: r.name,
+          current_stock: r.current_stock,
+          basic_avg_estimate: Math.round(flatRate * orderCycleWeeks),
+          predicted_reorder_qty: Math.round(trendWeightedRate * orderCycleWeeks),
+          actual_since_last_delivery: lastDeliveryAt ? r.since_delivery_qty : null
+        };
+      });
+
+      return { items, lastDeliveryAt, orderCycleWeeks };
+    });
+    res.json({
+      items: data.items,
+      months,
+      last_delivery_at: data.lastDeliveryAt,
+      order_cycle_weeks: Math.round(data.orderCycleWeeks * 10) / 10
+    });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Compare: predicted vs previous-period actual vs current-period actual ----
+app.get('/api/suppliers/:suppId/compare', async (req, res) => {
+  const { suppId } = req.params;
+  const weeks = Number(req.query.weeks) || 4;
+  try {
+    const now = new Date();
+    const currentStart = new Date(now - weeks * 7 * 86400000);
+    const previousStart = new Date(now - weeks * 2 * 7 * 86400000);
+    // Trend rate is always based on a fixed 6-month base, regardless of the
+    // comparison window length, so short windows don't produce a noisy trend
+    const trendBaseDays = 180;
+    const trendStart = new Date(now - trendBaseDays * 86400000);
+    const trendMid = new Date(now - (trendBaseDays / 2) * 86400000);
+
+    const result = await withConnection(conn => conn.execute(
+      `SELECT s.STOCKID, s.NAME,
+              NVL(SUM(CASE WHEN v.TRANS_DATE >= :currentStart THEN v.SELL_QTY ELSE 0 END), 0) AS CURRENT_QTY,
+              NVL(SUM(CASE WHEN v.TRANS_DATE >= :previousStart AND v.TRANS_DATE < :currentStart THEN v.SELL_QTY ELSE 0 END), 0) AS PREVIOUS_QTY,
+              NVL(SUM(CASE WHEN v.TRANS_DATE >= :trendMid THEN v.SELL_QTY ELSE 0 END), 0) AS TREND_RECENT_QTY,
+              NVL(SUM(CASE WHEN v.TRANS_DATE >= :trendStart AND v.TRANS_DATE < :trendMid THEN v.SELL_QTY ELSE 0 END), 0) AS TREND_OLDER_QTY
+       FROM SUPPLIER_STOCK ss
+       JOIN VESTOCK s ON s.STOCKID = ss.STOCKID
+       LEFT JOIN VESALES v ON v.STOCKID = ss.STOCKID AND v.TRANS_DATE >= :trendStart
+       WHERE ss.SUPPID = :suppId
+       GROUP BY s.STOCKID, s.NAME
+       ORDER BY s.NAME`,
+      { suppId, currentStart, previousStart, trendStart, trendMid }
+    ));
+
+    const trendHalfWeeks = trendBaseDays / 2 / 7;
+    const items = lower(result.rows).map(r => {
+      const recentRate = r.trend_recent_qty / trendHalfWeeks;
+      const olderRate = r.trend_older_qty / trendHalfWeeks;
+      const trendWeightedRate = 0.6 * recentRate + 0.4 * olderRate;
+      return {
+        item_name: r.name,
+        predicted_qty: Math.round(trendWeightedRate * weeks),
+        previous_period_qty: r.previous_qty,
+        current_period_qty: r.current_qty
+      };
+    });
+    res.json({ items, weeks });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+ 
+/* ---------------------------------------------------------
    RETAIL LISTS (Making List + Picking List workflow)
    Requires RETAIL_LISTS and RETAIL_LIST_ITEMS tables — see retail_schema.sql
    RETAIL_LIST_ITEMS now also needs a QTY_PICKED column — see the
    ALTER TABLE statement noted above this file.
    --------------------------------------------------------- */
- 
+
 // ---- Lists: list all (with item + fully-picked counts) ----
 app.get('/api/retail/lists', async (req, res) => {
   try {
