@@ -296,7 +296,7 @@ app.get('/api/stock/info', async (req, res) => {
 app.get('/api/wholesale/pricing', async (req, res) => {
   try {
     const result = await withConnection(conn => conn.execute(
-      `SELECT STOCK_NAME, SUPPCOST_NET, PRICE_NET, PRICENAME, DEPARTMENT_NAME
+      `SELECT STOCK_NAME, SUPPCOST_NET, PRICE_NET, PRICENAME, DEPARTMENT_NAME, VATID
        FROM WHOLESALE_PRICING
        ORDER BY DEPARTMENT_NAME, STOCK_NAME`
     ));
