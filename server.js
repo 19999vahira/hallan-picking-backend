@@ -1310,11 +1310,11 @@ app.get('/api/invoices/notes', async (req, res) => {
   const postDateClause = status === 'pending' ? 'POSTDATE IS NULL' : 'POSTDATE IS NOT NULL';
   try {
     const result = await withConnection(conn => conn.execute(
-      `SELECT SUPPID, RECNOTEREF, SUPPLIER_NAME, RECDATE, POSTDATE,
+      `SELECT SUPPID, RECNOTEID, RECNOTEREF, SUPPLIER_NAME, RECDATE, POSTDATE,
               COUNT(*) AS ITEM_COUNT, SUM(NET_VALUE) AS TOTAL_NET, SUM(VAT_VALUE) AS TOTAL_VAT
        FROM GOODS_RECEIVED_NOTES
        WHERE ${postDateClause}
-       GROUP BY SUPPID, RECNOTEREF, SUPPLIER_NAME, RECDATE, POSTDATE
+       GROUP BY SUPPID, RECNOTEID, RECNOTEREF, SUPPLIER_NAME, RECDATE, POSTDATE
        ORDER BY RECDATE DESC`
     ));
     res.json({ notes: lower(result.rows), status });
@@ -1322,15 +1322,15 @@ app.get('/api/invoices/notes', async (req, res) => {
 });
 
 // ---- Note detail: line items for one note ----
-app.get('/api/invoices/notes/:suppid/:recnoteref/items', async (req, res) => {
-  const { suppid, recnoteref } = req.params;
+app.get('/api/invoices/notes/:suppid/:recnoteid/items', async (req, res) => {
+  const { suppid, recnoteid } = req.params;
   try {
     const result = await withConnection(conn => conn.execute(
       `SELECT STOCKID, STOCK_NAME, QTY, NET_VALUE, VAT_VALUE
        FROM GOODS_RECEIVED_NOTES
-       WHERE SUPPID = :suppid AND RECNOTEREF = :recnoteref
+       WHERE SUPPID = :suppid AND RECNOTEID = :recnoteid
        ORDER BY STOCK_NAME`,
-      { suppid, recnoteref }
+      { suppid, recnoteid }
     ));
     const items = lower(result.rows).map(r => ({
       stockid: r.stockid,
