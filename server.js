@@ -10,7 +10,7 @@ const jwt = require('jsonwebtoken');
  
 const app = express();
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: '25mb' }));
 
 // Serves the staff portal's static frontend (rewired index.html) at /staff-portal/
 app.use('/staff-portal', express.static(path.join(__dirname, 'staff-portal-frontend')));
@@ -1346,6 +1346,83 @@ app.get('/api/invoices/notes/:suppid/:recnoteid/items', async (req, res) => {
     }));
     res.json({ items });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+/* ---------------------------------------------------------
+   AUTOMATED INVOICE CHECK — extracts product lines from photos of a
+   physical invoice using Google's Gemini API (vision), instead of the
+   old in-browser Tesseract OCR + regex guessing (which struggled on
+   real-world creased/annotated photos).
+   Requires a GEMINI_API_KEY env var — get a free key at
+   https://aistudio.google.com/apikey (free tier: no card required,
+   rate-limited per minute/day; see Google's docs for current limits).
+   Accepts one or more images (multiple images = multiple pages of the
+   SAME invoice) as { images: [{ mimeType, data (base64) }, ...] } and
+   returns { items: [{ product_name, qty, unit_price, net_value }, ...] }.
+   --------------------------------------------------------- */
+app.post('/api/invoices/ocr-extract', async (req, res) => {
+  const { images } = req.body || {};
+  if (!Array.isArray(images) || images.length === 0) {
+    return res.status(400).json({ error: 'Send at least one image' });
+  }
+  if (!process.env.GEMINI_API_KEY) {
+    return res.status(500).json({ error: 'GEMINI_API_KEY is not configured on the server' });
+  }
+  try {
+    const parts = [
+      {
+        text: 'You are reading one or more photos of the SAME physical supplier invoice ' +
+          '(multiple photos = multiple pages of one invoice). Extract every product line item ' +
+          'across all the images and return ONLY a JSON array (no markdown, no code fences, no ' +
+          'commentary) where each item is: {"product_name": string, "qty": number, ' +
+          '"unit_price": number|null, "net_value": number|null}. Use the quantity actually ' +
+          'ordered/delivered (the QTY column) — never a product code, pack size, or barcode digit. ' +
+          "If a value isn't printed or is illegible, use null for it rather than guessing. Skip " +
+          'header/footer/bank-detail/totals lines — only individual product rows.'
+      },
+      ...images.map(img => ({
+        inline_data: {
+          mime_type: (img && img.mimeType) || 'image/jpeg',
+          data: (img && img.data) || ''
+        }
+      }))
+    ];
+
+    const geminiRes = await fetch(
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=' +
+        process.env.GEMINI_API_KEY,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ role: 'user', parts }],
+          generationConfig: { temperature: 0, responseMimeType: 'application/json' }
+        })
+      }
+    );
+    if (!geminiRes.ok) {
+      const errText = await geminiRes.text();
+      console.error('Gemini API error:', geminiRes.status, errText);
+      return res.status(502).json({ error: 'Gemini API request failed (' + geminiRes.status + ')' });
+    }
+    const geminiData = await geminiRes.json();
+    const rawText = (geminiData?.candidates?.[0]?.content?.parts || [])
+      .map(p => p.text || '')
+      .join('');
+    let items;
+    try {
+      items = JSON.parse(rawText);
+    } catch (e) {
+      // Fallback in case the model wrapped the JSON in code fences anyway
+      const cleaned = rawText.replace(/```json|```/g, '').trim();
+      items = JSON.parse(cleaned);
+    }
+    if (!Array.isArray(items)) items = [];
+    res.json({ items });
+  } catch (e) {
+    console.error('invoice ocr-extract error', e);
+    res.status(500).json({ error: e.message });
+  }
 });
  
 /* ---------------------------------------------------------
