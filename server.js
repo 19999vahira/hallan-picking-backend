@@ -1298,7 +1298,7 @@ app.get('/api/suppliers/:suppId/compare', async (req, res) => {
    Uses the existing GOODS_RECEIVED_NOTES table (already created and synced).
 
    NOTE: Cost Price is computed here as NET_VALUE / QTY. Retail Price
-   (PRICEID 1) and Online Price (PRICEID 2) come from VESTOCKPRICES via
+   (PRICEID 1) and Online Price (PRICEID 3) come from VESTOCKPRICES via
    the sync in test_oracle.py. Pack Size is NOT in GOODS_RECEIVED_NOTES or
    the Firebird extraction behind it and still comes back as null until a
    real source table/column is identified and added to the sync.
