@@ -1299,9 +1299,9 @@ app.get('/api/suppliers/:suppId/compare', async (req, res) => {
 
    NOTE: Cost Price is computed here as NET_VALUE / QTY. Retail Price
    (PRICEID 1) and Online Price (PRICEID 3) come from VESTOCKPRICES via
-   the sync in test_oracle.py. Pack Size is NOT in GOODS_RECEIVED_NOTES or
-   the Firebird extraction behind it and still comes back as null until a
-   real source table/column is identified and added to the sync.
+   the sync in test_oracle.py. Pack Size and VAT code (VATID) come from
+   VESUPPSTOCK, matched on both STOCKID and SUPPID since they can differ
+   by supplier for the same stock item.
    --------------------------------------------------------- */
 
 // ---- Notes list: one row per note (grouped by supplier + reference), pending or received ----
@@ -1326,7 +1326,7 @@ app.get('/api/invoices/notes/:suppid/:recnoteid/items', async (req, res) => {
   const { suppid, recnoteid } = req.params;
   try {
     const result = await withConnection(conn => conn.execute(
-      `SELECT STOCKID, STOCK_NAME, QTY, NET_VALUE, VAT_VALUE, RETAIL_PRICE, ONLINE_PRICE
+      `SELECT STOCKID, STOCK_NAME, QTY, NET_VALUE, VAT_VALUE, RETAIL_PRICE, ONLINE_PRICE, PACK_SIZE, VATID
        FROM GOODS_RECEIVED_NOTES
        WHERE SUPPID = :suppid AND RECNOTEID = :recnoteid
        ORDER BY STOCK_NAME`,
@@ -1341,8 +1341,8 @@ app.get('/api/invoices/notes/:suppid/:recnoteid/items', async (req, res) => {
       cost_price: (r.qty && r.qty !== 0) ? r.net_value / r.qty : null,
       retail_price: r.retail_price,
       online_price: r.online_price,
-      // TODO: not in GOODS_RECEIVED_NOTES yet — wire up once the source is identified
-      pack_size: null
+      pack_size: r.pack_size,
+      vatid: r.vatid
     }));
     res.json({ items });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
