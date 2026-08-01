@@ -1291,6 +1291,61 @@ app.get('/api/suppliers/:suppId/compare', async (req, res) => {
     res.json({ items, weeks });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
+
+/* ---------------------------------------------------------
+   INVOICES (Goods Received Notes)
+   Pending vs Received is purely POSTDATE: NULL = pending, not-null = received.
+   Uses the existing GOODS_RECEIVED_NOTES table (already created and synced).
+
+   NOTE: Selling Price and Pack Size are NOT in GOODS_RECEIVED_NOTES or the
+   Firebird extraction behind it — only cost-side data (NET_VALUE, VAT_VALUE,
+   QTY) is available. Cost Price is computed here as NET_VALUE / QTY.
+   Selling Price and Pack Size come back as null until a real source table/
+   column is identified and added to the sync.
+   --------------------------------------------------------- */
+
+// ---- Notes list: one row per note (grouped by supplier + reference), pending or received ----
+app.get('/api/invoices/notes', async (req, res) => {
+  const status = req.query.status === 'received' ? 'received' : 'pending';
+  const postDateClause = status === 'pending' ? 'POSTDATE IS NULL' : 'POSTDATE IS NOT NULL';
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT SUPPID, RECNOTEREF, SUPPLIER_NAME, RECDATE, POSTDATE,
+              COUNT(*) AS ITEM_COUNT, SUM(NET_VALUE) AS TOTAL_NET, SUM(VAT_VALUE) AS TOTAL_VAT
+       FROM GOODS_RECEIVED_NOTES
+       WHERE ${postDateClause}
+       GROUP BY SUPPID, RECNOTEREF, SUPPLIER_NAME, RECDATE, POSTDATE
+       ORDER BY RECDATE DESC`
+    ));
+    res.json({ notes: lower(result.rows), status });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Note detail: line items for one note ----
+app.get('/api/invoices/notes/:suppid/:recnoteref/items', async (req, res) => {
+  const { suppid, recnoteref } = req.params;
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT STOCKID, STOCK_NAME, QTY, NET_VALUE, VAT_VALUE
+       FROM GOODS_RECEIVED_NOTES
+       WHERE SUPPID = :suppid AND RECNOTEREF = :recnoteref
+       ORDER BY STOCK_NAME`,
+      { suppid, recnoteref }
+    ));
+    const items = lower(result.rows).map(r => ({
+      stockid: r.stockid,
+      stock_name: r.stock_name,
+      qty: r.qty,
+      net_value: r.net_value,
+      vat_value: r.vat_value,
+      cost_price: (r.qty && r.qty !== 0) ? r.net_value / r.qty : null,
+      // TODO: not in GOODS_RECEIVED_NOTES yet — wire up once the source is identified
+      selling_price: null,
+      pack_size: null
+    }));
+    res.json({ items });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
  
 /* ---------------------------------------------------------
    RETAIL LISTS (Making List + Picking List workflow)
