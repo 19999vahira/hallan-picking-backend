@@ -1297,11 +1297,11 @@ app.get('/api/suppliers/:suppId/compare', async (req, res) => {
    Pending vs Received is purely POSTDATE: NULL = pending, not-null = received.
    Uses the existing GOODS_RECEIVED_NOTES table (already created and synced).
 
-   NOTE: Selling Price and Pack Size are NOT in GOODS_RECEIVED_NOTES or the
-   Firebird extraction behind it — only cost-side data (NET_VALUE, VAT_VALUE,
-   QTY) is available. Cost Price is computed here as NET_VALUE / QTY.
-   Selling Price and Pack Size come back as null until a real source table/
-   column is identified and added to the sync.
+   NOTE: Cost Price is computed here as NET_VALUE / QTY. Retail Price
+   (PRICEID 1) and Online Price (PRICEID 2) come from VESTOCKPRICES via
+   the sync in test_oracle.py. Pack Size is NOT in GOODS_RECEIVED_NOTES or
+   the Firebird extraction behind it and still comes back as null until a
+   real source table/column is identified and added to the sync.
    --------------------------------------------------------- */
 
 // ---- Notes list: one row per note (grouped by supplier + reference), pending or received ----
@@ -1326,7 +1326,7 @@ app.get('/api/invoices/notes/:suppid/:recnoteid/items', async (req, res) => {
   const { suppid, recnoteid } = req.params;
   try {
     const result = await withConnection(conn => conn.execute(
-      `SELECT STOCKID, STOCK_NAME, QTY, NET_VALUE, VAT_VALUE
+      `SELECT STOCKID, STOCK_NAME, QTY, NET_VALUE, VAT_VALUE, RETAIL_PRICE, ONLINE_PRICE
        FROM GOODS_RECEIVED_NOTES
        WHERE SUPPID = :suppid AND RECNOTEID = :recnoteid
        ORDER BY STOCK_NAME`,
@@ -1339,8 +1339,9 @@ app.get('/api/invoices/notes/:suppid/:recnoteid/items', async (req, res) => {
       net_value: r.net_value,
       vat_value: r.vat_value,
       cost_price: (r.qty && r.qty !== 0) ? r.net_value / r.qty : null,
+      retail_price: r.retail_price,
+      online_price: r.online_price,
       // TODO: not in GOODS_RECEIVED_NOTES yet — wire up once the source is identified
-      selling_price: null,
       pack_size: null
     }));
     res.json({ items });
