@@ -1374,11 +1374,17 @@ app.post('/api/invoices/ocr-extract', async (req, res) => {
         text: 'You are reading one or more photos of the SAME physical supplier invoice ' +
           '(multiple photos = multiple pages of one invoice). Extract every product line item ' +
           'across all the images and return ONLY a JSON array (no markdown, no code fences, no ' +
-          'commentary) where each item is: {"product_name": string, "qty": number, ' +
-          '"unit_price": number|null, "net_value": number|null}. Use the quantity actually ' +
-          'ordered/delivered (the QTY column) — never a product code, pack size, or barcode digit. ' +
-          "If a value isn't printed or is illegible, use null for it rather than guessing. Skip " +
-          'header/footer/bank-detail/totals lines — only individual product rows.'
+          'commentary) where each item is: {"product_name": string, "case_qty": number, ' +
+          '"units_per_case": number, "qty": number, "unit_price": number|null, ' +
+          '"net_value": number|null}. ' +
+          '"case_qty" is the number actually printed in the invoice\'s QTY column (usually a ' +
+          'case/carton count). "units_per_case" is the case/pack multiplier printed in the ' +
+          "product description, if any — e.g. \"Cs1x6\", \"1x6\", \"Case of 6\", \"Cs 12\" all mean " +
+          '6 (or 12) individual units per case; if the description shows no such multiplier, use 1. ' +
+          '"qty" MUST equal case_qty × units_per_case — the total individual units received, which ' +
+          'is what stock records track, NOT just the case count. Never pull qty from a product code ' +
+          "or barcode digit. If a value isn't printed or is illegible, use null for it rather than " +
+          'guessing. Skip header/footer/bank-detail/totals lines — only individual product rows.'
       },
       ...images.map(img => ({
         inline_data: {
