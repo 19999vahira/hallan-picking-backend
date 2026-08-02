@@ -8,6 +8,17 @@ const AdmZip = require('adm-zip');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
  
+/* ---------------------------------------------------------
+   TIME ZONE: everything in this app (shelf replenishment
+   timestamps in particular) is UK time. Pinning process.env.TZ
+   here — instead of trusting whatever timezone the host happens
+   to be set to — makes every `new Date()` / date formatting call
+   in this file behave as UK wall-clock time (GMT in winter, BST
+   in summer), consistently, regardless of the server's own default.
+   This must be set before anything else touches Date/Oracle.
+   --------------------------------------------------------- */
+process.env.TZ = 'Europe/London';
+
 const app = express();
 app.use(cors());
 app.use(express.json({ limit: '25mb' }));
@@ -596,6 +607,24 @@ app.delete('/api/location/rows/:id', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
+// ---- Helper: where (if anywhere) is this stockid already filed? Used to stop
+//      the same product being filed at more than one location. ----
+async function findExistingLocationForStockid(conn, stockid, excludeItemRowId) {
+  if (!stockid) return null;
+  const result = await conn.execute(
+    `SELECT i.ITEM_ROW_ID, i.ROW_ID, a.ROW_NAME, sh.SHELF_ID, sh.SHELF_NAME, z.ZONE_ID, z.ZONE_NAME
+     FROM LOCATION_ROW_ITEMS i
+     JOIN LOCATION_ROWS a ON a.ROW_ID = i.ROW_ID
+     JOIN LOCATION_SHELVES sh ON sh.SHELF_ID = a.SHELF_ID
+     JOIN LOCATION_ZONES z ON z.ZONE_ID = sh.ZONE_ID
+     WHERE i.STOCKID = :stockid
+     ORDER BY i.ITEM_ROW_ID`,
+    { stockid }
+  );
+  const rows = lower(result.rows).filter(r => r.item_row_id !== Number(excludeItemRowId));
+  return rows.length ? rows[0] : null;
+}
+
 // ---- Row products: list (with live stock, matched by stockid or, failing that, by name) ----
 app.get('/api/location/rows/:rowId/items', async (req, res) => {
   const { rowId } = req.params;
@@ -611,24 +640,103 @@ app.get('/api/location/rows/:rowId/items', async (req, res) => {
     res.json({ items: lower(result.rows) });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
-// ---- Row products: add (via search or barcode scan) ----
+// ---- Row products: add (via search or barcode scan).
+//      DUPLICATE-LOCATION CHECK: a product should live at exactly one
+//      location. If this stockid is already filed somewhere else, we
+//      refuse (409) and tell the caller where it already is, instead of
+//      silently creating a second entry. Pass force:true to move it —
+//      the old entry is deleted and the new one inserted in the same
+//      transaction, so the product is never present at two locations
+//      at once. Items with no stockid (name-only entries) can't be
+//      checked this way and are inserted as before. ----
 app.post('/api/location/rows/:rowId/items', async (req, res) => {
   const { rowId } = req.params;
-  const { item_name, stockid, barcode } = req.body || {};
+  const { item_name, stockid, barcode, force } = req.body || {};
   if (!item_name || !item_name.trim()) return res.status(400).json({ error: 'item_name is required' });
   try {
-    const result = await withConnection(conn => conn.execute(
-      `INSERT INTO LOCATION_ROW_ITEMS (ROW_ID, ITEM_NAME, STOCKID, BARCODE)
-       VALUES (:rid, :item_name, :stockid, :barcode)
-       RETURNING ITEM_ROW_ID INTO :new_id`,
-      {
-        rid: rowId, item_name: item_name.trim(), stockid: stockid || null, barcode: barcode || null,
-        new_id: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT }
-      },
-      { autoCommit: true }
-    ));
-    res.json({ new_id: result.outBinds.new_id[0] });
-  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+    const result = await withConnection(async conn => {
+      if (stockid) {
+        const existing = await findExistingLocationForStockid(conn, stockid, null);
+        if (existing) {
+          if (!force) {
+            const err = new Error(
+              `${item_name.trim()} is already filed at ${existing.zone_name} / ${existing.shelf_name} / Row ${existing.row_name}`
+            );
+            err.statusCode = 409;
+            err.existing = existing;
+            throw err;
+          }
+          // force: move it — remove the old filing so it's never in two places at once
+          await conn.execute(
+            `DELETE FROM LOCATION_ROW_ITEMS WHERE ITEM_ROW_ID = :id`,
+            { id: existing.item_row_id }
+          );
+        }
+      }
+      const insertResult = await conn.execute(
+        `INSERT INTO LOCATION_ROW_ITEMS (ROW_ID, ITEM_NAME, STOCKID, BARCODE)
+         VALUES (:rid, :item_name, :stockid, :barcode)
+         RETURNING ITEM_ROW_ID INTO :new_id`,
+        {
+          rid: rowId, item_name: item_name.trim(), stockid: stockid || null, barcode: barcode || null,
+          new_id: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT }
+        }
+      );
+      await conn.commit();
+      return insertResult.outBinds.new_id[0];
+    });
+    res.json({ new_id: result });
+  } catch (e) {
+    if (e.statusCode === 409) {
+      return res.status(409).json({ error: e.message, existing: e.existing });
+    }
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ---- One-off cleanup: find stockids filed at more than one location and
+//      collapse each down to a single filing (the earliest one added).
+//      Run this once to clean up any duplicates that already exist from
+//      before the check above was added; safe to call again later since
+//      it's a no-op once everything is unique. ----
+app.post('/api/location/dedupe-items', async (req, res) => {
+  try {
+    const removed = await withConnection(async conn => {
+      const dupResult = await conn.execute(
+        `SELECT STOCKID FROM LOCATION_ROW_ITEMS
+         WHERE STOCKID IS NOT NULL
+         GROUP BY STOCKID HAVING COUNT(*) > 1`
+      );
+      const dupStockIds = lower(dupResult.rows).map(r => r.stockid);
+      const removedItems = [];
+      for (const stockid of dupStockIds) {
+        const rowsResult = await conn.execute(
+          `SELECT i.ITEM_ROW_ID, i.ITEM_NAME, i.ADDED_AT, z.ZONE_NAME, sh.SHELF_NAME, a.ROW_NAME
+           FROM LOCATION_ROW_ITEMS i
+           JOIN LOCATION_ROWS a ON a.ROW_ID = i.ROW_ID
+           JOIN LOCATION_SHELVES sh ON sh.SHELF_ID = a.SHELF_ID
+           JOIN LOCATION_ZONES z ON z.ZONE_ID = sh.ZONE_ID
+           WHERE i.STOCKID = :stockid
+           ORDER BY i.ADDED_AT ASC, i.ITEM_ROW_ID ASC`,
+          { stockid }
+        );
+        const rows = lower(rowsResult.rows);
+        // Keep the first (earliest-added) filing, remove the rest
+        const toRemove = rows.slice(1);
+        for (const r of toRemove) {
+          await conn.execute(`DELETE FROM LOCATION_ROW_ITEMS WHERE ITEM_ROW_ID = :id`, { id: r.item_row_id });
+          removedItems.push(r);
+        }
+      }
+      await conn.commit();
+      return removedItems;
+    });
+    res.json({ ok: true, removed_count: removed.length, removed });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
 });
 // ---- Row products: remove ----
 app.delete('/api/location/items/:id', async (req, res) => {
@@ -660,6 +768,12 @@ app.delete('/api/location/items/:id', async (req, res) => {
    enough of it (or it's joined by another sale of the same item) to be
    worth printing. Once an item crosses the threshold it prints in full
    (window sales + everything carried) and its carry-forward resets to zero.
+
+   NOTE ON DUPLICATES: a product can now only be filed at one location
+   (see the duplicate-location check on POST /api/location/rows/:rowId/items),
+   so a stockid can no longer show up under two different shelves at once.
+   The DISTINCT below still protects against the same stockid appearing
+   twice within a single shelf's own rows.
 
    VESALES.TRANS_DATE (Oracle-side) holds the sale datetime, populated by
    test_oracle.py joining Firebird's VESALES to its VETRANS header table on
@@ -1371,20 +1485,33 @@ app.post('/api/invoices/ocr-extract', async (req, res) => {
   try {
     const parts = [
       {
-        text: 'You are reading one or more photos of the SAME physical supplier invoice ' +
-          '(multiple photos = multiple pages of one invoice). Extract every product line item ' +
-          'across all the images and return ONLY a JSON array (no markdown, no code fences, no ' +
-          'commentary) where each item is: {"product_name": string, "case_qty": number, ' +
-          '"units_per_case": number, "qty": number, "unit_price": number|null, ' +
-          '"net_value": number|null}. ' +
-          '"case_qty" is the number actually printed in the invoice\'s QTY column (usually a ' +
-          'case/carton count). "units_per_case" is the case/pack multiplier printed in the ' +
-          "product description, if any — e.g. \"Cs1x6\", \"1x6\", \"Case of 6\", \"Cs 12\" all mean " +
-          '6 (or 12) individual units per case; if the description shows no such multiplier, use 1. ' +
-          '"qty" MUST equal case_qty × units_per_case — the total individual units received, which ' +
-          'is what stock records track, NOT just the case count. Never pull qty from a product code ' +
-          "or barcode digit. If a value isn't printed or is illegible, use null for it rather than " +
-          'guessing. Skip header/footer/bank-detail/totals lines — only individual product rows.'
+        text: 'You are reading one or more photos of the SAME physical supplier document ' +
+          '(multiple photos = multiple pages of one document). It may be a formal printed invoice ' +
+          'with a QTY column and a pack notation like "Cs1x6" in the product description, OR a ' +
+          'handwritten/printed pick list where the case size is embedded directly in the product ' +
+          'name (e.g. "Haribo x30 Happy Cherries" means 30 units per case) and the quantity ordered ' +
+          'is a handwritten number/tally mark to the left of each line. Handle both formats. ' +
+          'Extract every product line item across all the images and return ONLY a JSON array (no ' +
+          'markdown, no code fences, no commentary) where each item is: {"product_name": string, ' +
+          '"case_qty": number, "units_per_case": number, "qty": number, "case_price": number|null, ' +
+          '"unit_price": number|null}. ' +
+          '"case_qty" is the number of cases/cartons ordered — the printed QTY column value on a ' +
+          'formal invoice, or the handwritten count to the left of the line on a pick list. ' +
+          '"units_per_case" is the case/pack multiplier for that product — from notation like ' +
+          '"Cs1x6", "1x6", "Case of 6", "Cs 12" in the description, OR from an "x<number>" prefix ' +
+          'directly in the product name on a pick list (e.g. "x30" means 30); if truly no multiplier ' +
+          'is shown anywhere, use 1. Read this multiplier carefully and independently for each line — ' +
+          "do not reuse the previous line's value. " +
+          '"qty" MUST equal case_qty × units_per_case — the total individual units received, which is ' +
+          'what stock records track, NOT just the case count. ' +
+          '"case_price" is the price printed per case/carton (the "Price" or "Net Price" column, or ' +
+          'the price figure on a pick list row), if shown. ' +
+          '"unit_price" MUST equal case_price ÷ units_per_case — the price per individual unit, so it ' +
+          'is comparable to a per-unit stock cost, not a per-case price. ' +
+          'Never pull qty or price from a product code or barcode digit. If a value isn\'t printed, ' +
+          "isn't handwritten anywhere on the line, or is genuinely illegible, use null for it rather " +
+          'than guessing — do not invent a plausible-looking number. Skip header/footer/bank-detail/' +
+          'totals lines — only individual product rows.'
       },
       ...images.map(img => ({
         inline_data: {
