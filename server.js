@@ -824,10 +824,15 @@ app.get('/api/location/shelves/:shelfId/replenishment', async (req, res) => {
 
 // ---- Shelf replenishment: begin (or restart) the clock for a shelf.
 //      Pass started_at (ISO datetime string) to set it manually instead of now —
-//      e.g. after a printer issue, to backdate the clock to when it actually started. ----
+//      e.g. after a printer issue, to backdate the clock to when it actually started.
+//      Pass clear_carry: true to also wipe this shelf's carry-forward table —
+//      a genuine restart should zero out everything, not just the clock, or
+//      old carried-over quantities would quietly reappear in the next print.
+//      Both changes happen in one transaction: either the clock resets and the
+//      carry-forward clears together, or neither does. ----
 app.post('/api/location/shelves/:shelfId/replenishment/begin', async (req, res) => {
   const { shelfId } = req.params;
-  const { started_at } = req.body || {};
+  const { started_at, clear_carry } = req.body || {};
   let startedAt = new Date();
   if (started_at) {
     startedAt = new Date(started_at);
@@ -836,16 +841,24 @@ app.post('/api/location/shelves/:shelfId/replenishment/begin', async (req, res) 
     }
   }
   try {
-    await withConnection(conn => conn.execute(
-      `MERGE INTO SHELF_REPLENISHMENT s
-       USING (SELECT :shelfId AS k FROM dual) d
-       ON (s.SHELF_ID = d.k)
-       WHEN MATCHED THEN UPDATE SET s.STARTED_AT = :startedAt
-       WHEN NOT MATCHED THEN INSERT (SHELF_ID, STARTED_AT) VALUES (d.k, :startedAt)`,
-      { shelfId, startedAt },
-      { autoCommit: true }
-    ));
-    res.json({ ok: true });
+    await withConnection(async conn => {
+      await conn.execute(
+        `MERGE INTO SHELF_REPLENISHMENT s
+         USING (SELECT :shelfId AS k FROM dual) d
+         ON (s.SHELF_ID = d.k)
+         WHEN MATCHED THEN UPDATE SET s.STARTED_AT = :startedAt
+         WHEN NOT MATCHED THEN INSERT (SHELF_ID, STARTED_AT) VALUES (d.k, :startedAt)`,
+        { shelfId, startedAt }
+      );
+      if (clear_carry) {
+        await conn.execute(
+          `DELETE FROM SHELF_REPLEN_CARRY WHERE SHELF_ID = :shelfId`,
+          { shelfId }
+        );
+      }
+      await conn.commit();
+    });
+    res.json({ ok: true, carry_cleared: !!clear_carry });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
