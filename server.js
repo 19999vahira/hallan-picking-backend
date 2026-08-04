@@ -1,5 +1,6 @@
 const express = require('express');
 const cors = require('cors');
+const compression = require('compression');
 const oracledb = require('oracledb');
 const fs = require('fs');
 const path = require('path');
@@ -21,10 +22,24 @@ process.env.TZ = 'Europe/London';
 
 const app = express();
 app.use(cors());
+// Gzip every response — index.html alone is 200KB+ of inline JS, and every
+// JSON list (stock search, print data, HR records...) benefits. This is a
+// pure network-transfer-time win and costs nothing on the DB side.
+// Requires the "compression" package: npm install compression
+app.use(compression());
 app.use(express.json({ limit: '25mb' }));
 
 // Serves the staff portal's static frontend (rewired index.html) at /staff-portal/
-app.use('/staff-portal', express.static(path.join(__dirname, 'staff-portal-frontend')));
+// maxAge caches genuinely static files (images, fonts, etc.) in the browser so
+// they aren't re-fetched on every page load; index.html itself is excluded
+// (setHeaders below) since it changes whenever you redeploy and staff should
+// always get the latest version, not a stale cached copy.
+app.use('/staff-portal', express.static(path.join(__dirname, 'staff-portal-frontend'), {
+  maxAge: '1d',
+  setHeaders: (res, filePath) => {
+    if (filePath.endsWith('.html')) res.setHeader('Cache-Control', 'no-cache');
+  }
+}));
  
 const PORT = process.env.PORT || 3000;
 const JWT_SECRET = process.env.JWT_SECRET || 'change-me-in-render-env-vars';
@@ -63,9 +78,19 @@ async function initPool() {
     configDir: WALLET_DIR,
     walletLocation: WALLET_DIR,
     walletPassword: process.env.WALLET_PASSWORD,
-    poolMin: 1,
-    poolMax: 4,
-    poolIncrement: 1
+    // Was poolMin:1/poolMax:4 with no statement caching — under a handful of
+    // staff hitting the portal at once, every request past the 4th just queued
+    // behind whichever query was running, and every query was reparsed from
+    // scratch. Raising the ceiling and turning on stmtCacheSize (this app
+    // reuses the same SQL text constantly — the search/location/replenishment
+    // endpoints in particular — so Oracle can skip reparsing and reuse the
+    // cached execution plan) are both safe, no-schema-change wins.
+    poolMin: 2,
+    poolMax: 15,
+    poolIncrement: 1,
+    poolTimeout: 60,       // seconds an idle extra connection is kept open before being closed
+    queueTimeout: 15000,   // ms a request waits for a free connection before failing loudly instead of hanging
+    stmtCacheSize: 40
   });
   console.log('Oracle connection pool created');
 }
@@ -262,28 +287,36 @@ app.get('/api/stock/info', async (req, res) => {
       lower(nameResult.rows).forEach(r => { if (!seen.has(r.stockid)) { seen.add(r.stockid); orderedIds.push(r.stockid); } });
       if (orderedIds.length === 0) return [];
 
-      // 3) Pull full detail for the matched stockids: name, quantity, all barcodes, location
+      // 3) Pull full detail for the matched stockids: name, quantity, all barcodes, location.
+      //    These used to be LEFT JOINs against subqueries that GROUP BY the *entire*
+      //    VEBARCODES / LOCATION_ROW_ITEMS tables before filtering — meaning every
+      //    search re-aggregated every barcode and every filed location in the whole
+      //    database, no matter how few stockids matched. Correlated subqueries scoped
+      //    to `= s.STOCKID` do the same aggregation but only for the handful of rows
+      //    that matched, so this scales with the search result, not the table size.
       const idBinds = {};
       const idPlaceholders = orderedIds.map((id, i) => { idBinds['id' + i] = id; return ':id' + i; }).join(',');
       const detailResult = await conn.execute(
         `SELECT s.STOCKID, s.NAME, s.QUANTITY,
-                bc.BARCODES,
-                loc.LOCATIONS
+                (SELECT LISTAGG(b.BARCODE, ', ') WITHIN GROUP (ORDER BY b.BARCODE)
+                 FROM VEBARCODES b WHERE b.STOCKID = s.STOCKID) AS BARCODES,
+                COALESCE(
+                  (SELECT LISTAGG(z.ZONE_NAME || ' / ' || sh.SHELF_NAME || ' / Row ' || a.ROW_NAME, '; ')
+                          WITHIN GROUP (ORDER BY z.ZONE_NAME, sh.SHELF_NAME, a.ROW_NAME)
+                   FROM LOCATION_ROW_ITEMS li
+                   JOIN LOCATION_ROWS a ON a.ROW_ID = li.ROW_ID
+                   JOIN LOCATION_SHELVES sh ON sh.SHELF_ID = a.SHELF_ID
+                   JOIN LOCATION_ZONES z ON z.ZONE_ID = sh.ZONE_ID
+                   WHERE li.STOCKID = s.STOCKID),
+                  (SELECT LISTAGG(z.ZONE_NAME || ' / ' || sh.SHELF_NAME || ' / Row ' || a.ROW_NAME, '; ')
+                          WITHIN GROUP (ORDER BY z.ZONE_NAME, sh.SHELF_NAME, a.ROW_NAME)
+                   FROM LOCATION_ROW_ITEMS li
+                   JOIN LOCATION_ROWS a ON a.ROW_ID = li.ROW_ID
+                   JOIN LOCATION_SHELVES sh ON sh.SHELF_ID = a.SHELF_ID
+                   JOIN LOCATION_ZONES z ON z.ZONE_ID = sh.ZONE_ID
+                   WHERE li.STOCKID IS NULL AND li.ITEM_NAME = s.NAME)
+                ) AS LOCATIONS
          FROM VESTOCK s
-         LEFT JOIN (
-           SELECT STOCKID, LISTAGG(BARCODE, ', ') WITHIN GROUP (ORDER BY BARCODE) AS BARCODES
-           FROM VEBARCODES GROUP BY STOCKID
-         ) bc ON bc.STOCKID = s.STOCKID
-         LEFT JOIN (
-           SELECT li.STOCKID, li.ITEM_NAME,
-                  LISTAGG(z.ZONE_NAME || ' / ' || sh.SHELF_NAME || ' / Row ' || a.ROW_NAME, '; ')
-                    WITHIN GROUP (ORDER BY z.ZONE_NAME, sh.SHELF_NAME, a.ROW_NAME) AS LOCATIONS
-           FROM LOCATION_ROW_ITEMS li
-           JOIN LOCATION_ROWS a ON a.ROW_ID = li.ROW_ID
-           JOIN LOCATION_SHELVES sh ON sh.SHELF_ID = a.SHELF_ID
-           JOIN LOCATION_ZONES z ON z.ZONE_ID = sh.ZONE_ID
-           GROUP BY li.STOCKID, li.ITEM_NAME
-         ) loc ON (loc.STOCKID = s.STOCKID) OR (loc.STOCKID IS NULL AND loc.ITEM_NAME = s.NAME)
          WHERE s.STOCKID IN (${idPlaceholders})`,
         idBinds
       );
