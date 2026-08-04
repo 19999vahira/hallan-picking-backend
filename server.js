@@ -339,10 +339,18 @@ app.get('/api/stock/info', async (req, res) => {
    --------------------------------------------------------- */
 app.get('/api/wholesale/pricing', async (req, res) => {
   try {
+    // WHOLESALE_PRICING has no STOCKID of its own (it's a flat synced snapshot),
+    // so barcodes are looked up by matching STOCK_NAME to VESTOCK.NAME — the same
+    // name-matching fallback already used elsewhere in this file (Stock Info) for
+    // rows without a stockid. A correlated subquery keeps this cheap: it only
+    // aggregates barcodes for rows actually returned, not the whole barcode table.
     const result = await withConnection(conn => conn.execute(
-      `SELECT STOCK_NAME, SUPPCOST_NET, PRICE_NET, PRICENAME, DEPARTMENT_NAME, VATID
-       FROM WHOLESALE_PRICING
-       ORDER BY DEPARTMENT_NAME, STOCK_NAME`
+      `SELECT wp.STOCK_NAME, wp.SUPPCOST_NET, wp.PRICE_NET, wp.PRICENAME, wp.DEPARTMENT_NAME, wp.VATID,
+              (SELECT LISTAGG(b.BARCODE, ', ') WITHIN GROUP (ORDER BY b.BARCODE)
+               FROM VEBARCODES b JOIN VESTOCK s ON s.STOCKID = b.STOCKID
+               WHERE s.NAME = wp.STOCK_NAME) AS BARCODE
+       FROM WHOLESALE_PRICING wp
+       ORDER BY wp.DEPARTMENT_NAME, wp.STOCK_NAME`
     ));
     res.json({ items: lower(result.rows) });
   } catch (e) {
