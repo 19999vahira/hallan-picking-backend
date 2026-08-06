@@ -1,4 +1,4 @@
-const express = require('express');const express = require('express');
+;const express = require('express');
 const cors = require('cors');
 // compression is an optional dependency, wrapped in try/catch on purpose: if
 // it's not in package.json yet (or Render's install step failed to pick it
