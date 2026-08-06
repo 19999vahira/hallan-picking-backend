@@ -1,6 +1,18 @@
-const express = require('express');
+const express = require('express');const express = require('express');
 const cors = require('cors');
-const compression = require('compression');
+// compression is an optional dependency, wrapped in try/catch on purpose: if
+// it's not in package.json yet (or Render's install step failed to pick it
+// up), the whole server would otherwise refuse to start over one missing
+// package for a "nice to have" speed optimization. This falls back to no
+// compression instead of crashing — see the console.warn below for what to
+// do to actually get the speed benefit.
+let compression;
+try {
+  compression = require('compression');
+} catch (e) {
+  console.warn('compression package not installed — responses will not be gzipped. Run: npm install compression');
+  compression = null;
+}
 const oracledb = require('oracledb');
 const fs = require('fs');
 const path = require('path');
@@ -25,8 +37,7 @@ app.use(cors());
 // Gzip every response — index.html alone is 200KB+ of inline JS, and every
 // JSON list (stock search, print data, HR records...) benefits. This is a
 // pure network-transfer-time win and costs nothing on the DB side.
-// Requires the "compression" package: npm install compression
-app.use(compression());
+if (compression) app.use(compression());
 app.use(express.json({ limit: '25mb' }));
 
 // Serves the staff portal's static frontend (rewired index.html) at /staff-portal/
@@ -377,6 +388,7 @@ app.get('/api/wholesale/pricing', async (req, res) => {
    successful password change writes the hashed row from then on.
    --------------------------------------------------------- */
 const DEFAULT_WHOLESALE_PASSWORD = 'hallan2026';
+const DEFAULT_RESTAURANT_ADMIN_PASSWORD = 'hallan2026restaurant';
 const SCRYPT_KEYLEN = 64;
 
 function hashPassword(password) {
@@ -384,8 +396,8 @@ function hashPassword(password) {
   const hash = crypto.scryptSync(password, salt, SCRYPT_KEYLEN).toString('hex');
   return `${salt}:${hash}`;
 }
-function verifyPasswordAgainstStored(password, stored) {
-  if (!stored) return password === DEFAULT_WHOLESALE_PASSWORD;
+function verifyPasswordAgainstStored(password, stored, defaultPassword = DEFAULT_WHOLESALE_PASSWORD) {
+  if (!stored) return password === defaultPassword;
   if (!stored.includes(':')) {
     // Row predates hashing (e.g. an earlier plaintext seed insert) — compare directly.
     // It gets upgraded to a hash automatically on the next successful password change.
@@ -395,12 +407,16 @@ function verifyPasswordAgainstStored(password, stored) {
   const storedHash = Buffer.from(stored.split(':')[1], 'hex');
   return hash.length === storedHash.length && crypto.timingSafeEqual(hash, storedHash);
 }
-async function getStoredWholesalePassword(conn) {
+async function getStoredSetting(conn, key) {
   const result = await conn.execute(
-    `SELECT SETTING_VALUE FROM APP_SETTINGS WHERE SETTING_KEY = 'WHOLESALE_PASSWORD'`
+    `SELECT SETTING_VALUE FROM APP_SETTINGS WHERE SETTING_KEY = :key`,
+    { key }
   );
   const rows = lower(result.rows);
   return rows.length ? rows[0].setting_value : null;
+}
+async function getStoredWholesalePassword(conn) {
+  return getStoredSetting(conn, 'WHOLESALE_PASSWORD');
 }
 app.post('/api/wholesale/auth/verify', async (req, res) => {
   const { password } = req.body || {};
@@ -428,6 +444,57 @@ app.post('/api/wholesale/auth/change', async (req, res) => {
       await conn.execute(
         `MERGE INTO APP_SETTINGS s
          USING (SELECT 'WHOLESALE_PASSWORD' AS k, :new_hash AS v FROM dual) d
+         ON (s.SETTING_KEY = d.k)
+         WHEN MATCHED THEN UPDATE SET s.SETTING_VALUE = d.v
+         WHEN NOT MATCHED THEN INSERT (SETTING_KEY, SETTING_VALUE) VALUES (d.k, d.v)`,
+        { new_hash: hashPassword(new_password.trim()) },
+        { autoCommit: true }
+      );
+    });
+    res.json({ ok: true });
+  } catch (e) {
+    if (e.statusCode === 401) {
+      return res.status(401).json({ error: e.message });
+    }
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+/* ---------------------------------------------------------
+   RESTAURANT ORDERS: ADMIN PASSWORD
+   Same gate as Wholesale Pricing (a single shared password, hashed the
+   same way, stored under its own APP_SETTINGS key) — protects the
+   "Manage Customers" screen where passcodes are assigned/edited. This is
+   NOT the same thing as a restaurant customer's own passcode (that gates
+   the order sheet itself; see RESTAURANT_CUSTOMERS below).
+   --------------------------------------------------------- */
+app.post('/api/restaurant/admin/auth/verify', async (req, res) => {
+  const { password } = req.body || {};
+  try {
+    const stored = await withConnection(conn => getStoredSetting(conn, 'RESTAURANT_ADMIN_PASSWORD'));
+    res.json({ ok: verifyPasswordAgainstStored(password, stored, DEFAULT_RESTAURANT_ADMIN_PASSWORD) });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+app.post('/api/restaurant/admin/auth/change', async (req, res) => {
+  const { old_password, new_password } = req.body || {};
+  if (!new_password || !new_password.trim()) {
+    return res.status(400).json({ error: 'new_password is required' });
+  }
+  try {
+    await withConnection(async conn => {
+      const stored = await getStoredSetting(conn, 'RESTAURANT_ADMIN_PASSWORD');
+      if (!verifyPasswordAgainstStored(old_password, stored, DEFAULT_RESTAURANT_ADMIN_PASSWORD)) {
+        const err = new Error('Current password is incorrect');
+        err.statusCode = 401;
+        throw err;
+      }
+      await conn.execute(
+        `MERGE INTO APP_SETTINGS s
+         USING (SELECT 'RESTAURANT_ADMIN_PASSWORD' AS k, :new_hash AS v FROM dual) d
          ON (s.SETTING_KEY = d.k)
          WHEN MATCHED THEN UPDATE SET s.SETTING_VALUE = d.v
          WHEN NOT MATCHED THEN INSERT (SETTING_KEY, SETTING_VALUE) VALUES (d.k, d.v)`,
@@ -2169,6 +2236,284 @@ app.post('/api/staff/seed-default-passwords', async (req, res) => {
     console.error('staff seed-default-passwords error', err);
     res.status(500).json({ ok: false, error: err.message });
   }
+});
+
+/* ===========================================================
+   RESTAURANT ORDERS
+   A separate, lightweight ordering flow for wholesale restaurant
+   customers: they sign in with a short passcode (not a staff login),
+   then build an order across three steps — what they bought in the
+   last week, what they bought in the last 3 months, and what similar
+   customers are buying — before reviewing and submitting.
+
+   Requires these tables (see restaurant_orders_schema.sql):
+     RESTAURANT_CUSTOMERS  — admin-managed: customer_id, name, passcode
+     RESTAURANT_ORDERS     — submitted order headers
+     RESTAURANT_ORDER_ITEMS — submitted order lines
+     VACUSTOMERS            — synced from Firebird like VESALES/VESTOCK
+                               (TRANSID, CUSTOMERID, CUSTOMERNAME) — this
+                               is what links a sale (VESALES.TRANSID) to
+                               the customer who bought it. Until your
+                               Firebird sync (test_oracle.py) populates
+                               this, every customer's order history will
+                               come back empty — that's a data problem,
+                               not a bug in these endpoints.
+   =========================================================== */
+
+// ---- Restaurant customer auth: passcode -> short-lived JWT (separate
+//      token "type" from staff tokens, so one can't be used as the other) ----
+function restaurantAuthMiddleware(req, res, next) {
+  const header = req.headers.authorization || '';
+  const token = header.startsWith('Bearer ') ? header.slice(7) : null;
+  if (!token) return res.status(401).json({ error: 'Not signed in' });
+  try {
+    const payload = jwt.verify(token, JWT_SECRET);
+    if (payload.type !== 'restaurant') throw new Error('wrong token type');
+    req.restaurantUser = payload;
+    next();
+  } catch (e) {
+    return res.status(401).json({ error: 'Session expired — please enter your passcode again' });
+  }
+}
+
+app.post('/api/restaurant/login', async (req, res) => {
+  const { passcode } = req.body || {};
+  if (!passcode || !passcode.trim()) return res.status(400).json({ error: 'Enter your passcode' });
+  try {
+    const customer = await withConnection(async conn => {
+      const result = await conn.execute(
+        `SELECT CUSTOMER_ID, CUSTOMER_NAME FROM RESTAURANT_CUSTOMERS
+         WHERE PASSCODE = :passcode AND ACTIVE = 1`,
+        { passcode: passcode.trim() }
+      );
+      const rows = lower(result.rows);
+      return rows.length ? rows[0] : null;
+    });
+    if (!customer) return res.status(401).json({ error: 'Passcode not recognised — check with Hallan if you think this is wrong' });
+    const token = jwt.sign(
+      { type: 'restaurant', customerId: customer.customer_id, customerName: customer.customer_name },
+      JWT_SECRET,
+      { expiresIn: '8h' }
+    );
+    res.json({ ok: true, token, customer_id: customer.customer_id, customer_name: customer.customer_name });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ---- Admin: manage restaurant customers & their passcodes (password-gated, see above) ----
+app.get('/api/restaurant/admin/customers', async (req, res) => {
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT CUSTOMER_ID, CUSTOMER_NAME, PASSCODE, ACTIVE FROM RESTAURANT_CUSTOMERS ORDER BY CUSTOMER_NAME`
+    ));
+    res.json({ items: lower(result.rows) });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+app.post('/api/restaurant/admin/customers', async (req, res) => {
+  // Upsert by customer_id — same screen adds a new customer and edits an existing one's
+  // name/passcode. customer_id should match VACUSTOMERS.CUSTOMERID so order history joins up.
+  const { customer_id, customer_name, passcode, active } = req.body || {};
+  if (!customer_id || !customer_name || !customer_name.trim() || !passcode || !passcode.trim()) {
+    return res.status(400).json({ error: 'customer_id, customer_name and passcode are required' });
+  }
+  try {
+    await withConnection(conn => conn.execute(
+      `MERGE INTO RESTAURANT_CUSTOMERS r
+       USING (SELECT :id AS k FROM dual) d
+       ON (r.CUSTOMER_ID = d.k)
+       WHEN MATCHED THEN UPDATE SET r.CUSTOMER_NAME = :name, r.PASSCODE = :passcode,
+                                     r.ACTIVE = :active, r.UPDATED_AT = SYSTIMESTAMP
+       WHEN NOT MATCHED THEN INSERT (CUSTOMER_ID, CUSTOMER_NAME, PASSCODE, ACTIVE)
+                              VALUES (:id, :name, :passcode, :active)`,
+      { id: customer_id, name: customer_name.trim(), passcode: passcode.trim(), active: active === false ? 0 : 1 },
+      { autoCommit: true }
+    ));
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+app.delete('/api/restaurant/admin/customers/:id', async (req, res) => {
+  try {
+    await withConnection(conn => conn.execute(
+      `DELETE FROM RESTAURANT_CUSTOMERS WHERE CUSTOMER_ID = :id`,
+      { id: req.params.id },
+      { autoCommit: true }
+    ));
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Shared helpers for building an order-step item list ----
+async function customerHistoryItems(conn, customerId, sinceDays) {
+  const result = await conn.execute(
+    `SELECT s.STOCKID, st.NAME AS ITEM_NAME, SUM(s.SELL_QTY) AS QTY
+     FROM VACUSTOMERS c
+     JOIN VESALES s ON s.TRANSID = c.TRANSID
+     JOIN VESTOCK st ON st.STOCKID = s.STOCKID
+     WHERE c.CUSTOMERID = :customerId
+       AND s.TRANS_DATE >= (SYSDATE - :sinceDays)
+     GROUP BY s.STOCKID, st.NAME
+     ORDER BY st.NAME`,
+    { customerId, sinceDays }
+  );
+  return lower(result.rows);
+}
+async function otherCustomersPopularItems(conn, customerId, sinceDays, limit) {
+  // Excludes anything this same customer has already bought in the same window,
+  // so this step surfaces genuinely new suggestions rather than repeating steps 1/2.
+  const result = await conn.execute(
+    `SELECT s.STOCKID, st.NAME AS ITEM_NAME, SUM(s.SELL_QTY) AS QTY, COUNT(DISTINCT c.CUSTOMERID) AS CUSTOMER_COUNT
+     FROM VACUSTOMERS c
+     JOIN VESALES s ON s.TRANSID = c.TRANSID
+     JOIN VESTOCK st ON st.STOCKID = s.STOCKID
+     WHERE c.CUSTOMERID != :customerId
+       AND s.TRANS_DATE >= (SYSDATE - :sinceDays)
+       AND s.STOCKID NOT IN (
+         SELECT s2.STOCKID FROM VACUSTOMERS c2 JOIN VESALES s2 ON s2.TRANSID = c2.TRANSID
+         WHERE c2.CUSTOMERID = :customerId AND s2.TRANS_DATE >= (SYSDATE - :sinceDays)
+       )
+     GROUP BY s.STOCKID, st.NAME
+     ORDER BY CUSTOMER_COUNT DESC, QTY DESC
+     FETCH FIRST :lim ROWS ONLY`,
+    { customerId, sinceDays, lim: limit }
+  );
+  return lower(result.rows);
+}
+// Adds department + Trade 3 price (from WHOLESALE_PRICING, matched by name — same
+// approach as the Stock Info / Wholesale barcode lookups) and whether it's in stock
+// right now (used to flag a substitute prompt — the actual quantity is never shown
+// to the customer, only whether it's zero or not).
+async function enrichWithWholesaleMeta(conn, items) {
+  if (items.length === 0) return items;
+  const idBinds = {};
+  const idPlaceholders = items.map((it, i) => { idBinds['id' + i] = it.stockid; return ':id' + i; }).join(',');
+  const result = await conn.execute(
+    `SELECT s.STOCKID, s.QUANTITY, wp.DEPARTMENT_NAME, wp.PRICE_NET, wp.VATID
+     FROM VESTOCK s
+     LEFT JOIN WHOLESALE_PRICING wp ON UPPER(TRIM(wp.STOCK_NAME)) = UPPER(TRIM(s.NAME))
+     WHERE s.STOCKID IN (${idPlaceholders})`,
+    idBinds
+  );
+  const meta = new Map(lower(result.rows).map(r => [r.stockid, r]));
+  return items.map(it => {
+    const m = meta.get(it.stockid) || {};
+    return {
+      stockid: it.stockid,
+      item_name: it.item_name,
+      qty_last_bought: it.qty,
+      customer_count: it.customer_count || null,
+      department_name: m.department_name || 'Other',
+      trade_price: (m.price_net === undefined || m.price_net === null) ? null : Number(m.price_net),
+      is_vat: m.vatid === 1,
+      in_stock: Number(m.quantity || 0) > 0
+    };
+  });
+}
+
+app.get('/api/restaurant/order/week', restaurantAuthMiddleware, async (req, res) => {
+  try {
+    const items = await withConnection(async conn => {
+      const raw = await customerHistoryItems(conn, req.restaurantUser.customerId, 7);
+      return enrichWithWholesaleMeta(conn, raw);
+    });
+    res.json({ items });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+app.get('/api/restaurant/order/three-month', restaurantAuthMiddleware, async (req, res) => {
+  try {
+    const items = await withConnection(async conn => {
+      const raw = await customerHistoryItems(conn, req.restaurantUser.customerId, 90);
+      return enrichWithWholesaleMeta(conn, raw);
+    });
+    res.json({ items });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+app.get('/api/restaurant/order/suggested', restaurantAuthMiddleware, async (req, res) => {
+  try {
+    const items = await withConnection(async conn => {
+      const raw = await otherCustomersPopularItems(conn, req.restaurantUser.customerId, 90, 40);
+      return enrichWithWholesaleMeta(conn, raw);
+    });
+    res.json({ items });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Substitute suggestions for an out-of-stock item: reuses the same lenient,
+//      word-based fuzzy matcher as the main Stock Info search, restricted to
+//      items that are actually in stock right now. ----
+app.get('/api/restaurant/order/substitutes', restaurantAuthMiddleware, async (req, res) => {
+  const q = (req.query.item || '').trim();
+  if (!q) return res.json({ items: [] });
+  try {
+    const words = q.toLowerCase().split(/\s+/).filter(Boolean);
+    const binds = {};
+    const matchExprs = words.map((w, i) => {
+      binds['w' + i] = w;
+      return `CASE WHEN UPPER(NAME) LIKE '%' || UPPER(:w${i}) || '%' THEN 1 ELSE 0 END`;
+    });
+    const orClauses = words.map((w, i) => `UPPER(NAME) LIKE '%' || UPPER(:w${i}) || '%'`).join(' OR ');
+    const matchCountExpr = matchExprs.join(' + ');
+    const result = await withConnection(conn => conn.execute(
+      `SELECT STOCKID, NAME FROM (
+         SELECT STOCKID, NAME, (${matchCountExpr}) AS MATCH_COUNT
+         FROM VESTOCK
+         WHERE QUANTITY > 0 AND UPPER(NAME) != UPPER(:fullQ) AND (${orClauses})
+       )
+       ORDER BY MATCH_COUNT DESC
+       FETCH FIRST 200 ROWS ONLY`,
+      { ...binds, fullQ: q }
+    ));
+    const candidates = lower(result.rows);
+    const scored = candidates
+      .map(row => ({ row, score: scoreMatch(q, row.name) }))
+      .filter(x => x.score !== null)
+      .sort((a, b) => a.score - b.score)
+      .slice(0, 4)
+      .map(x => ({ stockid: x.row.stockid, item_name: x.row.name }));
+    const items = await withConnection(conn => enrichWithWholesaleMeta(conn, scored.map(s => ({ stockid: s.stockid, item_name: s.item_name, qty: null }))));
+    res.json({ items });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Submit the finished order: one header row + one line per item ----
+app.post('/api/restaurant/order/submit', restaurantAuthMiddleware, async (req, res) => {
+  const { items } = req.body || {};
+  if (!Array.isArray(items) || items.length === 0) {
+    return res.status(400).json({ error: 'Add at least one item before submitting' });
+  }
+  try {
+    const orderId = await withConnection(async conn => {
+      const headerResult = await conn.execute(
+        `INSERT INTO RESTAURANT_ORDERS (CUSTOMER_ID, CUSTOMER_NAME)
+         VALUES (:customerId, :customerName)
+         RETURNING ORDER_ID INTO :new_id`,
+        {
+          customerId: req.restaurantUser.customerId,
+          customerName: req.restaurantUser.customerName,
+          new_id: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT }
+        }
+      );
+      const newOrderId = headerResult.outBinds.new_id[0];
+      for (const it of items) {
+        await conn.execute(
+          `INSERT INTO RESTAURANT_ORDER_ITEMS (ORDER_ID, STOCKID, ITEM_NAME, QTY, TRADE_PRICE, SOURCE)
+           VALUES (:orderId, :stockid, :itemName, :qty, :tradePrice, :source)`,
+          {
+            orderId: newOrderId,
+            stockid: it.stockid || null,
+            itemName: it.item_name,
+            qty: it.qty,
+            tradePrice: (it.trade_price === undefined || it.trade_price === null) ? null : it.trade_price,
+            source: it.source || 'OTHER'
+          }
+        );
+      }
+      await conn.commit();
+      return newOrderId;
+    });
+    res.json({ ok: true, order_id: orderId });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
 /* ---------------------------------------------------------
