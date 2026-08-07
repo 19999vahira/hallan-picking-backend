@@ -2380,17 +2380,23 @@ async function otherCustomersPopularItems(conn, customerId, sinceDays, limit) {
   );
   return lower(result.rows);
 }
-// Adds department + Trade 3 price (from WHOLESALE_PRICING, matched by name — same
-// approach as the Stock Info / Wholesale barcode lookups) and whether it's in stock
-// right now (used to flag a substitute prompt — the actual quantity is never shown
-// to the customer, only whether it's zero or not).
+// Adds department + Trade 3 price and whether it's in stock right now (used to
+// flag a substitute prompt — the actual quantity is never shown to the
+// customer, only whether it's zero or not).
+// Department comes from two places: WHOLESALE_PRICING (matched by name) for
+// items in the Wholesale catalog — those also carry a Trade 3 price — and,
+// for everything else, VESTOCK.DEPTID -> VEDEPTS.NAME (every product has a
+// real department there, whether or not it's on the Wholesale price list).
+// is_wholesale lets the frontend list Wholesale departments before everything
+// else, since those are the departments this customer base actually shops.
 async function enrichWithWholesaleMeta(conn, items) {
   if (items.length === 0) return items;
   const idBinds = {};
   const idPlaceholders = items.map((it, i) => { idBinds['id' + i] = it.stockid; return ':id' + i; }).join(',');
   const result = await conn.execute(
-    `SELECT s.STOCKID, s.QUANTITY, wp.DEPARTMENT_NAME, wp.PRICE_NET, wp.VATID
+    `SELECT s.STOCKID, s.QUANTITY, d.NAME AS DEPT_NAME, wp.DEPARTMENT_NAME AS WHOLESALE_DEPT_NAME, wp.PRICE_NET, wp.VATID
      FROM VESTOCK s
+     LEFT JOIN VEDEPTS d ON d.DEPTID = s.DEPTID
      LEFT JOIN WHOLESALE_PRICING wp ON UPPER(TRIM(wp.STOCK_NAME)) = UPPER(TRIM(s.NAME))
      WHERE s.STOCKID IN (${idPlaceholders})`,
     idBinds
@@ -2403,7 +2409,8 @@ async function enrichWithWholesaleMeta(conn, items) {
       item_name: it.item_name,
       qty_last_bought: it.qty,
       customer_count: it.customer_count || null,
-      department_name: m.department_name || 'Other',
+      department_name: m.wholesale_dept_name || m.dept_name || 'Other',
+      is_wholesale: !!m.wholesale_dept_name,
       trade_price: (m.price_net === undefined || m.price_net === null) ? null : Number(m.price_net),
       is_vat: m.vatid === 1,
       in_stock: Number(m.quantity || 0) > 0
