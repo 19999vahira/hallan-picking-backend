@@ -2251,9 +2251,9 @@ app.post('/api/staff/seed-default-passwords', async (req, res) => {
      RESTAURANT_ORDERS     — submitted order headers
      RESTAURANT_ORDER_ITEMS — submitted order lines
      VACUSTOMERS            — synced from Firebird like VESALES/VESTOCK
-                               (TRANSID, CUSTOMERID, CUSTOMERNAME) — this
-                               is what links a sale (VESALES.TRANSID) to
-                               the customer who bought it. Until your
+                               (TRANSID, CUSTID, CUST_NAME) — this is what
+                               links a sale (VESALES.TRANSID) to the
+                               customer who bought it. Until your
                                Firebird sync (test_oracle.py) populates
                                this, every customer's order history will
                                come back empty — that's a data problem,
@@ -2313,7 +2313,7 @@ app.get('/api/restaurant/admin/customers', async (req, res) => {
 });
 app.post('/api/restaurant/admin/customers', async (req, res) => {
   // Upsert by customer_id — same screen adds a new customer and edits an existing one's
-  // name/passcode. customer_id should match VACUSTOMERS.CUSTOMERID so order history joins up.
+  // name/passcode. customer_id should match VACUSTOMERS.CUSTID so order history joins up.
   const { customer_id, customer_name, passcode, active } = req.body || {};
   if (!customer_id || !customer_name || !customer_name.trim() || !passcode || !passcode.trim()) {
     return res.status(400).json({ error: 'customer_id, customer_name and passcode are required' });
@@ -2351,7 +2351,7 @@ async function customerHistoryItems(conn, customerId, sinceDays) {
      FROM VACUSTOMERS c
      JOIN VESALES s ON s.TRANSID = c.TRANSID
      JOIN VESTOCK st ON st.STOCKID = s.STOCKID
-     WHERE c.CUSTOMERID = :customerId
+     WHERE c.CUSTID = :customerId
        AND s.TRANS_DATE >= (SYSDATE - :sinceDays)
      GROUP BY s.STOCKID, st.NAME
      ORDER BY st.NAME`,
@@ -2363,15 +2363,15 @@ async function otherCustomersPopularItems(conn, customerId, sinceDays, limit) {
   // Excludes anything this same customer has already bought in the same window,
   // so this step surfaces genuinely new suggestions rather than repeating steps 1/2.
   const result = await conn.execute(
-    `SELECT s.STOCKID, st.NAME AS ITEM_NAME, SUM(s.SELL_QTY) AS QTY, COUNT(DISTINCT c.CUSTOMERID) AS CUSTOMER_COUNT
+    `SELECT s.STOCKID, st.NAME AS ITEM_NAME, SUM(s.SELL_QTY) AS QTY, COUNT(DISTINCT c.CUSTID) AS CUSTOMER_COUNT
      FROM VACUSTOMERS c
      JOIN VESALES s ON s.TRANSID = c.TRANSID
      JOIN VESTOCK st ON st.STOCKID = s.STOCKID
-     WHERE c.CUSTOMERID != :customerId
+     WHERE c.CUSTID != :customerId
        AND s.TRANS_DATE >= (SYSDATE - :sinceDays)
        AND s.STOCKID NOT IN (
          SELECT s2.STOCKID FROM VACUSTOMERS c2 JOIN VESALES s2 ON s2.TRANSID = c2.TRANSID
-         WHERE c2.CUSTOMERID = :customerId AND s2.TRANS_DATE >= (SYSDATE - :sinceDays)
+         WHERE c2.CUSTID = :customerId AND s2.TRANS_DATE >= (SYSDATE - :sinceDays)
        )
      GROUP BY s.STOCKID, st.NAME
      ORDER BY CUSTOMER_COUNT DESC, QTY DESC
