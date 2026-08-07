@@ -2483,6 +2483,46 @@ app.get('/api/restaurant/order/substitutes', restaurantAuthMiddleware, async (re
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
+// ---- Step 4, "Search & Add Items": free search across the whole catalog (not
+//      scoped to this customer's history), for anything the first three steps
+//      didn't happen to surface. Same lenient word-matching as substitutes
+//      above, but without the QUANTITY > 0 filter — an out-of-stock result
+//      here still shows up with the same "may be out of stock" flag the other
+//      steps use, rather than being hidden entirely. ----
+app.get('/api/restaurant/order/search', restaurantAuthMiddleware, async (req, res) => {
+  const q = (req.query.q || '').trim();
+  if (!q || q.length < 2) return res.json({ items: [] });
+  try {
+    const words = q.toLowerCase().split(/\s+/).filter(Boolean);
+    const binds = {};
+    const matchExprs = words.map((w, i) => {
+      binds['w' + i] = w;
+      return `CASE WHEN UPPER(NAME) LIKE '%' || UPPER(:w${i}) || '%' THEN 1 ELSE 0 END`;
+    });
+    const orClauses = words.map((w, i) => `UPPER(NAME) LIKE '%' || UPPER(:w${i}) || '%'`).join(' OR ');
+    const matchCountExpr = matchExprs.join(' + ');
+    const result = await withConnection(conn => conn.execute(
+      `SELECT STOCKID, NAME FROM (
+         SELECT STOCKID, NAME, (${matchCountExpr}) AS MATCH_COUNT
+         FROM VESTOCK
+         WHERE (${orClauses})
+       )
+       ORDER BY MATCH_COUNT DESC
+       FETCH FIRST 300 ROWS ONLY`,
+      binds
+    ));
+    const candidates = lower(result.rows);
+    const scored = candidates
+      .map(row => ({ row, score: scoreMatch(q, row.name) }))
+      .filter(x => x.score !== null)
+      .sort((a, b) => a.score - b.score)
+      .slice(0, 30)
+      .map(x => ({ stockid: x.row.stockid, item_name: x.row.name, qty: null }));
+    const items = await withConnection(conn => enrichWithWholesaleMeta(conn, scored));
+    res.json({ items });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
 // ---- Submit the finished order: one header row + one line per item ----
 app.post('/api/restaurant/order/submit', restaurantAuthMiddleware, async (req, res) => {
   const { items } = req.body || {};
@@ -2504,15 +2544,16 @@ app.post('/api/restaurant/order/submit', restaurantAuthMiddleware, async (req, r
       const newOrderId = headerResult.outBinds.new_id[0];
       for (const it of items) {
         await conn.execute(
-          `INSERT INTO RESTAURANT_ORDER_ITEMS (ORDER_ID, STOCKID, ITEM_NAME, QTY, TRADE_PRICE, SOURCE)
-           VALUES (:orderId, :stockid, :itemName, :qty, :tradePrice, :source)`,
+          `INSERT INTO RESTAURANT_ORDER_ITEMS (ORDER_ID, STOCKID, ITEM_NAME, QTY, TRADE_PRICE, SOURCE, NOTES)
+           VALUES (:orderId, :stockid, :itemName, :qty, :tradePrice, :source, :notes)`,
           {
             orderId: newOrderId,
             stockid: it.stockid || null,
             itemName: it.item_name,
             qty: it.qty,
             tradePrice: (it.trade_price === undefined || it.trade_price === null) ? null : it.trade_price,
-            source: it.source || 'OTHER'
+            source: it.source || 'OTHER',
+            notes: it.note || null
           }
         );
       }
