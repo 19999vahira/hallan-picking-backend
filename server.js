@@ -107,6 +107,10 @@ async function initPool() {
 }
  
 oracledb.outFormat = oracledb.OUT_FORMAT_OBJECT;
+// BLOB columns (currently only STOCK_IMAGES.IMAGEDATA, for Restaurant Order
+// product photos) come back as a plain Buffer instead of a Lob stream —
+// simpler to serve straight out to an <img> tag.
+oracledb.fetchAsBuffer = [oracledb.BLOB];
  
 async function withConnection(fn) {
   const conn = await pool.getConnection();
@@ -2455,10 +2459,12 @@ async function enrichWithWholesaleMeta(conn, items) {
   const idBinds = {};
   const idPlaceholders = items.map((it, i) => { idBinds['id' + i] = it.stockid; return ':id' + i; }).join(',');
   const result = await conn.execute(
-    `SELECT s.STOCKID, s.QUANTITY, d.NAME AS DEPT_NAME, wp.DEPARTMENT_NAME AS WHOLESALE_DEPT_NAME, wp.PRICE_NET, wp.VATID
+    `SELECT s.STOCKID, s.QUANTITY, d.NAME AS DEPT_NAME, wp.DEPARTMENT_NAME AS WHOLESALE_DEPT_NAME, wp.PRICE_NET, wp.VATID,
+            CASE WHEN si.STOCKID IS NOT NULL THEN 1 ELSE 0 END AS HAS_IMAGE
      FROM VESTOCK s
      LEFT JOIN VEDEPTS d ON d.DEPTID = s.DEPTID
      LEFT JOIN WHOLESALE_PRICING wp ON UPPER(TRIM(wp.STOCK_NAME)) = UPPER(TRIM(s.NAME))
+     LEFT JOIN STOCK_IMAGES si ON si.STOCKID = s.STOCKID
      WHERE s.STOCKID IN (${idPlaceholders})`,
     idBinds
   );
@@ -2474,10 +2480,35 @@ async function enrichWithWholesaleMeta(conn, items) {
       is_wholesale: !!m.wholesale_dept_name,
       trade_price: (m.price_net === undefined || m.price_net === null) ? null : Number(m.price_net),
       is_vat: m.vatid === 1,
-      in_stock: Number(m.quantity || 0) > 0
+      in_stock: Number(m.quantity || 0) > 0,
+      image_url: m.has_image ? ('/api/stock-images/' + it.stockid) : null
     };
   });
 }
+
+// ---- Product photo for one item, synced from Vector (Firebird VESTOCKIMAGES
+//      + VEIMAGES) into Oracle STOCK_IMAGES by test_oracle.py. Served plain
+//      (no restaurantAuthMiddleware) so it can be used directly as an <img
+//      src>, which can't send an Authorization header — the photo itself
+//      isn't sensitive, only the ordering flow around it is passcode-gated.
+//      Cached hard since MD5HASH-driven sync means the same bytes only ever
+//      change when the actual photo does. ----
+app.get('/api/stock-images/:stockid', async (req, res) => {
+  try {
+    const row = await withConnection(async conn => {
+      const result = await conn.execute(
+        `SELECT IMAGEDATA, MD5HASH FROM STOCK_IMAGES WHERE STOCKID = :stockid`,
+        { stockid: req.params.stockid }
+      );
+      return result.rows.length ? result.rows[0] : null;
+    });
+    if (!row || !row.IMAGEDATA) return res.status(404).end();
+    if (row.MD5HASH) res.set('ETag', '"' + row.MD5HASH + '"');
+    res.set('Content-Type', 'image/jpeg');
+    res.set('Cache-Control', 'public, max-age=604800, immutable');
+    res.send(row.IMAGEDATA);
+  } catch (e) { console.error(e); res.status(500).end(); }
+});
 
 app.get('/api/restaurant/order/week', restaurantAuthMiddleware, async (req, res) => {
   try {
