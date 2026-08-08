@@ -919,6 +919,16 @@ app.delete('/api/location/items/:id', async (req, res) => {
        LAST_PRINT_FROM  TIMESTAMP,
        LAST_PRINT_TO    TIMESTAMP
      );
+
+   PERFORMANCE — Print List reads VESALES (an append-only table that only
+   ever grows, never truncated — see test_oracle.py). Without an index,
+   every single Print click does a full scan of that entire table, and it
+   gets slower every day as more sales accumulate. Run this once:
+     CREATE INDEX IDX_VESALES_STOCKID_DATE ON VESALES (STOCKID, TRANS_DATE);
+   This is the fix for Print List being slow — not a cache. The whole
+   point of this screen is "sales since the clock started," so a cache
+   would just serve stale numbers; making the underlying query fast is the
+   correct fix instead.
    --------------------------------------------------------- */
 const REPLEN_MIN_PRINT_QTY = 2;
 
