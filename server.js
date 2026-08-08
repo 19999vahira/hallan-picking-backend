@@ -1538,6 +1538,22 @@ app.get('/api/suppliers/:suppId/compare', async (req, res) => {
    the sync in test_oracle.py. Pack Size and VAT code (VATID) come from
    VESUPPSTOCK, matched on both STOCKID and SUPPID since they can differ
    by supplier for the same stock item.
+
+   MARGIN CHECK: each line's Department + minimum margin come from a new
+   MIN_MARGIN_PCT column on VEDEPTS (department is looked up from
+   GOODS_RECEIVED_NOTES.STOCKID -> VESTOCK.DEPTID -> VEDEPTS). Run this
+   once against Oracle before using the margin features below:
+
+     ALTER TABLE VEDEPTS ADD (MIN_MARGIN_PCT NUMBER DEFAULT 38);
+     UPDATE VEDEPTS SET MIN_MARGIN_PCT = 38 WHERE MIN_MARGIN_PCT IS NULL;
+     COMMIT;
+
+   That seeds every department at a 38% minimum margin; the "Edit Minimum
+   Margins" button in the Invoices screen (GET/PUT /api/departments/margins
+   below) lets staff change any department's threshold afterwards. The
+   frontend computes each line's actual margin as
+   (Retail Price − Cost Price) / Retail Price × 100 and flags it red when
+   it's below its department's MIN_MARGIN_PCT.
    --------------------------------------------------------- */
 
 // ---- Notes list: one row per note (grouped by supplier + reference), pending or received ----
@@ -1558,14 +1574,20 @@ app.get('/api/invoices/notes', async (req, res) => {
 });
 
 // ---- Note detail: line items for one note ----
+// Joins GOODS_RECEIVED_NOTES -> VESTOCK -> VEDEPTS to also bring back which
+// department each line belongs to and that department's minimum margin, so
+// the frontend can flag under-margin lines without a separate round trip.
 app.get('/api/invoices/notes/:suppid/:recnoteid/items', async (req, res) => {
   const { suppid, recnoteid } = req.params;
   try {
     const result = await withConnection(conn => conn.execute(
-      `SELECT STOCKID, STOCK_NAME, QTY, NET_VALUE, VAT_VALUE, RETAIL_PRICE, ONLINE_PRICE, PACK_SIZE, VATID
-       FROM GOODS_RECEIVED_NOTES
-       WHERE SUPPID = :suppid AND RECNOTEID = :recnoteid
-       ORDER BY STOCK_NAME`,
+      `SELECT g.STOCKID, g.STOCK_NAME, g.QTY, g.NET_VALUE, g.VAT_VALUE, g.RETAIL_PRICE, g.ONLINE_PRICE,
+              g.PACK_SIZE, g.VATID, d.NAME AS DEPARTMENT_NAME, d.MIN_MARGIN_PCT AS DEPT_MIN_MARGIN_PCT
+       FROM GOODS_RECEIVED_NOTES g
+       LEFT JOIN VESTOCK s ON s.STOCKID = g.STOCKID
+       LEFT JOIN VEDEPTS d ON d.DEPTID = s.DEPTID
+       WHERE g.SUPPID = :suppid AND g.RECNOTEID = :recnoteid
+       ORDER BY g.STOCK_NAME`,
       { suppid, recnoteid }
     ));
     const items = lower(result.rows).map(r => ({
@@ -1578,9 +1600,48 @@ app.get('/api/invoices/notes/:suppid/:recnoteid/items', async (req, res) => {
       retail_price: r.retail_price,
       online_price: r.online_price,
       pack_size: r.pack_size,
-      vatid: r.vatid
+      vatid: r.vatid,
+      department_name: r.department_name || 'Other',
+      min_margin_pct: r.dept_min_margin_pct !== null && r.dept_min_margin_pct !== undefined
+        ? Number(r.dept_min_margin_pct) : 38
     }));
     res.json({ items });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+/* ---------------------------------------------------------
+   DEPARTMENT MINIMUM MARGINS
+   Backs the "Edit Minimum Margins" panel inside Invoices. Reads/writes
+   VEDEPTS.MIN_MARGIN_PCT directly (see the ALTER TABLE note above) —
+   every department shares the same table Invoices uses to flag lines.
+   --------------------------------------------------------- */
+app.get('/api/departments/margins', async (req, res) => {
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT DEPTID, NAME, NVL(MIN_MARGIN_PCT, 38) AS MIN_MARGIN_PCT FROM VEDEPTS ORDER BY NAME`
+    ));
+    res.json({ departments: lower(result.rows) });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.put('/api/departments/margins', async (req, res) => {
+  const { departments } = req.body || {};
+  if (!Array.isArray(departments) || departments.length === 0) {
+    return res.status(400).json({ error: 'departments array is required' });
+  }
+  try {
+    await withConnection(async conn => {
+      for (const d of departments) {
+        const margin = Number(d.min_margin_pct);
+        if (d.deptid === undefined || d.deptid === null || isNaN(margin)) continue;
+        await conn.execute(
+          `UPDATE VEDEPTS SET MIN_MARGIN_PCT = :margin WHERE DEPTID = :deptid`,
+          { margin, deptid: d.deptid },
+          { autoCommit: true }
+        );
+      }
+    });
+    res.json({ ok: true });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
