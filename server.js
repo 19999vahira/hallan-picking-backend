@@ -195,9 +195,9 @@ app.get('/api/stock/search', async (req, res) => {
     const matchCountExpr = matchExprs.join(' + ');
  
     const result = await withConnection(conn => conn.execute(
-      `SELECT NAME, QUANTITY, REORDERLEVEL, MAXSTOCKLEVEL, DEPTID
+      `SELECT STOCKID, NAME, QUANTITY, REORDERLEVEL, MAXSTOCKLEVEL, DEPTID
        FROM (
-         SELECT NAME, QUANTITY, REORDERLEVEL, MAXSTOCKLEVEL, DEPTID,
+         SELECT STOCKID, NAME, QUANTITY, REORDERLEVEL, MAXSTOCKLEVEL, DEPTID,
                 (${matchCountExpr}) AS MATCH_COUNT
          FROM VESTOCK
          WHERE ${orClauses}
@@ -1753,6 +1753,226 @@ app.post('/api/invoices/ocr-extract', async (req, res) => {
     console.error('invoice ocr-extract error', e);
     res.status(500).json({ error: e.message });
   }
+});
+
+/* ---------------------------------------------------------
+   CREATE INVOICE — a third Invoices category alongside Pending/Received.
+   Staff upload a PDF of a real invoice, it's OCR'd (reuses ocr-extract
+   above — Gemini accepts a PDF directly via inline_data, same as an
+   image, so no separate extraction path is needed), each line is
+   auto-matched to a real product where possible, quantities are entered
+   by hand (deliberately left blank — OCR quantities are not trustworthy
+   enough to pre-fill, especially for by-weight items), and finally each
+   line is priced: previous cost/selling price come from THIS SAME
+   SUPPLIER's most recent past goods-received line for that product
+   (different suppliers charge different prices for the same item, so a
+   global "last price" would be misleading) — see PREVIOUS_COST_PRICE /
+   PREVIOUS_SELLING_PRICE below. Margin compares the NEW cost being
+   entered against the EXISTING selling price, i.e. "if we don't change
+   what we charge, does this new cost still clear our margin target?" —
+   flagged red client-side using the same VEDEPTS.MIN_MARGIN_PCT
+   threshold as the Pending/Received margin check.
+
+   Requires CREATED_INVOICES and CREATED_INVOICE_ITEMS — see
+   created_invoices_schema.sql.
+   --------------------------------------------------------- */
+
+// ---- List / create draft invoices ----
+app.get('/api/invoices/created', async (req, res) => {
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT h.INVOICE_ID, h.SUPPID, h.SUPPLIER_NAME, h.REFERENCE, h.STATUS, h.CREATED_BY, h.CREATED_AT,
+              (SELECT COUNT(*) FROM CREATED_INVOICE_ITEMS i WHERE i.INVOICE_ID = h.INVOICE_ID) AS ITEM_COUNT
+       FROM CREATED_INVOICES h
+       ORDER BY h.CREATED_AT DESC`
+    ));
+    res.json({ invoices: lower(result.rows) });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/invoices/created', async (req, res) => {
+  const { suppid, supplier_name, reference, created_by } = req.body || {};
+  if (!suppid || !supplier_name) {
+    return res.status(400).json({ error: 'suppid and supplier_name are required — pick a supplier first' });
+  }
+  try {
+    const invoiceId = await withConnection(async conn => {
+      const result = await conn.execute(
+        `INSERT INTO CREATED_INVOICES (SUPPID, SUPPLIER_NAME, REFERENCE, CREATED_BY)
+         VALUES (:suppid, :supplierName, :reference, :createdBy)
+         RETURNING INVOICE_ID INTO :new_id`,
+        {
+          suppid, supplierName: supplier_name, reference: reference || null, createdBy: created_by || null,
+          new_id: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT }
+        },
+        { autoCommit: true }
+      );
+      return result.outBinds.new_id[0];
+    });
+    res.json({ ok: true, invoice_id: invoiceId });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.put('/api/invoices/created/:id', async (req, res) => {
+  const { status, supplier_name, reference } = req.body || {};
+  try {
+    await withConnection(conn => conn.execute(
+      `UPDATE CREATED_INVOICES SET
+         STATUS = NVL(:status, STATUS),
+         SUPPLIER_NAME = NVL(:supplierName, SUPPLIER_NAME),
+         REFERENCE = NVL(:reference, REFERENCE),
+         UPDATED_AT = SYSTIMESTAMP
+       WHERE INVOICE_ID = :id`,
+      { status: status || null, supplierName: supplier_name || null, reference: reference || null, id: req.params.id },
+      { autoCommit: true }
+    ));
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.delete('/api/invoices/created/:id', async (req, res) => {
+  try {
+    await withConnection(async conn => {
+      await conn.execute(`DELETE FROM CREATED_INVOICE_ITEMS WHERE INVOICE_ID = :id`, { id: req.params.id });
+      await conn.execute(`DELETE FROM CREATED_INVOICES WHERE INVOICE_ID = :id`, { id: req.params.id });
+      await conn.commit();
+    });
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Detail: header + items, enriched with this-supplier's previous cost/selling
+//      price, live margin inputs, department + min margin, and barcode ----
+app.get('/api/invoices/created/:id', async (req, res) => {
+  const { id } = req.params;
+  try {
+    const data = await withConnection(async conn => {
+      const headerResult = await conn.execute(
+        `SELECT INVOICE_ID, SUPPID, SUPPLIER_NAME, REFERENCE, STATUS, CREATED_BY, CREATED_AT
+         FROM CREATED_INVOICES WHERE INVOICE_ID = :id`,
+        { id }
+      );
+      const header = lower(headerResult.rows)[0];
+      if (!header) return null;
+      const itemsResult = await conn.execute(
+        `SELECT i.ITEM_ID, i.OCR_PRODUCT_NAME, i.STOCKID, i.MATCHED_NAME, i.QTY, i.CURRENT_COST_PRICE, i.LINE_ORDER,
+                (SELECT g.NET_VALUE / NULLIF(g.QTY, 0)
+                 FROM GOODS_RECEIVED_NOTES g
+                 WHERE g.STOCKID = i.STOCKID AND g.SUPPID = :suppid
+                 ORDER BY g.RECDATE DESC FETCH FIRST 1 ROW ONLY) AS PREVIOUS_COST_PRICE,
+                (SELECT g.RETAIL_PRICE
+                 FROM GOODS_RECEIVED_NOTES g
+                 WHERE g.STOCKID = i.STOCKID AND g.SUPPID = :suppid
+                 ORDER BY g.RECDATE DESC FETCH FIRST 1 ROW ONLY) AS PREVIOUS_SELLING_PRICE,
+                (SELECT LISTAGG(b.BARCODE, ', ') WITHIN GROUP (ORDER BY b.BARCODE)
+                 FROM VEBARCODES b WHERE b.STOCKID = i.STOCKID) AS BARCODE,
+                d.NAME AS DEPARTMENT_NAME, NVL(d.MIN_MARGIN_PCT, 38) AS MIN_MARGIN_PCT
+         FROM CREATED_INVOICE_ITEMS i
+         LEFT JOIN VESTOCK s ON s.STOCKID = i.STOCKID
+         LEFT JOIN VEDEPTS d ON d.DEPTID = s.DEPTID
+         WHERE i.INVOICE_ID = :id
+         ORDER BY i.LINE_ORDER`,
+        { id, suppid: header.suppid }
+      );
+      const items = lower(itemsResult.rows).map(r => ({
+        item_id: r.item_id,
+        ocr_product_name: r.ocr_product_name,
+        stockid: r.stockid,
+        matched_name: r.matched_name,
+        qty: r.qty,
+        current_cost_price: r.current_cost_price,
+        previous_cost_price: r.previous_cost_price,
+        previous_selling_price: r.previous_selling_price,
+        barcode: r.barcode || '',
+        department_name: r.department_name || 'Other',
+        min_margin_pct: r.min_margin_pct !== null && r.min_margin_pct !== undefined ? Number(r.min_margin_pct) : 38
+      }));
+      return { header, items };
+    });
+    if (!data) return res.status(404).json({ error: 'Invoice not found' });
+    res.json(data);
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Replace the full item list — used after OCR+matching, again after
+//      quantities are entered, and again after prices are edited. Simplest
+//      safe approach for a list that can grow/shrink as unmatched lines get
+//      resolved via search: delete and reinsert rather than diff/upsert. ----
+app.put('/api/invoices/created/:id/items', async (req, res) => {
+  const { id } = req.params;
+  const { items } = req.body || {};
+  if (!Array.isArray(items)) return res.status(400).json({ error: 'items array is required' });
+  try {
+    await withConnection(async conn => {
+      await conn.execute(`DELETE FROM CREATED_INVOICE_ITEMS WHERE INVOICE_ID = :id`, { id });
+      let lineOrder = 0;
+      for (const it of items) {
+        lineOrder++;
+        await conn.execute(
+          `INSERT INTO CREATED_INVOICE_ITEMS
+             (INVOICE_ID, OCR_PRODUCT_NAME, STOCKID, MATCHED_NAME, QTY, CURRENT_COST_PRICE, LINE_ORDER)
+           VALUES (:id, :ocrName, :stockid, :matchedName, :qty, :costPrice, :lineOrder)`,
+          {
+            id,
+            ocrName: it.ocr_product_name || null,
+            stockid: it.stockid || null,
+            matchedName: it.matched_name || null,
+            qty: (it.qty === undefined || it.qty === null || it.qty === '') ? null : it.qty,
+            costPrice: (it.current_cost_price === undefined || it.current_cost_price === null || it.current_cost_price === '') ? null : it.current_cost_price,
+            lineOrder
+          }
+        );
+      }
+      await conn.execute(`UPDATE CREATED_INVOICES SET UPDATED_AT = SYSTIMESTAMP WHERE INVOICE_ID = :id`, { id });
+      await conn.commit();
+    });
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Batch fuzzy-match OCR product names to real products, same lenient
+//      word-matching used by /api/stock/search. Returns the single best
+//      match per name if confident, otherwise null so the frontend can
+//      flag it red and offer manual search instead of guessing wrong. ----
+app.post('/api/invoices/match-items', async (req, res) => {
+  const { names } = req.body || {};
+  if (!Array.isArray(names) || names.length === 0) return res.json({ matches: [] });
+  try {
+    const matches = await withConnection(async conn => {
+      const out = [];
+      for (const rawName of names) {
+        const q = (rawName || '').trim();
+        if (!q) { out.push({ query: rawName, stockid: null, item_name: null }); continue; }
+        const words = q.toLowerCase().split(/\s+/).filter(Boolean);
+        const binds = {};
+        const matchExprs = words.map((w, i) => {
+          binds['w' + i] = w;
+          return `CASE WHEN UPPER(NAME) LIKE '%' || UPPER(:w${i}) || '%' THEN 1 ELSE 0 END`;
+        });
+        const orClauses = words.map((w, i) => `UPPER(NAME) LIKE '%' || UPPER(:w${i}) || '%'`).join(' OR ');
+        const result = await conn.execute(
+          `SELECT STOCKID, NAME FROM (
+             SELECT STOCKID, NAME, (${matchExprs.join(' + ')}) AS MATCH_COUNT
+             FROM VESTOCK WHERE ${orClauses}
+           )
+           ORDER BY MATCH_COUNT DESC
+           FETCH FIRST 100 ROWS ONLY`,
+          binds
+        );
+        const candidates = lower(result.rows);
+        const scored = candidates
+          .map(row => ({ row, score: scoreMatch(q, row.name) }))
+          .filter(x => x.score !== null)
+          .sort((a, b) => a.score - b.score);
+        const best = scored[0];
+        out.push(best
+          ? { query: rawName, stockid: best.row.stockid, item_name: best.row.name }
+          : { query: rawName, stockid: null, item_name: null });
+      }
+      return out;
+    });
+    res.json({ matches });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
  
 /* ---------------------------------------------------------
