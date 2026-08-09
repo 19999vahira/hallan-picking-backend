@@ -360,8 +360,21 @@ app.get('/api/wholesale/pricing', async (req, res) => {
     // in case and/or trailing padding (VESTOCK.NAME being a fixed-length CHAR
     // column pads with spaces; the two systems may also differ in case), so
     // this normalizes both sides with TRIM/UPPER before comparing.
+    //
+    // PRICE_NET, despite the name, is actually VAT-INCLUSIVE for VAT items in
+    // Vector's Trade 3 price (VATID = 1 = VAT item, per test_oracle.py's
+    // comment) — e.g. a genuinely £10 item is stored here as £12. The app
+    // shows this figure with a "+VAT" label next to it, which only makes
+    // sense against a true net price — showing "12.00 +VAT" implied VAT still
+    // needed adding on top of an already-VAT-inclusive number. Dividing by
+    // the standard 20% VAT rate (÷1.2) here recovers the real net price
+    // before it ever reaches the app, so "+VAT" is accurate everywhere this
+    // value is used. Non-VAT items (VATID = 2) are untouched — there's no
+    // VAT-inclusive/exclusive distinction for those.
     const result = await withConnection(conn => conn.execute(
-      `SELECT wp.STOCK_NAME, wp.SUPPCOST_NET, wp.PRICE_NET, wp.PRICENAME, wp.DEPARTMENT_NAME, wp.VATID,
+      `SELECT wp.STOCK_NAME, wp.SUPPCOST_NET,
+              CASE WHEN wp.VATID = 1 THEN wp.PRICE_NET / 1.2 ELSE wp.PRICE_NET END AS PRICE_NET,
+              wp.PRICENAME, wp.DEPARTMENT_NAME, wp.VATID,
               (SELECT LISTAGG(b.BARCODE, ', ') WITHIN GROUP (ORDER BY b.BARCODE)
                FROM VEBARCODES b JOIN VESTOCK s ON s.STOCKID = b.STOCKID
                WHERE UPPER(TRIM(s.NAME)) = UPPER(TRIM(wp.STOCK_NAME))) AS BARCODE
@@ -2677,7 +2690,9 @@ async function otherCustomersPopularItems(conn, customerId, sinceDays, limit) {
 }
 // Adds department + Trade 3 price and whether it's in stock right now (used to
 // flag a substitute prompt — the actual quantity is never shown to the
-// customer, only whether it's zero or not).
+// customer, only whether it's zero or not). PRICE_NET is corrected from
+// VAT-inclusive to true net for VAT items (÷1.2) — see the fuller explanation
+// on the /api/wholesale/pricing query above, same underlying data issue.
 // Department comes from two places: WHOLESALE_PRICING (matched by name) for
 // items in the Wholesale catalog — those also carry a Trade 3 price — and,
 // for everything else, VESTOCK.DEPTID -> VEDEPTS.NAME (every product has a
@@ -2689,7 +2704,9 @@ async function enrichWithWholesaleMeta(conn, items) {
   const idBinds = {};
   const idPlaceholders = items.map((it, i) => { idBinds['id' + i] = it.stockid; return ':id' + i; }).join(',');
   const result = await conn.execute(
-    `SELECT s.STOCKID, s.QUANTITY, d.NAME AS DEPT_NAME, wp.DEPARTMENT_NAME AS WHOLESALE_DEPT_NAME, wp.PRICE_NET, wp.VATID,
+    `SELECT s.STOCKID, s.QUANTITY, d.NAME AS DEPT_NAME, wp.DEPARTMENT_NAME AS WHOLESALE_DEPT_NAME,
+            CASE WHEN wp.VATID = 1 THEN wp.PRICE_NET / 1.2 ELSE wp.PRICE_NET END AS PRICE_NET,
+            wp.VATID,
             CASE WHEN si.STOCKID IS NOT NULL THEN 1 ELSE 0 END AS HAS_IMAGE
      FROM VESTOCK s
      LEFT JOIN VEDEPTS d ON d.DEPTID = s.DEPTID
