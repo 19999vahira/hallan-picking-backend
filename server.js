@@ -2886,6 +2886,196 @@ app.post('/api/restaurant/order/submit', restaurantAuthMiddleware, async (req, r
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
+/* ===========================================================
+   MANAGEMENT — shelf-check checklist
+   A separate, simple named-login area (not the staff picking login, not
+   the Wholesale/Restaurant single shared passwords) for managers to walk
+   the whole store, tick off each location as checked, and see who
+   checked it and when. Deliberately NOT linked to LOCATION_ZONES /
+   LOCATION_SHELVES / LOCATION_ROWS (the Store Locations feature used for
+   shelf replenishment) — those cover specific shelving for stock
+   picking; this covers the whole store for a walk-through checklist, a
+   different purpose with its own simpler two-level Zone -> Location
+   shape (no shelves/rows).
+
+   Requires MANAGEMENT_USERS, CHECKLIST_ZONES, CHECKLIST_LOCATIONS,
+   CHECKLIST_CHECKS — see management_schema.sql, which also seeds the
+   first login (name "Hallan", password "hallan2026").
+   =========================================================== */
+function managementAuthMiddleware(req, res, next) {
+  const header = req.headers.authorization || '';
+  const token = header.startsWith('Bearer ') ? header.slice(7) : null;
+  if (!token) return res.status(401).json({ error: 'Not signed in' });
+  try {
+    const payload = jwt.verify(token, JWT_SECRET);
+    if (payload.type !== 'management') throw new Error('wrong token type');
+    req.managementUser = payload;
+    next();
+  } catch (e) {
+    return res.status(401).json({ error: 'Session expired — please sign in again' });
+  }
+}
+
+app.post('/api/management/login', async (req, res) => {
+  const { name, password } = req.body || {};
+  if (!name || !password) return res.status(400).json({ error: 'Name and password are required' });
+  try {
+    const user = await withConnection(async conn => {
+      const result = await conn.execute(
+        `SELECT USER_ID, NAME, PASSWORD_HASH FROM MANAGEMENT_USERS WHERE UPPER(NAME) = UPPER(:name)`,
+        { name: name.trim() }
+      );
+      const rows = lower(result.rows);
+      return rows.length ? rows[0] : null;
+    });
+    if (!user || !verifyPasswordAgainstStored(password, user.password_hash)) {
+      return res.status(401).json({ error: 'Name or password is incorrect' });
+    }
+    // Seeded/legacy rows may still be plaintext (no ':') — upgrade to a proper
+    // hash the moment they successfully log in with it, same as elsewhere in this file.
+    if (!user.password_hash.includes(':')) {
+      await withConnection(conn => conn.execute(
+        `UPDATE MANAGEMENT_USERS SET PASSWORD_HASH = :hash WHERE USER_ID = :id`,
+        { hash: hashPassword(password), id: user.user_id },
+        { autoCommit: true }
+      ));
+    }
+    const token = jwt.sign({ type: 'management', userId: user.user_id, name: user.name }, JWT_SECRET, { expiresIn: '12h' });
+    res.json({ ok: true, token, name: user.name });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Add another manager login, once already signed in ----
+app.post('/api/management/users', managementAuthMiddleware, async (req, res) => {
+  const { name, password } = req.body || {};
+  if (!name || !name.trim() || !password || !password.trim()) {
+    return res.status(400).json({ error: 'Name and password are required' });
+  }
+  try {
+    const existing = await withConnection(conn => conn.execute(
+      `SELECT USER_ID FROM MANAGEMENT_USERS WHERE UPPER(NAME) = UPPER(:name)`,
+      { name: name.trim() }
+    ));
+    if (existing.rows.length > 0) {
+      return res.status(409).json({ error: 'A user with that name already exists' });
+    }
+    await withConnection(conn => conn.execute(
+      `INSERT INTO MANAGEMENT_USERS (NAME, PASSWORD_HASH) VALUES (:name, :hash)`,
+      { name: name.trim(), hash: hashPassword(password.trim()) },
+      { autoCommit: true }
+    ));
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+app.get('/api/management/users', managementAuthMiddleware, async (req, res) => {
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT USER_ID, NAME, CREATED_AT FROM MANAGEMENT_USERS ORDER BY NAME`
+    ));
+    res.json({ users: lower(result.rows) });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Zones ----
+app.get('/api/management/zones', managementAuthMiddleware, async (req, res) => {
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT z.ZONE_ID, z.ZONE_NAME,
+              (SELECT COUNT(*) FROM CHECKLIST_LOCATIONS l WHERE l.ZONE_ID = z.ZONE_ID) AS LOCATION_COUNT
+       FROM CHECKLIST_ZONES z ORDER BY z.ZONE_NAME`
+    ));
+    res.json({ zones: lower(result.rows) });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+app.post('/api/management/zones', managementAuthMiddleware, async (req, res) => {
+  const { zone_name } = req.body || {};
+  if (!zone_name || !zone_name.trim()) return res.status(400).json({ error: 'zone_name is required' });
+  try {
+    await withConnection(conn => conn.execute(
+      `INSERT INTO CHECKLIST_ZONES (ZONE_NAME) VALUES (:name)`,
+      { name: zone_name.trim() },
+      { autoCommit: true }
+    ));
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+app.delete('/api/management/zones/:id', managementAuthMiddleware, async (req, res) => {
+  try {
+    await withConnection(async conn => {
+      await conn.execute(
+        `DELETE FROM CHECKLIST_CHECKS WHERE LOCATION_ID IN (SELECT LOCATION_ID FROM CHECKLIST_LOCATIONS WHERE ZONE_ID = :id)`,
+        { id: req.params.id }
+      );
+      await conn.execute(`DELETE FROM CHECKLIST_LOCATIONS WHERE ZONE_ID = :id`, { id: req.params.id });
+      await conn.execute(`DELETE FROM CHECKLIST_ZONES WHERE ZONE_ID = :id`, { id: req.params.id });
+      await conn.commit();
+    });
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Locations within a zone, each with its most recent check (if any) ----
+app.get('/api/management/zones/:zoneId/locations', managementAuthMiddleware, async (req, res) => {
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT l.LOCATION_ID, l.LOCATION_NAME,
+              (SELECT c.CHECKED_BY FROM CHECKLIST_CHECKS c WHERE c.LOCATION_ID = l.LOCATION_ID
+                 ORDER BY c.CHECKED_AT DESC FETCH FIRST 1 ROW ONLY) AS LAST_CHECKED_BY,
+              (SELECT c.CHECKED_AT FROM CHECKLIST_CHECKS c WHERE c.LOCATION_ID = l.LOCATION_ID
+                 ORDER BY c.CHECKED_AT DESC FETCH FIRST 1 ROW ONLY) AS LAST_CHECKED_AT
+       FROM CHECKLIST_LOCATIONS l
+       WHERE l.ZONE_ID = :zoneId
+       ORDER BY l.LOCATION_NAME`,
+      { zoneId: req.params.zoneId }
+    ));
+    res.json({ locations: lower(result.rows) });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+app.post('/api/management/zones/:zoneId/locations', managementAuthMiddleware, async (req, res) => {
+  const { location_name } = req.body || {};
+  if (!location_name || !location_name.trim()) return res.status(400).json({ error: 'location_name is required' });
+  try {
+    await withConnection(conn => conn.execute(
+      `INSERT INTO CHECKLIST_LOCATIONS (ZONE_ID, LOCATION_NAME) VALUES (:zoneId, :name)`,
+      { zoneId: req.params.zoneId, name: location_name.trim() },
+      { autoCommit: true }
+    ));
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+app.delete('/api/management/locations/:id', managementAuthMiddleware, async (req, res) => {
+  try {
+    await withConnection(async conn => {
+      await conn.execute(`DELETE FROM CHECKLIST_CHECKS WHERE LOCATION_ID = :id`, { id: req.params.id });
+      await conn.execute(`DELETE FROM CHECKLIST_LOCATIONS WHERE LOCATION_ID = :id`, { id: req.params.id });
+      await conn.commit();
+    });
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Tick a location as checked: logs a new event (who + UK time via
+//      SYSTIMESTAMP, which is already UK time — see process.env.TZ at the
+//      top of this file) rather than overwriting a single "checked" flag,
+//      so the check history is never lost, only ever added to. ----
+app.post('/api/management/locations/:id/check', managementAuthMiddleware, async (req, res) => {
+  try {
+    const checkedAt = await withConnection(async conn => {
+      await conn.execute(
+        `INSERT INTO CHECKLIST_CHECKS (LOCATION_ID, CHECKED_BY) VALUES (:id, :checkedBy)`,
+        { id: req.params.id, checkedBy: req.managementUser.name },
+        { autoCommit: true }
+      );
+      const result = await conn.execute(
+        `SELECT CHECKED_AT FROM CHECKLIST_CHECKS WHERE LOCATION_ID = :id ORDER BY CHECKED_AT DESC FETCH FIRST 1 ROW ONLY`,
+        { id: req.params.id }
+      );
+      return lower(result.rows)[0].checked_at;
+    });
+    res.json({ ok: true, checked_by: req.managementUser.name, checked_at: checkedAt });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
 /* ---------------------------------------------------------
    STARTUP
    --------------------------------------------------------- */
