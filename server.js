@@ -1943,10 +1943,16 @@ app.put('/api/invoices/created/:id/items', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
-// ---- Batch fuzzy-match OCR product names to real products, same lenient
-//      word-matching used by /api/stock/search. Returns the single best
-//      match per name if confident, otherwise null so the frontend can
-//      flag it red and offer manual search instead of guessing wrong. ----
+// ---- Batch-match OCR product names to real products. Tries an EXACT
+//      (case/whitespace-insensitive) match against VESTOCK.NOTES first —
+//      staff maintain that column as the product's exact name as it
+//      appears on supplier invoices, so a match there is trustworthy, not
+//      a guess. Only when there's no NOTES match does this fall back to
+//      the same lenient fuzzy word-matching used by /api/stock/search,
+//      which is a best guess and should be treated as one — matched_via
+//      tells the frontend which kind of match it got, so a NOTES match
+//      can be shown with confidence and a fuzzy one flagged for a
+//      quick double-check instead of both looking identical. ----
 app.post('/api/invoices/match-items', async (req, res) => {
   const { names } = req.body || {};
   if (!Array.isArray(names) || names.length === 0) return res.json({ matches: [] });
@@ -1955,7 +1961,27 @@ app.post('/api/invoices/match-items', async (req, res) => {
       const out = [];
       for (const rawName of names) {
         const q = (rawName || '').trim();
-        if (!q) { out.push({ query: rawName, stockid: null, item_name: null }); continue; }
+        if (!q) { out.push({ query: rawName, stockid: null, item_name: null, matched_via: null }); continue; }
+
+        // 1) Exact match against NOTES (the maintained "this is exactly what
+        //    the supplier calls it on their invoice" field), case/whitespace
+        //    insensitive. FETCH FIRST 2 so an accidental duplicate NOTES value
+        //    across products doesn't silently pick one at random — if more
+        //    than one product shares the same NOTES text, treat it as
+        //    unmatched (ambiguous) rather than guessing which one is right.
+        const notesResult = await conn.execute(
+          `SELECT STOCKID, NAME FROM VESTOCK
+           WHERE UPPER(TRIM(NOTES)) = UPPER(TRIM(:q))
+           FETCH FIRST 2 ROWS ONLY`,
+          { q }
+        );
+        const notesMatches = lower(notesResult.rows);
+        if (notesMatches.length === 1) {
+          out.push({ query: rawName, stockid: notesMatches[0].stockid, item_name: notesMatches[0].name, matched_via: 'notes_exact' });
+          continue;
+        }
+
+        // 2) Fall back to fuzzy NAME matching — same approach as /api/stock/search
         const words = q.toLowerCase().split(/\s+/).filter(Boolean);
         const binds = {};
         const matchExprs = words.map((w, i) => {
@@ -1979,8 +2005,8 @@ app.post('/api/invoices/match-items', async (req, res) => {
           .sort((a, b) => a.score - b.score);
         const best = scored[0];
         out.push(best
-          ? { query: rawName, stockid: best.row.stockid, item_name: best.row.name }
-          : { query: rawName, stockid: null, item_name: null });
+          ? { query: rawName, stockid: best.row.stockid, item_name: best.row.name, matched_via: 'fuzzy' }
+          : { query: rawName, stockid: null, item_name: null, matched_via: null });
       }
       return out;
     });
