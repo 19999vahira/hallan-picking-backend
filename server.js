@@ -1223,9 +1223,26 @@ app.get('/api/items', async (req, res) => {
   try {
     const result = await withConnection(conn => conn.execute(
       `SELECT i.ITEM_ROW_ID, i.CATEGORY_ID, i.ITEM_NAME, i.QTY_REQUIRED,
-              s.QUANTITY AS STOCK_AVAILABLE
+              s.QUANTITY AS STOCK_AVAILABLE,
+              COALESCE(
+                (SELECT LISTAGG(z.ZONE_NAME || ' / ' || sh.SHELF_NAME || ' / Row ' || a.ROW_NAME, '; ')
+                   WITHIN GROUP (ORDER BY z.ZONE_NAME, sh.SHELF_NAME, a.ROW_NAME)
+                 FROM LOCATION_ROW_ITEMS li
+                 JOIN LOCATION_ROWS a ON a.ROW_ID = li.ROW_ID
+                 JOIN LOCATION_SHELVES sh ON sh.SHELF_ID = a.SHELF_ID
+                 JOIN LOCATION_ZONES z ON z.ZONE_ID = sh.ZONE_ID
+                 WHERE li.STOCKID = s.STOCKID),
+                (SELECT LISTAGG(z.ZONE_NAME || ' / ' || sh.SHELF_NAME || ' / Row ' || a.ROW_NAME, '; ')
+                   WITHIN GROUP (ORDER BY z.ZONE_NAME, sh.SHELF_NAME, a.ROW_NAME)
+                 FROM LOCATION_ROW_ITEMS li
+                 JOIN LOCATION_ROWS a ON a.ROW_ID = li.ROW_ID
+                 JOIN LOCATION_SHELVES sh ON sh.SHELF_ID = a.SHELF_ID
+                 JOIN LOCATION_ZONES z ON z.ZONE_ID = sh.ZONE_ID
+                 WHERE li.STOCKID IS NULL
+                   AND UPPER(TRIM(li.ITEM_NAME)) = UPPER(TRIM(i.ITEM_NAME)))
+              ) AS LOCATION
        FROM PICK_CATEGORY_ITEMS i
-       LEFT JOIN VESTOCK s ON s.NAME = i.ITEM_NAME
+       LEFT JOIN VESTOCK s ON UPPER(TRIM(s.NAME)) = UPPER(TRIM(i.ITEM_NAME))
        ORDER BY i.CATEGORY_ID, i.SORT_ORDER, i.ITEM_NAME`
     ));
     res.json({ items: lower(result.rows) });
@@ -2082,7 +2099,24 @@ app.get('/api/retail/lists/:id', async (req, res) => {
     const itemsRes = await withConnection(conn => conn.execute(
       `SELECT i.ITEM_ROW_ID, i.LIST_ID, i.ITEM_NAME, i.STOCKID, i.BARCODE, i.QTY_ADDED,
               NVL(i.QTY_PICKED, 0) AS QTY_PICKED, i.PICKED, i.ADDED_AT,
-              s.QUANTITY AS STOCK_AVAILABLE
+              s.QUANTITY AS STOCK_AVAILABLE,
+              COALESCE(
+                (SELECT LISTAGG(z.ZONE_NAME || ' / ' || sh.SHELF_NAME || ' / Row ' || a.ROW_NAME, '; ')
+                   WITHIN GROUP (ORDER BY z.ZONE_NAME, sh.SHELF_NAME, a.ROW_NAME)
+                 FROM LOCATION_ROW_ITEMS li
+                 JOIN LOCATION_ROWS a ON a.ROW_ID = li.ROW_ID
+                 JOIN LOCATION_SHELVES sh ON sh.SHELF_ID = a.SHELF_ID
+                 JOIN LOCATION_ZONES z ON z.ZONE_ID = sh.ZONE_ID
+                 WHERE li.STOCKID = i.STOCKID),
+                (SELECT LISTAGG(z.ZONE_NAME || ' / ' || sh.SHELF_NAME || ' / Row ' || a.ROW_NAME, '; ')
+                   WITHIN GROUP (ORDER BY z.ZONE_NAME, sh.SHELF_NAME, a.ROW_NAME)
+                 FROM LOCATION_ROW_ITEMS li
+                 JOIN LOCATION_ROWS a ON a.ROW_ID = li.ROW_ID
+                 JOIN LOCATION_SHELVES sh ON sh.SHELF_ID = a.SHELF_ID
+                 JOIN LOCATION_ZONES z ON z.ZONE_ID = sh.ZONE_ID
+                 WHERE li.STOCKID IS NULL
+                   AND UPPER(TRIM(li.ITEM_NAME)) = UPPER(TRIM(i.ITEM_NAME)))
+              ) AS LOCATION
        FROM RETAIL_LIST_ITEMS i
        LEFT JOIN VESTOCK s ON s.STOCKID = i.STOCKID
        WHERE i.LIST_ID = :id ORDER BY i.ADDED_AT`, { id }
