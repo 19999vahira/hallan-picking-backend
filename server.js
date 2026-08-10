@@ -1786,33 +1786,25 @@ app.post('/api/invoices/ocr-extract', async (req, res) => {
 });
 
 /* ---------------------------------------------------------
-   CREATE INVOICE — supplier invoice -> exact Vector NOTES matching
-   -> box quantities/prices -> manual box KG check -> final pricing.
+   CREATE INVOICE — a third Invoices category alongside Pending/Received.
+   Staff upload a PDF of a real invoice, it's OCR'd (reuses ocr-extract
+   above — Gemini accepts a PDF directly via inline_data, same as an
+   image, so no separate extraction path is needed), each line is
+   auto-matched to a real product where possible, quantities are entered
+   by hand (deliberately left blank — OCR quantities are not trustworthy
+   enough to pre-fill, especially for by-weight items), and finally each
+   line is priced: previous cost/selling price come from THIS SAME
+   SUPPLIER's most recent past goods-received line for that product
+   (different suppliers charge different prices for the same item, so a
+   global "last price" would be misleading) — see PREVIOUS_COST_PRICE /
+   PREVIOUS_SELLING_PRICE below. Margin compares the NEW cost being
+   entered against the EXISTING selling price, i.e. "if we don't change
+   what we charge, does this new cost still clear our margin target?" —
+   flagged red client-side using the same VEDEPTS.MIN_MARGIN_PCT
+   threshold as the Pending/Received margin check.
 
-   AUTOMATIC MATCHING RULE:
-   - The invoice product name is matched ONLY against individual comma-separated
-     parts of VESTOCK.NOTES.
-   - Matching is case-insensitive and ignores surrounding/repeated whitespace.
-   - There is NO automatic fuzzy-name fallback. If there is no exact NOTES part
-     match, the item remains unmatched and staff must choose the Vector product
-     manually.
-   - Manual search is still available so staff can deliberately choose a product.
-
-   CREATED_INVOICE_ITEMS additionally stores:
-     INVOICE_BOX_PRICE = price printed for one box/carton
-     BOX_SIZE_KG       = KG in one box, entered by staff after checking the box
-
-   Current price per KG is derived as:
-     INVOICE_BOX_PRICE / BOX_SIZE_KG
-
-   Previous supplier pricing is read directly from:
-     VESUPPSTOCK.COST_NET
-     VESUPPSTOCK.LIST_PRICE_NET
-     VESUPPSTOCK.PACKSIZE
-   matched on STOCKID + SUPPID.
-
-   Requires CREATED_INVOICES and CREATED_INVOICE_ITEMS.
-   The two extra item columns are added automatically at startup if missing.
+   Requires CREATED_INVOICES and CREATED_INVOICE_ITEMS — see
+   created_invoices_schema.sql.
    --------------------------------------------------------- */
 
 // ---- List / create draft invoices ----
@@ -1879,7 +1871,8 @@ app.delete('/api/invoices/created/:id', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
-// ---- Detail: exact Vector product + previous supplier pricing + barcode ----
+// ---- Detail: header + items, enriched with this-supplier's previous cost/selling
+//      price, live margin inputs, department + min margin, and barcode ----
 app.get('/api/invoices/created/:id', async (req, res) => {
   const { id } = req.params;
   try {
@@ -1891,54 +1884,19 @@ app.get('/api/invoices/created/:id', async (req, res) => {
       );
       const header = lower(headerResult.rows)[0];
       if (!header) return null;
-
       const itemsResult = await conn.execute(
-        `SELECT
-           i.ITEM_ID,
-           i.OCR_PRODUCT_NAME,
-           i.STOCKID,
-           i.MATCHED_NAME,
-           i.QTY,
-           i.INVOICE_BOX_PRICE,
-           i.BOX_SIZE_KG,
-           i.CURRENT_COST_PRICE,
-           i.LINE_ORDER,
-
-           /* Previous supplier cost, selling price and pack size come
-              directly from Vector's supplier-stock record. */
-           (
-             SELECT vss.COST_NET
-             FROM VESUPPSTOCK vss
-             WHERE vss.STOCKID = i.STOCKID
-               AND vss.SUPPID = :suppid
-             FETCH FIRST 1 ROW ONLY
-           ) AS PREVIOUS_COST_PRICE,
-
-           (
-             SELECT vss.LIST_PRICE_NET
-             FROM VESUPPSTOCK vss
-             WHERE vss.STOCKID = i.STOCKID
-               AND vss.SUPPID = :suppid
-             FETCH FIRST 1 ROW ONLY
-           ) AS PREVIOUS_SELLING_PRICE,
-
-           (
-             SELECT vss.PACKSIZE
-             FROM VESUPPSTOCK vss
-             WHERE vss.STOCKID = i.STOCKID
-               AND vss.SUPPID = :suppid
-             FETCH FIRST 1 ROW ONLY
-           ) AS PREVIOUS_PACK_SIZE,
-
-           (
-             SELECT LISTAGG(b.BARCODE, ', ') WITHIN GROUP (ORDER BY b.BARCODE)
-             FROM VEBARCODES b
-             WHERE b.STOCKID = i.STOCKID
-           ) AS BARCODE,
-
-           s.NAME AS VECTOR_NAME,
-           d.NAME AS DEPARTMENT_NAME,
-           NVL(d.MIN_MARGIN_PCT, 38) AS MIN_MARGIN_PCT
+        `SELECT i.ITEM_ID, i.OCR_PRODUCT_NAME, i.STOCKID, i.MATCHED_NAME, i.QTY, i.CURRENT_COST_PRICE, i.LINE_ORDER,
+                (SELECT g.NET_VALUE / NULLIF(g.QTY, 0)
+                 FROM GOODS_RECEIVED_NOTES g
+                 WHERE g.STOCKID = i.STOCKID AND g.SUPPID = :suppid
+                 ORDER BY g.RECDATE DESC FETCH FIRST 1 ROW ONLY) AS PREVIOUS_COST_PRICE,
+                (SELECT g.RETAIL_PRICE
+                 FROM GOODS_RECEIVED_NOTES g
+                 WHERE g.STOCKID = i.STOCKID AND g.SUPPID = :suppid
+                 ORDER BY g.RECDATE DESC FETCH FIRST 1 ROW ONLY) AS PREVIOUS_SELLING_PRICE,
+                (SELECT LISTAGG(b.BARCODE, ', ') WITHIN GROUP (ORDER BY b.BARCODE)
+                 FROM VEBARCODES b WHERE b.STOCKID = i.STOCKID) AS BARCODE,
+                d.NAME AS DEPARTMENT_NAME, NVL(d.MIN_MARGIN_PCT, 38) AS MIN_MARGIN_PCT
          FROM CREATED_INVOICE_ITEMS i
          LEFT JOIN VESTOCK s ON s.STOCKID = i.STOCKID
          LEFT JOIN VEDEPTS d ON d.DEPTID = s.DEPTID
@@ -1946,206 +1904,133 @@ app.get('/api/invoices/created/:id', async (req, res) => {
          ORDER BY i.LINE_ORDER`,
         { id, suppid: header.suppid }
       );
-
-      const items = lower(itemsResult.rows).map(r => {
-        const boxPrice = r.invoice_box_price === null || r.invoice_box_price === undefined
-          ? null : Number(r.invoice_box_price);
-        const boxKg = r.box_size_kg === null || r.box_size_kg === undefined
-          ? null : Number(r.box_size_kg);
-        const pricePerKg = (boxPrice !== null && boxKg !== null && boxKg > 0)
-          ? boxPrice / boxKg
-          : null;
-
-        return {
-          item_id: r.item_id,
-          ocr_product_name: r.ocr_product_name,
-          stockid: r.stockid,
-          matched_name: r.vector_name || r.matched_name,
-          qty: r.qty,
-          invoice_box_price: boxPrice,
-          box_size_kg: boxKg,
-          price_per_kg: pricePerKg,
-          current_cost_price: pricePerKg,
-          previous_cost_price: r.previous_cost_price,
-          previous_selling_price: r.previous_selling_price,
-          previous_pack_size: r.previous_pack_size,
-          barcode: r.barcode || '',
-          department_name: r.department_name || 'Other',
-          min_margin_pct: r.min_margin_pct !== null && r.min_margin_pct !== undefined
-            ? Number(r.min_margin_pct) : 38
-        };
-      });
-
+      const items = lower(itemsResult.rows).map(r => ({
+        item_id: r.item_id,
+        ocr_product_name: r.ocr_product_name,
+        stockid: r.stockid,
+        matched_name: r.matched_name,
+        qty: r.qty,
+        current_cost_price: r.current_cost_price,
+        previous_cost_price: r.previous_cost_price,
+        previous_selling_price: r.previous_selling_price,
+        barcode: r.barcode || '',
+        department_name: r.department_name || 'Other',
+        min_margin_pct: r.min_margin_pct !== null && r.min_margin_pct !== undefined ? Number(r.min_margin_pct) : 38
+      }));
       return { header, items };
     });
-
     if (!data) return res.status(404).json({ error: 'Invoice not found' });
     res.json(data);
-  } catch (e) {
-    console.error(e);
-    res.status(500).json({ error: e.message });
-  }
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
-// ---- Replace the full item list ----
+// ---- Replace the full item list — used after OCR+matching, again after
+//      quantities are entered, and again after prices are edited. Simplest
+//      safe approach for a list that can grow/shrink as unmatched lines get
+//      resolved via search: delete and reinsert rather than diff/upsert. ----
 app.put('/api/invoices/created/:id/items', async (req, res) => {
   const { id } = req.params;
   const { items } = req.body || {};
   if (!Array.isArray(items)) return res.status(400).json({ error: 'items array is required' });
-
   try {
     await withConnection(async conn => {
       await conn.execute(`DELETE FROM CREATED_INVOICE_ITEMS WHERE INVOICE_ID = :id`, { id });
-
       let lineOrder = 0;
       for (const it of items) {
         lineOrder++;
-
-        const boxPrice = (it.invoice_box_price === undefined || it.invoice_box_price === null || it.invoice_box_price === '')
-          ? null : Number(it.invoice_box_price);
-
-        const boxSizeKg = (it.box_size_kg === undefined || it.box_size_kg === null || it.box_size_kg === '')
-          ? null : Number(it.box_size_kg);
-
-        const pricePerKg = (boxPrice !== null && boxSizeKg !== null && boxSizeKg > 0)
-          ? boxPrice / boxSizeKg
-          : null;
-
         await conn.execute(
           `INSERT INTO CREATED_INVOICE_ITEMS
-             (INVOICE_ID, OCR_PRODUCT_NAME, STOCKID, MATCHED_NAME, QTY,
-              CURRENT_COST_PRICE, INVOICE_BOX_PRICE, BOX_SIZE_KG, LINE_ORDER)
-           VALUES
-             (:id, :ocrName, :stockid, :matchedName, :qty,
-              :costPrice, :boxPrice, :boxSizeKg, :lineOrder)`,
+             (INVOICE_ID, OCR_PRODUCT_NAME, STOCKID, MATCHED_NAME, QTY, CURRENT_COST_PRICE, LINE_ORDER)
+           VALUES (:id, :ocrName, :stockid, :matchedName, :qty, :costPrice, :lineOrder)`,
           {
             id,
             ocrName: it.ocr_product_name || null,
             stockid: it.stockid || null,
             matchedName: it.matched_name || null,
-            qty: (it.qty === undefined || it.qty === null || it.qty === '') ? null : Number(it.qty),
-            costPrice: pricePerKg,
-            boxPrice,
-            boxSizeKg,
+            qty: (it.qty === undefined || it.qty === null || it.qty === '') ? null : it.qty,
+            costPrice: (it.current_cost_price === undefined || it.current_cost_price === null || it.current_cost_price === '') ? null : it.current_cost_price,
             lineOrder
           }
         );
       }
-
-      await conn.execute(
-        `UPDATE CREATED_INVOICES SET UPDATED_AT = SYSTIMESTAMP WHERE INVOICE_ID = :id`,
-        { id }
-      );
+      await conn.execute(`UPDATE CREATED_INVOICES SET UPDATED_AT = SYSTIMESTAMP WHERE INVOICE_ID = :id`, { id });
       await conn.commit();
     });
-
     res.json({ ok: true });
-  } catch (e) {
-    console.error(e);
-    res.status(500).json({ error: e.message });
-  }
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
-// ---- Batch-match OCR product names to Vector NOTES only.
-//      NOTES may contain multiple comma-separated invoice names.
-//      Example:
-//        NOTES = "ABC 10KG, DEF 5KG, GHI PREMIUM"
-//      An invoice line "DEF 5KG" matches the second part exactly.
-//      There is deliberately NO fuzzy fallback here. ----
+// ---- Batch-match OCR product names to real products. Tries an EXACT
+//      (case/whitespace-insensitive) match against VESTOCK.NOTES first —
+//      staff maintain that column as the product's exact name as it
+//      appears on supplier invoices, so a match there is trustworthy, not
+//      a guess. Only when there's no NOTES match does this fall back to
+//      the same lenient fuzzy word-matching used by /api/stock/search,
+//      which is a best guess and should be treated as one — matched_via
+//      tells the frontend which kind of match it got, so a NOTES match
+//      can be shown with confidence and a fuzzy one flagged for a
+//      quick double-check instead of both looking identical. ----
 app.post('/api/invoices/match-items', async (req, res) => {
   const { names } = req.body || {};
   if (!Array.isArray(names) || names.length === 0) return res.json({ matches: [] });
-
-  function normaliseInvoiceName(value) {
-    return String(value || '')
-      .replace(/\u00a0/g, ' ')
-      .trim()
-      .replace(/\s+/g, ' ')
-      .toUpperCase();
-  }
-
-  function splitNotesParts(value) {
-    return String(value || '')
-      .split(',')
-      .map(part => normaliseInvoiceName(part))
-      .filter(Boolean);
-  }
-
   try {
     const matches = await withConnection(async conn => {
-      // Pull only rows that actually have NOTES. Matching is then performed
-      // against each comma-separated NOTES part in JavaScript. This avoids
-      // Oracle REGEXP edge cases and lets us treat commas as real separators.
-      const notesResult = await conn.execute(
-        `SELECT STOCKID, NAME, NOTES
-         FROM VESTOCK
-         WHERE NOTES IS NOT NULL`
-      );
-
-      const noteRows = lower(notesResult.rows);
-      const exactMap = new Map();
-
-      for (const row of noteRows) {
-        for (const part of splitNotesParts(row.notes)) {
-          if (!exactMap.has(part)) exactMap.set(part, []);
-          exactMap.get(part).push(row);
-        }
-      }
-
       const out = [];
-
       for (const rawName of names) {
-        const q = String(rawName || '').trim();
-        const key = normaliseInvoiceName(q);
+        const q = (rawName || '').trim();
+        if (!q) { out.push({ query: rawName, stockid: null, item_name: null, matched_via: null }); continue; }
 
-        if (!key) {
-          out.push({
-            query: rawName,
-            stockid: null,
-            item_name: null,
-            matched_via: null
-          });
+        // 1) Exact match against NOTES (the maintained "this is exactly what
+        //    the supplier calls it on their invoice" field), case/whitespace
+        //    insensitive. FETCH FIRST 2 so an accidental duplicate NOTES value
+        //    across products doesn't silently pick one at random — if more
+        //    than one product shares the same NOTES text, treat it as
+        //    unmatched (ambiguous) rather than guessing which one is right.
+        const notesResult = await conn.execute(
+          `SELECT STOCKID, NAME FROM VESTOCK
+           WHERE UPPER(TRIM(NOTES)) = UPPER(TRIM(:q))
+           FETCH FIRST 2 ROWS ONLY`,
+          { q }
+        );
+        const notesMatches = lower(notesResult.rows);
+        if (notesMatches.length === 1) {
+          out.push({ query: rawName, stockid: notesMatches[0].stockid, item_name: notesMatches[0].name, matched_via: 'notes_exact' });
           continue;
         }
 
-        const candidates = exactMap.get(key) || [];
-
-        // Exactly one Vector product owns this NOTES part = automatic match.
-        // Zero = unmatched. More than one = ambiguous, so never guess.
-        if (candidates.length === 1) {
-          out.push({
-            query: rawName,
-            stockid: candidates[0].stockid,
-            item_name: candidates[0].name,
-            matched_via: 'notes_part_exact'
-          });
-        } else if (candidates.length > 1) {
-          out.push({
-            query: rawName,
-            stockid: null,
-            item_name: null,
-            matched_via: 'notes_ambiguous'
-          });
-        } else {
-          out.push({
-            query: rawName,
-            stockid: null,
-            item_name: null,
-            matched_via: null
-          });
-        }
+        // 2) Fall back to fuzzy NAME matching — same approach as /api/stock/search
+        const words = q.toLowerCase().split(/\s+/).filter(Boolean);
+        const binds = {};
+        const matchExprs = words.map((w, i) => {
+          binds['w' + i] = w;
+          return `CASE WHEN UPPER(NAME) LIKE '%' || UPPER(:w${i}) || '%' THEN 1 ELSE 0 END`;
+        });
+        const orClauses = words.map((w, i) => `UPPER(NAME) LIKE '%' || UPPER(:w${i}) || '%'`).join(' OR ');
+        const result = await conn.execute(
+          `SELECT STOCKID, NAME FROM (
+             SELECT STOCKID, NAME, (${matchExprs.join(' + ')}) AS MATCH_COUNT
+             FROM VESTOCK WHERE ${orClauses}
+           )
+           ORDER BY MATCH_COUNT DESC
+           FETCH FIRST 100 ROWS ONLY`,
+          binds
+        );
+        const candidates = lower(result.rows);
+        const scored = candidates
+          .map(row => ({ row, score: scoreMatch(q, row.name) }))
+          .filter(x => x.score !== null)
+          .sort((a, b) => a.score - b.score);
+        const best = scored[0];
+        out.push(best
+          ? { query: rawName, stockid: best.row.stockid, item_name: best.row.name, matched_via: 'fuzzy' }
+          : { query: rawName, stockid: null, item_name: null, matched_via: null });
       }
-
       return out;
     });
-
     res.json({ matches });
-  } catch (e) {
-    console.error(e);
-    res.status(500).json({ error: e.message });
-  }
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
-
+ 
 /* ---------------------------------------------------------
    RETAIL LISTS (Making List + Picking List workflow)
    Requires RETAIL_LISTS and RETAIL_LIST_ITEMS tables — see retail_schema.sql
@@ -3269,42 +3154,9 @@ app.post('/api/management/locations/:id/check', managementAuthMiddleware, async 
 });
 
 /* ---------------------------------------------------------
-   CREATE INVOICE COLUMN MIGRATION
-   Adds the two fields needed for the box-based invoice workflow.
-   Safe to run on every startup: if the columns already exist, Oracle's
-   "already exists" error is ignored.
-   --------------------------------------------------------- */
-async function ensureCreatedInvoiceColumns() {
-  const requiredColumns = [
-    { name: 'INVOICE_BOX_PRICE', ddl: 'ALTER TABLE CREATED_INVOICE_ITEMS ADD (INVOICE_BOX_PRICE NUMBER)' },
-    { name: 'BOX_SIZE_KG', ddl: 'ALTER TABLE CREATED_INVOICE_ITEMS ADD (BOX_SIZE_KG NUMBER)' }
-  ];
-
-  await withConnection(async conn => {
-    for (const col of requiredColumns) {
-      const check = await conn.execute(
-        `SELECT COUNT(*) AS CNT
-         FROM USER_TAB_COLUMNS
-         WHERE TABLE_NAME = 'CREATED_INVOICE_ITEMS'
-           AND COLUMN_NAME = :columnName`,
-        { columnName: col.name }
-      );
-      const exists = Number(lower(check.rows)[0]?.cnt || 0) > 0;
-
-      if (!exists) {
-        await conn.execute(col.ddl);
-        console.log(`Added CREATED_INVOICE_ITEMS.${col.name}`);
-      }
-    }
-    await conn.commit();
-  });
-}
-
-/* ---------------------------------------------------------
    STARTUP
    --------------------------------------------------------- */
 initPool()
-  .then(() => ensureCreatedInvoiceColumns())
   .then(() => {
     app.listen(PORT, () => console.log('Hallan picking backend listening on port ' + PORT));
   })
