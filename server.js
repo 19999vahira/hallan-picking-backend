@@ -1221,28 +1221,32 @@ app.delete('/api/categories/:id', async (req, res) => {
 // ---- Items: list ----
 app.get('/api/items', async (req, res) => {
   try {
+    // LOCATION mirrors the same lookup used in Stock Info: match by STOCKID
+    // first, fall back to a name match for items filed without one. Left as
+    // a COALESCE of two correlated subqueries rather than a JOIN so an item
+    // with no location on file just comes back NULL (blank on the picking
+    // sheet) instead of being dropped from the list entirely.
     const result = await withConnection(conn => conn.execute(
       `SELECT i.ITEM_ROW_ID, i.CATEGORY_ID, i.ITEM_NAME, i.QTY_REQUIRED,
               s.QUANTITY AS STOCK_AVAILABLE,
               COALESCE(
                 (SELECT LISTAGG(z.ZONE_NAME || ' / ' || sh.SHELF_NAME || ' / Row ' || a.ROW_NAME, '; ')
-                   WITHIN GROUP (ORDER BY z.ZONE_NAME, sh.SHELF_NAME, a.ROW_NAME)
+                        WITHIN GROUP (ORDER BY z.ZONE_NAME, sh.SHELF_NAME, a.ROW_NAME)
                  FROM LOCATION_ROW_ITEMS li
                  JOIN LOCATION_ROWS a ON a.ROW_ID = li.ROW_ID
                  JOIN LOCATION_SHELVES sh ON sh.SHELF_ID = a.SHELF_ID
                  JOIN LOCATION_ZONES z ON z.ZONE_ID = sh.ZONE_ID
                  WHERE li.STOCKID = s.STOCKID),
                 (SELECT LISTAGG(z.ZONE_NAME || ' / ' || sh.SHELF_NAME || ' / Row ' || a.ROW_NAME, '; ')
-                   WITHIN GROUP (ORDER BY z.ZONE_NAME, sh.SHELF_NAME, a.ROW_NAME)
+                        WITHIN GROUP (ORDER BY z.ZONE_NAME, sh.SHELF_NAME, a.ROW_NAME)
                  FROM LOCATION_ROW_ITEMS li
                  JOIN LOCATION_ROWS a ON a.ROW_ID = li.ROW_ID
                  JOIN LOCATION_SHELVES sh ON sh.SHELF_ID = a.SHELF_ID
                  JOIN LOCATION_ZONES z ON z.ZONE_ID = sh.ZONE_ID
-                 WHERE li.STOCKID IS NULL
-                   AND UPPER(TRIM(li.ITEM_NAME)) = UPPER(TRIM(i.ITEM_NAME)))
+                 WHERE li.STOCKID IS NULL AND li.ITEM_NAME = i.ITEM_NAME)
               ) AS LOCATION
        FROM PICK_CATEGORY_ITEMS i
-       LEFT JOIN VESTOCK s ON UPPER(TRIM(s.NAME)) = UPPER(TRIM(i.ITEM_NAME))
+       LEFT JOIN VESTOCK s ON s.NAME = i.ITEM_NAME
        ORDER BY i.CATEGORY_ID, i.SORT_ORDER, i.ITEM_NAME`
     ));
     res.json({ items: lower(result.rows) });
@@ -2102,20 +2106,19 @@ app.get('/api/retail/lists/:id', async (req, res) => {
               s.QUANTITY AS STOCK_AVAILABLE,
               COALESCE(
                 (SELECT LISTAGG(z.ZONE_NAME || ' / ' || sh.SHELF_NAME || ' / Row ' || a.ROW_NAME, '; ')
-                   WITHIN GROUP (ORDER BY z.ZONE_NAME, sh.SHELF_NAME, a.ROW_NAME)
+                        WITHIN GROUP (ORDER BY z.ZONE_NAME, sh.SHELF_NAME, a.ROW_NAME)
                  FROM LOCATION_ROW_ITEMS li
                  JOIN LOCATION_ROWS a ON a.ROW_ID = li.ROW_ID
                  JOIN LOCATION_SHELVES sh ON sh.SHELF_ID = a.SHELF_ID
                  JOIN LOCATION_ZONES z ON z.ZONE_ID = sh.ZONE_ID
                  WHERE li.STOCKID = i.STOCKID),
                 (SELECT LISTAGG(z.ZONE_NAME || ' / ' || sh.SHELF_NAME || ' / Row ' || a.ROW_NAME, '; ')
-                   WITHIN GROUP (ORDER BY z.ZONE_NAME, sh.SHELF_NAME, a.ROW_NAME)
+                        WITHIN GROUP (ORDER BY z.ZONE_NAME, sh.SHELF_NAME, a.ROW_NAME)
                  FROM LOCATION_ROW_ITEMS li
                  JOIN LOCATION_ROWS a ON a.ROW_ID = li.ROW_ID
                  JOIN LOCATION_SHELVES sh ON sh.SHELF_ID = a.SHELF_ID
                  JOIN LOCATION_ZONES z ON z.ZONE_ID = sh.ZONE_ID
-                 WHERE li.STOCKID IS NULL
-                   AND UPPER(TRIM(li.ITEM_NAME)) = UPPER(TRIM(i.ITEM_NAME)))
+                 WHERE li.STOCKID IS NULL AND li.ITEM_NAME = i.ITEM_NAME)
               ) AS LOCATION
        FROM RETAIL_LIST_ITEMS i
        LEFT JOIN VESTOCK s ON s.STOCKID = i.STOCKID
