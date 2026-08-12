@@ -1897,9 +1897,9 @@ app.get('/api/invoices/created/:id', async (req, res) => {
       // RETAIL_PRICE on CREATED_INVOICE_ITEMS is only ever set once staff
       // key in/confirm a price on this invoice, so it's NULL for every line
       // until then. Rather than show a blank Price column, fall back to the
-      // item's current live Retail Price from VESTOCKPRICES (PRICEID 1 =
-      // "Retail Price" per VEPRICENAMES — same convention test_oracle.py
-      // uses for GOODS_RECEIVED_NOTES) so the column is pre-filled with
+      // item's current live Retail Price from STOCK_PRICES — synced by
+      // test_oracle.py from Vector's VESTOCKPRICES/VEPRICENAMES, filtered
+      // to PRICENAME = 'Retail Price' — so the column is pre-filled with
       // what the product already sells for, editable from there.
       const itemsResult = await conn.execute(
         `SELECT i.ITEM_ID, i.OCR_PRODUCT_NAME, i.STOCKID, i.MATCHED_NAME, i.LINE_ORDER,
@@ -1914,10 +1914,7 @@ app.get('/api/invoices/created/:id', async (req, res) => {
          LEFT JOIN VEDEPTS d ON d.DEPTID = s.DEPTID
          LEFT JOIN SUPPLIER_STOCK ss ON ss.STOCKID = i.STOCKID AND ss.SUPPID = :suppid
          LEFT JOIN (
-           SELECT vp.STOCKID, vp.PRICE_NET
-           FROM VESTOCKPRICES vp
-           INNER JOIN VEPRICENAMES vn ON vn.PRICEID = vp.PRICEID
-           WHERE vn.PRICENAME = 'Retail Price'
+           SELECT STOCKID, PRICE_NET FROM STOCK_PRICES WHERE PRICENAME = 'Retail Price'
          ) vp1 ON vp1.STOCKID = i.STOCKID
          WHERE i.INVOICE_ID = :id
          ORDER BY i.LINE_ORDER`,
