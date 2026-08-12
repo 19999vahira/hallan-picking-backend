@@ -1888,22 +1888,22 @@ app.get('/api/invoices/created/:id', async (req, res) => {
       );
       const header = lower(headerResult.rows)[0];
       if (!header) return null;
+      // PREVIOUS_COST_PRICE and PACK_SIZE_PREVIOUS come from SUPPLIER_STOCK for
+      // THIS SAME SUPPLIER (ss.SUPPID = header.suppid) — that table holds one
+      // row per stockid+supplier, so this is "what we have on file for this
+      // exact supplier's cost and pack size", not a guess from whoever last
+      // happened to deliver it.
       const itemsResult = await conn.execute(
-        `SELECT i.ITEM_ID, i.OCR_PRODUCT_NAME, i.STOCKID, i.MATCHED_NAME, i.QTY, i.CURRENT_COST_PRICE, i.LINE_ORDER,
-                (SELECT g.NET_VALUE / NULLIF(g.QTY, 0)
-                 FROM GOODS_RECEIVED_NOTES g
-                 WHERE g.STOCKID = i.STOCKID AND g.SUPPID = :suppid
-                 ORDER BY g.RECDATE DESC FETCH FIRST 1 ROW ONLY) AS PREVIOUS_COST_PRICE,
-                (SELECT g.RETAIL_PRICE
-                 FROM GOODS_RECEIVED_NOTES g
-                 WHERE g.STOCKID = i.STOCKID AND g.SUPPID = :suppid
-                 ORDER BY g.RECDATE DESC FETCH FIRST 1 ROW ONLY) AS PREVIOUS_SELLING_PRICE,
+        `SELECT i.ITEM_ID, i.OCR_PRODUCT_NAME, i.STOCKID, i.MATCHED_NAME, i.LINE_ORDER,
+                i.QTY_BOX, i.QTY_PER_BOX, i.BOX_PRICE, i.RETAIL_PRICE,
+                ss.COST_NET AS PREVIOUS_COST_PRICE, ss.PACKSIZE AS PACK_SIZE_PREVIOUS,
                 (SELECT LISTAGG(b.BARCODE, ', ') WITHIN GROUP (ORDER BY b.BARCODE)
                  FROM VEBARCODES b WHERE b.STOCKID = i.STOCKID) AS BARCODE,
                 d.NAME AS DEPARTMENT_NAME, NVL(d.MIN_MARGIN_PCT, 38) AS MIN_MARGIN_PCT
          FROM CREATED_INVOICE_ITEMS i
          LEFT JOIN VESTOCK s ON s.STOCKID = i.STOCKID
          LEFT JOIN VEDEPTS d ON d.DEPTID = s.DEPTID
+         LEFT JOIN SUPPLIER_STOCK ss ON ss.STOCKID = i.STOCKID AND ss.SUPPID = :suppid
          WHERE i.INVOICE_ID = :id
          ORDER BY i.LINE_ORDER`,
         { id, suppid: header.suppid }
@@ -1913,10 +1913,12 @@ app.get('/api/invoices/created/:id', async (req, res) => {
         ocr_product_name: r.ocr_product_name,
         stockid: r.stockid,
         matched_name: r.matched_name,
-        qty: r.qty,
-        current_cost_price: r.current_cost_price,
+        qty_box: r.qty_box,
+        qty_per_box: r.qty_per_box,
+        box_price: r.box_price,
+        retail_price: r.retail_price,
         previous_cost_price: r.previous_cost_price,
-        previous_selling_price: r.previous_selling_price,
+        pack_size_previous: r.pack_size_previous,
         barcode: r.barcode || '',
         department_name: r.department_name || 'Other',
         min_margin_pct: r.min_margin_pct !== null && r.min_margin_pct !== undefined ? Number(r.min_margin_pct) : 38
@@ -1942,17 +1944,20 @@ app.put('/api/invoices/created/:id/items', async (req, res) => {
       let lineOrder = 0;
       for (const it of items) {
         lineOrder++;
+        const num = v => (v === undefined || v === null || v === '') ? null : v;
         await conn.execute(
           `INSERT INTO CREATED_INVOICE_ITEMS
-             (INVOICE_ID, OCR_PRODUCT_NAME, STOCKID, MATCHED_NAME, QTY, CURRENT_COST_PRICE, LINE_ORDER)
-           VALUES (:id, :ocrName, :stockid, :matchedName, :qty, :costPrice, :lineOrder)`,
+             (INVOICE_ID, OCR_PRODUCT_NAME, STOCKID, MATCHED_NAME, QTY_BOX, QTY_PER_BOX, BOX_PRICE, RETAIL_PRICE, LINE_ORDER)
+           VALUES (:id, :ocrName, :stockid, :matchedName, :qtyBox, :qtyPerBox, :boxPrice, :retailPrice, :lineOrder)`,
           {
             id,
             ocrName: it.ocr_product_name || null,
             stockid: it.stockid || null,
             matchedName: it.matched_name || null,
-            qty: (it.qty === undefined || it.qty === null || it.qty === '') ? null : it.qty,
-            costPrice: (it.current_cost_price === undefined || it.current_cost_price === null || it.current_cost_price === '') ? null : it.current_cost_price,
+            qtyBox: num(it.qty_box),
+            qtyPerBox: num(it.qty_per_box),
+            boxPrice: num(it.box_price),
+            retailPrice: num(it.retail_price),
             lineOrder
           }
         );
@@ -1964,16 +1969,18 @@ app.put('/api/invoices/created/:id/items', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
-// ---- Batch-match OCR product names to real products. Tries an EXACT
-//      (case/whitespace-insensitive) match against VESTOCK.NOTES first —
-//      staff maintain that column as the product's exact name as it
-//      appears on supplier invoices, so a match there is trustworthy, not
-//      a guess. Only when there's no NOTES match does this fall back to
-//      the same lenient fuzzy word-matching used by /api/stock/search,
-//      which is a best guess and should be treated as one — matched_via
-//      tells the frontend which kind of match it got, so a NOTES match
-//      can be shown with confidence and a fuzzy one flagged for a
-//      quick double-check instead of both looking identical. ----
+// ---- Batch-match OCR product names to real products via VESTOCK.NOTES —
+//      no more fuzzy guessing. Staff maintain NOTES as a comma-separated
+//      list of that product's known invoice names across suppliers (e.g.
+//      "Coke Can 330ml, CocaCola 330ml, Coca-Cola Can"), so a match here
+//      means the invoice name matches one of those exactly — not a
+//      best-effort word overlap. Whitespace around commas and case are
+//      both ignored, but each comma-separated piece must match in full;
+//      a name that's merely a substring of one alias no longer counts
+//      (that was the old fuzzy behaviour, which is exactly what "no more
+//      guessing" was about). Anything with no NOTES match comes back
+//      unmatched for manual search — same red-flag-and-search flow as
+//      before, just without ever silently guessing wrong. ----
 app.post('/api/invoices/match-items', async (req, res) => {
   const { names } = req.body || {};
   if (!Array.isArray(names) || names.length === 0) return res.json({ matches: [] });
@@ -1984,49 +1991,23 @@ app.post('/api/invoices/match-items', async (req, res) => {
         const q = (rawName || '').trim();
         if (!q) { out.push({ query: rawName, stockid: null, item_name: null, matched_via: null }); continue; }
 
-        // 1) Exact match against NOTES (the maintained "this is exactly what
-        //    the supplier calls it on their invoice" field), case/whitespace
-        //    insensitive. FETCH FIRST 2 so an accidental duplicate NOTES value
-        //    across products doesn't silently pick one at random — if more
-        //    than one product shares the same NOTES text, treat it as
-        //    unmatched (ambiguous) rather than guessing which one is right.
+        // Normalise NOTES to ",alias1,alias2,alias3," (no stray whitespace around
+        // commas) and check whether ",THIS NAME," appears as a whole segment —
+        // that's what makes this an exact-segment match rather than a substring
+        // match that could accidentally hit part of a different alias.
+        // FETCH FIRST 2: if more than one product shares the same alias, treat
+        // it as ambiguous/unmatched rather than silently picking one at random.
         const notesResult = await conn.execute(
           `SELECT STOCKID, NAME FROM VESTOCK
-           WHERE UPPER(TRIM(NOTES)) = UPPER(TRIM(:q))
+           WHERE NOTES IS NOT NULL
+             AND UPPER(',' || REGEXP_REPLACE(TRIM(NOTES), '\\s*,\\s*', ',') || ',')
+                 LIKE '%,' || UPPER(TRIM(:q)) || ',%'
            FETCH FIRST 2 ROWS ONLY`,
           { q }
         );
         const notesMatches = lower(notesResult.rows);
-        if (notesMatches.length === 1) {
-          out.push({ query: rawName, stockid: notesMatches[0].stockid, item_name: notesMatches[0].name, matched_via: 'notes_exact' });
-          continue;
-        }
-
-        // 2) Fall back to fuzzy NAME matching — same approach as /api/stock/search
-        const words = q.toLowerCase().split(/\s+/).filter(Boolean);
-        const binds = {};
-        const matchExprs = words.map((w, i) => {
-          binds['w' + i] = w;
-          return `CASE WHEN UPPER(NAME) LIKE '%' || UPPER(:w${i}) || '%' THEN 1 ELSE 0 END`;
-        });
-        const orClauses = words.map((w, i) => `UPPER(NAME) LIKE '%' || UPPER(:w${i}) || '%'`).join(' OR ');
-        const result = await conn.execute(
-          `SELECT STOCKID, NAME FROM (
-             SELECT STOCKID, NAME, (${matchExprs.join(' + ')}) AS MATCH_COUNT
-             FROM VESTOCK WHERE ${orClauses}
-           )
-           ORDER BY MATCH_COUNT DESC
-           FETCH FIRST 100 ROWS ONLY`,
-          binds
-        );
-        const candidates = lower(result.rows);
-        const scored = candidates
-          .map(row => ({ row, score: scoreMatch(q, row.name) }))
-          .filter(x => x.score !== null)
-          .sort((a, b) => a.score - b.score);
-        const best = scored[0];
-        out.push(best
-          ? { query: rawName, stockid: best.row.stockid, item_name: best.row.name, matched_via: 'fuzzy' }
+        out.push(notesMatches.length === 1
+          ? { query: rawName, stockid: notesMatches[0].stockid, item_name: notesMatches[0].name, matched_via: 'notes_exact' }
           : { query: rawName, stockid: null, item_name: null, matched_via: null });
       }
       return out;
