@@ -20,6 +20,59 @@ const crypto = require('crypto');
 const AdmZip = require('adm-zip');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
+
+// ---- Restaurant order XML export (pull-based) ----
+// Render can't reach the shop's local network directly (no port forwarding
+// set up, and we deliberately avoided it for security). So instead of
+// Render pushing files via FTP, a small script running ON the shop PC
+// (order-xml-puller.js, separate file) polls the endpoint below every
+// couple of minutes, asks "what's new", and writes the XML files onto its
+// own local disk — where FileZilla Server/EPOS then picks them up exactly
+// as already configured. This shared secret is just so that endpoint can't
+// be called by randoms on the internet; set the same value in
+// LOCAL_SYNC_SECRET here and in order-xml-puller.js on the shop PC.
+const LOCAL_SYNC_SECRET = process.env.LOCAL_SYNC_SECRET || '';
+
+function xmlEscape(v) {
+  return String(v === undefined || v === null ? '' : v)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+// Builds the XML document for one submitted restaurant order.
+function buildOrderXml(orderId, customerId, customerName, items) {
+  const itemsXml = items.map(it => `    <Item>
+      <StockId>${xmlEscape(it.stockid || '')}</StockId>
+      <ItemName>${xmlEscape(it.item_name)}</ItemName>
+      <Qty>${xmlEscape(it.qty)}</Qty>
+      <TradePrice>${xmlEscape(it.trade_price)}</TradePrice>
+      <Source>${xmlEscape(it.source || 'OTHER')}</Source>
+      <Notes>${xmlEscape(it.notes || '')}</Notes>
+    </Item>`).join('\n');
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<Order>
+  <OrderId>${xmlEscape(orderId)}</OrderId>
+  <CustomerId>${xmlEscape(customerId)}</CustomerId>
+  <CustomerName>${xmlEscape(customerName)}</CustomerName>
+  <SubmittedAt>${xmlEscape(new Date().toISOString())}</SubmittedAt>
+  <Items>
+${itemsXml}
+  </Items>
+</Order>
+`;
+}
+
+function requireLocalSyncSecret(req, res, next) {
+  const provided = req.headers['x-sync-secret'] || '';
+  if (!LOCAL_SYNC_SECRET || provided !== LOCAL_SYNC_SECRET) {
+    return res.status(401).json({ error: 'Invalid or missing sync secret' });
+  }
+  next();
+}
+
  
 /* ---------------------------------------------------------
    TIME ZONE: everything in this app (shelf replenishment
@@ -2944,7 +2997,59 @@ app.post('/api/restaurant/order/submit', restaurantAuthMiddleware, async (req, r
       await conn.commit();
       return newOrderId;
     });
+    // No FTP push here anymore — the order sits in Oracle with
+    // XML_EXPORTED = 0 (its default) until the shop PC's puller script
+    // picks it up via GET /api/restaurant/orders/pending-xml below.
     res.json({ ok: true, order_id: orderId });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Pull-based XML export, called by order-xml-puller.js running on the
+//      shop PC (NOT by the browser/customer). Returns every order not yet
+//      exported, each with its items and pre-built XML. Locked down with a
+//      shared secret header rather than the customer JWT middleware, since
+//      the caller here is a local script, not a signed-in customer. ----
+app.get('/api/restaurant/orders/pending-xml', requireLocalSyncSecret, async (req, res) => {
+  try {
+    const orders = await withConnection(async conn => {
+      const headerResult = await conn.execute(
+        `SELECT ORDER_ID, CUSTOMER_ID, CUSTOMER_NAME
+         FROM RESTAURANT_ORDERS
+         WHERE NVL(XML_EXPORTED, 0) = 0
+         ORDER BY ORDER_ID`
+      );
+      const headers = lower(headerResult.rows);
+      const out = [];
+      for (const h of headers) {
+        const itemsResult = await conn.execute(
+          `SELECT STOCKID, ITEM_NAME, QTY, TRADE_PRICE, SOURCE, NOTES
+           FROM RESTAURANT_ORDER_ITEMS
+           WHERE ORDER_ID = :orderId`,
+          { orderId: h.order_id }
+        );
+        const items = lower(itemsResult.rows);
+        const xml = buildOrderXml(h.order_id, h.customer_id, h.customer_name, items);
+        out.push({ order_id: h.order_id, file_name: `restaurant-order-${h.order_id}.xml`, xml });
+      }
+      return out;
+    });
+    res.json({ orders });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Marks one order as exported once order-xml-puller.js has
+//      successfully written its XML file to the shop PC's local disk, so
+//      it isn't handed back again on the next poll. ----
+app.post('/api/restaurant/orders/:id/mark-exported', requireLocalSyncSecret, async (req, res) => {
+  try {
+    await withConnection(async conn => {
+      await conn.execute(
+        `UPDATE RESTAURANT_ORDERS SET XML_EXPORTED = 1 WHERE ORDER_ID = :orderId`,
+        { orderId: req.params.id }
+      );
+      await conn.commit();
+    });
+    res.json({ ok: true });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
