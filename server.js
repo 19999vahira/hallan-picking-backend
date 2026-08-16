@@ -1199,7 +1199,7 @@ app.get('/api/categories', async (req, res) => {
   try {
     const result = await withConnection(conn => conn.execute(
       `SELECT CATEGORY_ID, CATEGORY_NAME, LIST_TYPE, SORT_ORDER
-       FROM PICK_CATEGORIES ORDER BY LIST_TYPE, SORT_ORDER, CATEGORY_NAME`
+       FROM PICK_CATEGORIES ORDER BY LIST_TYPE, CATEGORY_NAME`
     ));
     res.json({ items: lower(result.rows) });
   } catch (e) {
@@ -1271,6 +1271,24 @@ app.delete('/api/categories/:id', async (req, res) => {
   }
 });
  
+// ---- Categories: clear all items across every WAREHOUSE category (used by
+//      "Create New List" on the Warehouse List hub). Categories/bins
+//      themselves are kept — only the picked quantities inside them are
+//      wiped, so staff start the new list against the same bin structure. ----
+app.post('/api/categories/clear-warehouse-items', async (req, res) => {
+  try {
+    await withConnection(conn => conn.execute(
+      `DELETE FROM PICK_CATEGORY_ITEMS
+       WHERE CATEGORY_ID IN (SELECT CATEGORY_ID FROM PICK_CATEGORIES WHERE LIST_TYPE = 'WAREHOUSE')`,
+      {}, { autoCommit: true }
+    ));
+    res.json({ ok: true });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
 // ---- Items: list ----
 app.get('/api/items', async (req, res) => {
   try {
@@ -1300,7 +1318,7 @@ app.get('/api/items', async (req, res) => {
               ) AS LOCATION
        FROM PICK_CATEGORY_ITEMS i
        LEFT JOIN VESTOCK s ON s.NAME = i.ITEM_NAME
-       ORDER BY i.CATEGORY_ID, i.SORT_ORDER, i.ITEM_NAME`
+       ORDER BY i.CATEGORY_ID, i.ITEM_NAME`
     ));
     res.json({ items: lower(result.rows) });
   } catch (e) {
