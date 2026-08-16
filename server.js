@@ -1552,7 +1552,7 @@ app.get('/api/goods-in/scan-lookup/:code', async (req, res) => {
   if (!code) return res.json({ item: null });
   try {
     const result = await withConnection(conn => conn.execute(
-      `SELECT s.STOCKID, s.NAME, b.BARCODE, ss.PACKSIZE AS PACK_SIZE
+      `SELECT s.STOCKID, s.NAME, b.BARCODE, s.QUANTITY AS CURRENT_STOCK, ss.PACKSIZE AS PACK_SIZE
        FROM VEBARCODES b
        JOIN VESTOCK s ON s.STOCKID = b.STOCKID
        LEFT JOIN SUPPLIER_STOCK ss ON ss.STOCKID = s.STOCKID AND ss.SUPPID = :suppid
