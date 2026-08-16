@@ -1470,6 +1470,175 @@ app.get('/api/suppliers/search', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
+/* ---------------------------------------------------------
+   SCAN GOODS (Goods In scanning)
+   Requires GOODS_IN_SESSIONS + GOODS_IN_SCANNED_ITEMS — see
+   goods_in_schema.sql. GOODS_IN_SCANNED_ITEMS is a permanent
+   record (expiry dates included) — never truncated/deleted in
+   bulk anywhere in this app; only single-row edits via the
+   PUT endpoint below.
+   --------------------------------------------------------- */
+
+// ---- List sessions (open ones for "Continue Existing Scan", or all) ----
+app.get('/api/goods-in/sessions', async (req, res) => {
+  const status = (req.query.status || '').trim().toUpperCase();
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT s.SESSION_ID, s.SUPPID, s.SUPPLIER_NAME, s.SCANNED_BY, s.STARTED_AT, s.STATUS, s.COMPLETED_AT,
+              (SELECT COUNT(*) FROM GOODS_IN_SCANNED_ITEMS i WHERE i.SESSION_ID = s.SESSION_ID) AS ITEM_COUNT
+       FROM GOODS_IN_SESSIONS s
+       ${status ? 'WHERE s.STATUS = :status' : ''}
+       ORDER BY s.STARTED_AT DESC`,
+      status ? { status } : {}
+    ));
+    res.json({ sessions: lower(result.rows) });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Start a new Goods In session ----
+app.post('/api/goods-in/sessions', async (req, res) => {
+  const { suppid, supplier_name, scanned_by } = req.body || {};
+  if (!supplier_name || !scanned_by) {
+    return res.status(400).json({ error: 'supplier_name and scanned_by are required' });
+  }
+  try {
+    const sessionId = await withConnection(async conn => {
+      const result = await conn.execute(
+        `INSERT INTO GOODS_IN_SESSIONS (SUPPID, SUPPLIER_NAME, SCANNED_BY)
+         VALUES (:suppid, :supplier_name, :scanned_by)
+         RETURNING SESSION_ID INTO :out_id`,
+        {
+          suppid: suppid || null, supplier_name, scanned_by,
+          out_id: { dir: oracledb.BIND_OUT, type: oracledb.NUMBER }
+        },
+        { autoCommit: true }
+      );
+      return result.outBinds.out_id[0];
+    });
+    res.json({ session_id: sessionId });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Get one session + all its scanned items (used both to open a fresh
+//      session and to resume an existing one — same shape either way) ----
+app.get('/api/goods-in/sessions/:id', async (req, res) => {
+  try {
+    const data = await withConnection(async conn => {
+      const sessionResult = await conn.execute(
+        `SELECT SESSION_ID, SUPPID, SUPPLIER_NAME, SCANNED_BY, STARTED_AT, STATUS, COMPLETED_AT
+         FROM GOODS_IN_SESSIONS WHERE SESSION_ID = :id`,
+        { id: req.params.id }
+      );
+      const sessions = lower(sessionResult.rows);
+      if (sessions.length === 0) return null;
+      const itemsResult = await conn.execute(
+        `SELECT ITEM_ID, STOCKID, ITEM_NAME, BARCODE, PACK_SIZE, EXPIRY_DATE, QUANTITY, SCANNED_AT
+         FROM GOODS_IN_SCANNED_ITEMS WHERE SESSION_ID = :id ORDER BY ITEM_ID`,
+        { id: req.params.id }
+      );
+      return { session: sessions[0], items: lower(itemsResult.rows) };
+    });
+    if (!data) return res.status(404).json({ error: 'Session not found' });
+    res.json(data);
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Barcode lookup for Goods In scanning: same VEBARCODES/VESTOCK join
+//      as /api/stock/barcode, plus pack size for the chosen supplier from
+//      SUPPLIER_STOCK (pack size is supplier-specific, so it needs suppid). ----
+app.get('/api/goods-in/scan-lookup/:code', async (req, res) => {
+  const code = (req.params.code || '').trim();
+  const suppid = req.query.suppid || null;
+  if (!code) return res.json({ item: null });
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT s.STOCKID, s.NAME, b.BARCODE, ss.PACKSIZE AS PACK_SIZE
+       FROM VEBARCODES b
+       JOIN VESTOCK s ON s.STOCKID = b.STOCKID
+       LEFT JOIN SUPPLIER_STOCK ss ON ss.STOCKID = s.STOCKID AND ss.SUPPID = :suppid
+       WHERE b.BARCODE = :code`,
+      { code, suppid }
+    ));
+    const rows = lower(result.rows);
+    res.json({ item: rows[0] || null });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Add one scanned item to a session. This is the permanent write —
+//      it happens the instant the person taps "Add" on a scanned item, not
+//      batched at the end, so nothing is lost if the session is interrupted. ----
+app.post('/api/goods-in/sessions/:id/items', async (req, res) => {
+  const { stockid, item_name, barcode, pack_size, expiry_date, quantity } = req.body || {};
+  if (!item_name || !quantity) {
+    return res.status(400).json({ error: 'item_name and quantity are required' });
+  }
+  try {
+    const itemId = await withConnection(async conn => {
+      const result = await conn.execute(
+        `INSERT INTO GOODS_IN_SCANNED_ITEMS (SESSION_ID, STOCKID, ITEM_NAME, BARCODE, PACK_SIZE, EXPIRY_DATE, QUANTITY)
+         VALUES (:session_id, :stockid, :item_name, :barcode, :pack_size, TO_DATE(:expiry_date, 'YYYY-MM-DD'), :quantity)
+         RETURNING ITEM_ID INTO :out_id`,
+        {
+          session_id: req.params.id, stockid: stockid || null, item_name,
+          barcode: barcode || null, pack_size: pack_size || null,
+          expiry_date: expiry_date || null, quantity,
+          out_id: { dir: oracledb.BIND_OUT, type: oracledb.NUMBER }
+        },
+        { autoCommit: true }
+      );
+      return result.outBinds.out_id[0];
+    });
+    res.json({ item_id: itemId });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Edit a scanned item (correct expiry date, quantity, or pack size
+//      after it's already been added) ----
+app.put('/api/goods-in/items/:id', async (req, res) => {
+  const { pack_size, expiry_date, quantity } = req.body || {};
+  if (!quantity) return res.status(400).json({ error: 'quantity is required' });
+  try {
+    await withConnection(async conn => {
+      await conn.execute(
+        `UPDATE GOODS_IN_SCANNED_ITEMS
+         SET PACK_SIZE = :pack_size, EXPIRY_DATE = TO_DATE(:expiry_date, 'YYYY-MM-DD'), QUANTITY = :quantity
+         WHERE ITEM_ID = :id`,
+        { pack_size: pack_size || null, expiry_date: expiry_date || null, quantity, id: req.params.id },
+        { autoCommit: true }
+      );
+    });
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Remove a mistakenly-added item (e.g. wrong barcode scanned twice).
+//      Only ever a single-row delete triggered by the person, never a bulk
+//      or automatic cleanup — the table itself is otherwise append-only. ----
+app.delete('/api/goods-in/items/:id', async (req, res) => {
+  try {
+    await withConnection(async conn => {
+      await conn.execute(`DELETE FROM GOODS_IN_SCANNED_ITEMS WHERE ITEM_ID = :id`, { id: req.params.id }, { autoCommit: true });
+    });
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Mark a session finished once all items are scanned and the CSV has
+//      been downloaded. The rows in GOODS_IN_SCANNED_ITEMS stay exactly as
+//      they are — completing a session never deletes anything. ----
+app.post('/api/goods-in/sessions/:id/complete', async (req, res) => {
+  try {
+    await withConnection(async conn => {
+      await conn.execute(
+        `UPDATE GOODS_IN_SESSIONS SET STATUS = 'COMPLETED', COMPLETED_AT = SYSTIMESTAMP WHERE SESSION_ID = :id`,
+        { id: req.params.id },
+        { autoCommit: true }
+      );
+    });
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
 // ---- Last delivery: get / set manually ----
 app.get('/api/suppliers/:suppId/last-delivery', async (req, res) => {
   const { suppId } = req.params;
