@@ -1271,14 +1271,17 @@ app.delete('/api/categories/:id', async (req, res) => {
   }
 });
  
-// ---- Categories: clear all items across every WAREHOUSE category (used by
-//      "Create New List" on the Warehouse List hub). Categories/bins
-//      themselves are kept — only the picked quantities inside them are
-//      wiped, so staff start the new list against the same bin structure. ----
+// ---- Categories: reset every WAREHOUSE item's quantity to 0 (used by
+//      "Create New List" on the Warehouse List hub). This does NOT delete
+//      the item rows themselves — the item list, its categories, and its
+//      alphabetical order all stay exactly as they are. Only QTY_REQUIRED
+//      goes back to 0, so staff aren't re-adding every block from scratch
+//      for each new list — they just start counting again from zero. ----
 app.post('/api/categories/clear-warehouse-items', async (req, res) => {
   try {
     await withConnection(conn => conn.execute(
-      `DELETE FROM PICK_CATEGORY_ITEMS
+      `UPDATE PICK_CATEGORY_ITEMS
+       SET QTY_REQUIRED = 0
        WHERE CATEGORY_ID IN (SELECT CATEGORY_ID FROM PICK_CATEGORIES WHERE LIST_TYPE = 'WAREHOUSE')`,
       {}, { autoCommit: true }
     ));
