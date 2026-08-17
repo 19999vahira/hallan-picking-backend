@@ -1660,6 +1660,34 @@ app.post('/api/goods-in/sessions/:id/complete', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
+// ---- Restore a finished session back to OPEN — undoes /complete. Items are
+//      never touched by complete/restore either way, so nothing is lost. ----
+app.post('/api/goods-in/sessions/:id/restore', async (req, res) => {
+  try {
+    await withConnection(async conn => {
+      await conn.execute(
+        `UPDATE GOODS_IN_SESSIONS SET STATUS = 'OPEN', COMPLETED_AT = NULL WHERE SESSION_ID = :id`,
+        { id: req.params.id },
+        { autoCommit: true }
+      );
+    });
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Delete an entire scan session (e.g. started by mistake, wrong
+//      supplier, duplicate). Removes its scanned items first since there's
+//      no ON DELETE CASCADE on GOODS_IN_SCANNED_ITEMS.SESSION_ID. ----
+app.delete('/api/goods-in/sessions/:id', async (req, res) => {
+  try {
+    await withConnection(async conn => {
+      await conn.execute(`DELETE FROM GOODS_IN_SCANNED_ITEMS WHERE SESSION_ID = :id`, { id: req.params.id });
+      await conn.execute(`DELETE FROM GOODS_IN_SESSIONS WHERE SESSION_ID = :id`, { id: req.params.id }, { autoCommit: true });
+    });
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
 // ---- Expiry list for Stock Info > Date: every scanned item with an expiry
 //      date, across every supplier, soonest first. Pass ?within_days=N to
 //      only return items expiring within that many days from today (used by
