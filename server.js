@@ -1660,6 +1660,127 @@ app.post('/api/goods-in/sessions/:id/complete', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
+// ---- Expiry list for Stock Info > Date: every scanned item with an expiry
+//      date, across every supplier, soonest first. Pass ?within_days=N to
+//      only return items expiring within that many days from today (used by
+//      the "Soon Expiry" 1 week / 1 month / 6 month filters) — items already
+//      past their expiry date are still included either way, since knowing
+//      what's already expired matters at least as much as what's coming up. ----
+app.get('/api/goods-in/expiry-list', async (req, res) => {
+  const withinDays = req.query.within_days ? Number(req.query.within_days) : null;
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT i.ITEM_ID, i.STOCKID, i.ITEM_NAME, i.BARCODE, i.EXPIRY_DATE, i.QUANTITY,
+              s.SUPPID, s.SUPPLIER_NAME
+       FROM GOODS_IN_SCANNED_ITEMS i
+       JOIN GOODS_IN_SESSIONS s ON s.SESSION_ID = i.SESSION_ID
+       WHERE i.EXPIRY_DATE IS NOT NULL
+         ${withinDays !== null ? 'AND i.EXPIRY_DATE <= SYSDATE + :withinDays' : ''}
+       ORDER BY i.EXPIRY_DATE ASC`,
+      withinDays !== null ? { withinDays } : {}
+    ));
+    res.json({ items: lower(result.rows) });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Best-guess supplier for a stock item, used by the Add Product &
+//      Expiry quick-add flow so the person scanning doesn't need to know or
+//      pick the correct supplier themselves. Two signals, in priority order:
+//      1) the supplier from the most recent prior Goods In scan of this
+//         exact stock item (the strongest signal — it's what actually
+//         happened last time), 2) any supplier this stock item is linked to
+//         in SUPPLIER_STOCK. If neither exists, comes back unassigned and
+//         the item is still saved, just flagged for manual follow-up. ----
+async function detectSupplierForStock(conn, stockid) {
+  const recent = await conn.execute(
+    `SELECT s.SUPPID, s.SUPPLIER_NAME
+     FROM GOODS_IN_SCANNED_ITEMS i
+     JOIN GOODS_IN_SESSIONS s ON s.SESSION_ID = i.SESSION_ID
+     WHERE i.STOCKID = :stockid AND s.SUPPID IS NOT NULL
+     ORDER BY i.SCANNED_AT DESC
+     FETCH FIRST 1 ROW ONLY`,
+    { stockid }
+  );
+  const recentRows = lower(recent.rows);
+  if (recentRows.length) return { suppid: recentRows[0].suppid, supplier_name: recentRows[0].supplier_name, source: 'recent_scan' };
+
+  const linked = await conn.execute(
+    `SELECT ss.SUPPID, sup.NAME AS SUPPLIER_NAME
+     FROM SUPPLIER_STOCK ss
+     JOIN SUPPLIERS sup ON sup.SUPPID = ss.SUPPID
+     WHERE ss.STOCKID = :stockid
+     FETCH FIRST 1 ROW ONLY`,
+    { stockid }
+  );
+  const linkedRows = lower(linked.rows);
+  if (linkedRows.length) return { suppid: linkedRows[0].suppid, supplier_name: linkedRows[0].supplier_name, source: 'supplier_stock' };
+
+  return { suppid: null, supplier_name: 'Unknown Supplier', source: 'none' };
+}
+
+// ---- Quick add: scan a barcode + expiry date without picking a session or
+//      supplier first. Finds (or creates) a standing "Quick Add" session per
+//      detected supplier and appends the item to it, so this still goes
+//      through the exact same permanent GOODS_IN_SCANNED_ITEMS table as a
+//      normal Goods In scan — nothing special about how it's stored, only
+//      how it's entered. ----
+app.post('/api/goods-in/quick-add', async (req, res) => {
+  const { barcode, expiry_date, quantity } = req.body || {};
+  if (!barcode || !quantity) return res.status(400).json({ error: 'barcode and quantity are required' });
+  try {
+    const outcome = await withConnection(async conn => {
+      const stockResult = await conn.execute(
+        `SELECT s.STOCKID, s.NAME FROM VEBARCODES b JOIN VESTOCK s ON s.STOCKID = b.STOCKID WHERE b.BARCODE = :barcode`,
+        { barcode }
+      );
+      const stockRows = lower(stockResult.rows);
+      if (!stockRows.length) return { notFound: true };
+      const stock = stockRows[0];
+
+      const supplier = await detectSupplierForStock(conn, stock.stockid);
+
+      const sessionResult = await conn.execute(
+        `SELECT SESSION_ID FROM GOODS_IN_SESSIONS
+         WHERE SCANNED_BY = 'Quick Add' AND STATUS = 'OPEN'
+           AND ${supplier.suppid !== null ? 'SUPPID = :suppid' : 'SUPPID IS NULL'}
+         FETCH FIRST 1 ROW ONLY`,
+        supplier.suppid !== null ? { suppid: supplier.suppid } : {}
+      );
+      let sessionRows = lower(sessionResult.rows);
+      let sessionId;
+      if (sessionRows.length) {
+        sessionId = sessionRows[0].session_id;
+      } else {
+        const created = await conn.execute(
+          `INSERT INTO GOODS_IN_SESSIONS (SUPPID, SUPPLIER_NAME, SCANNED_BY)
+           VALUES (:suppid, :supplier_name, 'Quick Add')
+           RETURNING SESSION_ID INTO :out_id`,
+          {
+            suppid: supplier.suppid, supplier_name: supplier.supplier_name,
+            out_id: { dir: oracledb.BIND_OUT, type: oracledb.NUMBER }
+          }
+        );
+        sessionId = created.outBinds.out_id[0];
+      }
+
+      const itemResult = await conn.execute(
+        `INSERT INTO GOODS_IN_SCANNED_ITEMS (SESSION_ID, STOCKID, ITEM_NAME, BARCODE, EXPIRY_DATE, QUANTITY)
+         VALUES (:session_id, :stockid, :item_name, :barcode, TO_DATE(:expiry_date, 'YYYY-MM-DD'), :quantity)
+         RETURNING ITEM_ID INTO :out_id`,
+        {
+          session_id: sessionId, stockid: stock.stockid, item_name: stock.name,
+          barcode, expiry_date: expiry_date || null, quantity,
+          out_id: { dir: oracledb.BIND_OUT, type: oracledb.NUMBER }
+        }
+      );
+      await conn.commit();
+      return { notFound: false, item_id: itemResult.outBinds.out_id[0], item_name: stock.name, supplier_name: supplier.supplier_name, supplier_source: supplier.source };
+    });
+    if (outcome.notFound) return res.json({ item: null });
+    res.json({ item: outcome });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
 // ---- Last delivery: get / set manually ----
 app.get('/api/suppliers/:suppId/last-delivery', async (req, res) => {
   const { suppId } = req.params;
