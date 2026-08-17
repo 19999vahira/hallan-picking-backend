@@ -2257,9 +2257,13 @@ app.get('/api/invoices/created/:id', async (req, res) => {
       // row per stockid+supplier, so this is "what we have on file for this
       // exact supplier's cost and pack size", not a guess from whoever last
       // happened to deliver it.
+      // RETAIL_PRICE defaults from STOCK_PRICES (PRICEID = 1 = Retail) via
+      // sp.PRICE_NET the first time this item is loaded — staff can still
+      // override it, and once i.RETAIL_PRICE has been saved (non-null) that
+      // saved value always wins over the live Vector price.
       const itemsResult = await conn.execute(
         `SELECT i.ITEM_ID, i.OCR_PRODUCT_NAME, i.STOCKID, i.MATCHED_NAME, i.LINE_ORDER,
-                i.QTY_BOX, i.QTY_PER_BOX, i.BOX_PRICE, i.RETAIL_PRICE,
+                i.QTY_BOX, i.QTY_PER_BOX, i.BOX_PRICE, NVL(i.RETAIL_PRICE, sp.PRICE_NET) AS RETAIL_PRICE,
                 ss.COST_NET AS PREVIOUS_COST_PRICE, ss.PACKSIZE AS PACK_SIZE_PREVIOUS,
                 (SELECT LISTAGG(b.BARCODE, ', ') WITHIN GROUP (ORDER BY b.BARCODE)
                  FROM VEBARCODES b WHERE b.STOCKID = i.STOCKID) AS BARCODE,
@@ -2268,6 +2272,7 @@ app.get('/api/invoices/created/:id', async (req, res) => {
          LEFT JOIN VESTOCK s ON s.STOCKID = i.STOCKID
          LEFT JOIN VEDEPTS d ON d.DEPTID = s.DEPTID
          LEFT JOIN SUPPLIER_STOCK ss ON ss.STOCKID = i.STOCKID AND ss.SUPPID = :suppid
+         LEFT JOIN STOCK_PRICES sp ON sp.STOCKID = i.STOCKID AND sp.PRICEID = 1
          WHERE i.INVOICE_ID = :id
          ORDER BY i.LINE_ORDER`,
         { id, suppid: header.suppid }
