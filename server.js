@@ -289,6 +289,24 @@ app.get('/api/stock/item', async (req, res) => {
     res.status(500).json({ error: e.message });
   }
 });
+
+// ---- Current retail price for one stockid (PRICEID = 1 = Retail) — used
+//      when staff re-points a Create Invoice line at a different product,
+//      so the Retail Price box updates to the newly-matched product's price
+//      instead of keeping the old match's price. ----
+app.get('/api/stock/:stockid/retail-price', async (req, res) => {
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT PRICE_NET FROM STOCK_PRICES WHERE STOCKID = :stockid AND PRICEID = 1`,
+      { stockid: req.params.stockid }
+    ));
+    const rows = lower(result.rows);
+    res.json({ retail_price: rows[0] ? rows[0].price_net : null });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
  
 // ---- Barcode lookup: barcode -> stock item ----
 // Requires a VEBARCODE table (BARCODE, STOCKID) synced from Firebird. See test_oracle.py.
