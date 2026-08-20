@@ -1706,6 +1706,62 @@ app.delete('/api/goods-in/sessions/:id', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
+// ---- Vector import queue ---------------------------------------------
+// Bridges the gap between "someone clicked Retail CSV on any computer" and
+// "the Vector terminal's local FileSystemWatcher only sees files that land
+// in its own Downloads folder". The browser still downloads the CSV locally
+// as before; it also POSTs the same content here. A small poller script
+// running on the Vector machine calls GET /next every 30-60s, and when it
+// gets a file back, writes it straight into the watched Downloads folder —
+// the existing watcher + vector_price_import.ps1 then run completely
+// unchanged. Requires one table:
+//   CREATE TABLE VECTOR_IMPORT_QUEUE (
+//     QUEUE_ID     NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+//     FILE_NAME    VARCHAR2(255) NOT NULL,
+//     CSV_CONTENT  CLOB NOT NULL,
+//     CREATED_AT   TIMESTAMP DEFAULT SYSTIMESTAMP,
+//     CONSUMED_AT  TIMESTAMP
+//   );
+app.post('/api/vector-import/queue', async (req, res) => {
+  try {
+    const { file_name, csv_content } = req.body;
+    if (!file_name || !csv_content) return res.status(400).json({ error: 'file_name and csv_content are required' });
+    await withConnection(async conn => {
+      await conn.execute(
+        `INSERT INTO VECTOR_IMPORT_QUEUE (FILE_NAME, CSV_CONTENT) VALUES (:fileName, :csvContent)`,
+        { fileName: file_name, csvContent: { val: csv_content, type: oracledb.CLOB } },
+        { autoCommit: true }
+      );
+    });
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Called by the Vector machine's poller. Returns the oldest not-yet-
+//      picked-up file as a plain CSV download, and marks it consumed in the
+//      same request. 204 (no body) when the queue is empty. ----
+app.get('/api/vector-import/next', async (req, res) => {
+  try {
+    await withConnection(async conn => {
+      const result = await conn.execute(
+        `SELECT QUEUE_ID, FILE_NAME, CSV_CONTENT FROM VECTOR_IMPORT_QUEUE
+         WHERE CONSUMED_AT IS NULL ORDER BY CREATED_AT FETCH FIRST 1 ROW ONLY`
+      );
+      if (result.rows.length === 0) { res.status(204).end(); return; }
+      const row = lower(result.rows)[0];
+      const csvText = typeof row.csv_content === 'string' ? row.csv_content : await row.csv_content.getData();
+      await conn.execute(
+        `UPDATE VECTOR_IMPORT_QUEUE SET CONSUMED_AT = SYSTIMESTAMP WHERE QUEUE_ID = :id`,
+        { id: row.queue_id },
+        { autoCommit: true }
+      );
+      res.setHeader('Content-Type', 'text/csv');
+      res.setHeader('Content-Disposition', `attachment; filename="${row.file_name}"`);
+      res.send(csvText);
+    });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
 // ---- Expiry list for Stock Info > Date: every scanned item with an expiry
 //      date, across every supplier, soonest first. Pass ?within_days=N to
 //      only return items expiring within that many days from today (used by
