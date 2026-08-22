@@ -1716,30 +1716,45 @@ app.delete('/api/goods-in/sessions/:id', async (req, res) => {
 // the existing watcher + vector_price_import.ps1 then run completely
 // unchanged. Requires one table:
 //   CREATE TABLE VECTOR_IMPORT_QUEUE (
-//     QUEUE_ID     NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-//     FILE_NAME    VARCHAR2(255) NOT NULL,
-//     CSV_CONTENT  CLOB NOT NULL,
-//     CREATED_AT   TIMESTAMP DEFAULT SYSTIMESTAMP,
-//     CONSUMED_AT  TIMESTAMP
+//     QUEUE_ID       NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+//     FILE_NAME      VARCHAR2(255) NOT NULL,
+//     CSV_CONTENT    CLOB NOT NULL,
+//     CREATED_AT     TIMESTAMP DEFAULT SYSTIMESTAMP,
+//     CONSUMED_AT    TIMESTAMP,
+//     STATUS         VARCHAR2(20) DEFAULT 'QUEUED' NOT NULL,
+//     STATUS_MESSAGE VARCHAR2(255),
+//     ERROR_MESSAGE  VARCHAR2(4000),
+//     UPDATED_AT     TIMESTAMP DEFAULT SYSTIMESTAMP
 //   );
+// STATUS moves QUEUED -> PULLED -> IMPORTING -> COMPLETED / FAILED, so the
+// person who clicked "Retail CSV" can see it happen instead of just staring
+// at a downloaded file with no idea whether the till has even noticed it yet.
 app.post('/api/vector-import/queue', async (req, res) => {
   try {
     const { file_name, csv_content } = req.body;
     if (!file_name || !csv_content) return res.status(400).json({ error: 'file_name and csv_content are required' });
-    await withConnection(async conn => {
-      await conn.execute(
-        `INSERT INTO VECTOR_IMPORT_QUEUE (FILE_NAME, CSV_CONTENT) VALUES (:fileName, :csvContent)`,
-        { fileName: file_name, csvContent: { val: csv_content, type: oracledb.CLOB } },
+    const queueId = await withConnection(async conn => {
+      const result = await conn.execute(
+        `INSERT INTO VECTOR_IMPORT_QUEUE (FILE_NAME, CSV_CONTENT) VALUES (:fileName, :csvContent)
+         RETURNING QUEUE_ID INTO :queueId`,
+        {
+          fileName: file_name,
+          csvContent: { val: csv_content, type: oracledb.CLOB },
+          queueId: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT }
+        },
         { autoCommit: true }
       );
+      return result.outBinds.queueId[0];
     });
-    res.json({ ok: true });
+    res.json({ ok: true, queue_id: queueId });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
 // ---- Called by the Vector machine's poller. Returns the oldest not-yet-
-//      picked-up file as a plain CSV download, and marks it consumed in the
-//      same request. 204 (no body) when the queue is empty. ----
+//      picked-up file as a plain CSV download, and marks it PULLED in the
+//      same request (also carried in the X-Queue-Id header so the poller
+//      knows which row to report status against). 204 (no body) when the
+//      queue is empty. ----
 app.get('/api/vector-import/next', async (req, res) => {
   try {
     await withConnection(async conn => {
@@ -1751,14 +1766,60 @@ app.get('/api/vector-import/next', async (req, res) => {
       const row = lower(result.rows)[0];
       const csvText = typeof row.csv_content === 'string' ? row.csv_content : await row.csv_content.getData();
       await conn.execute(
-        `UPDATE VECTOR_IMPORT_QUEUE SET CONSUMED_AT = SYSTIMESTAMP WHERE QUEUE_ID = :id`,
+        `UPDATE VECTOR_IMPORT_QUEUE
+         SET CONSUMED_AT = SYSTIMESTAMP, STATUS = 'PULLED', STATUS_MESSAGE = 'Picked up by the till', UPDATED_AT = SYSTIMESTAMP
+         WHERE QUEUE_ID = :id`,
         { id: row.queue_id },
         { autoCommit: true }
       );
       res.setHeader('Content-Type', 'text/csv');
       res.setHeader('Content-Disposition', `attachment; filename="${row.file_name}"`);
+      res.setHeader('X-Queue-Id', String(row.queue_id));
       res.send(csvText);
     });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Reported by the till scripts (poller + vector_price_import.ps1) as
+//      the import actually progresses. Kept deliberately permissive on
+//      `status` (just an upper-cased string) rather than an enum check, so
+//      a till-side script tweak never needs a server redeploy to match. ----
+app.post('/api/vector-import/:id/status', async (req, res) => {
+  const queueId = Number(req.params.id);
+  if (!queueId) return res.status(400).json({ error: 'valid queue id is required' });
+  const { status, message, error } = req.body;
+  if (!status) return res.status(400).json({ error: 'status is required' });
+  try {
+    await withConnection(async conn => {
+      await conn.execute(
+        `UPDATE VECTOR_IMPORT_QUEUE
+         SET STATUS = :status, STATUS_MESSAGE = :message, ERROR_MESSAGE = :error, UPDATED_AT = SYSTIMESTAMP
+         WHERE QUEUE_ID = :id`,
+        { status: status.toUpperCase(), message: message || null, error: error || null, id: queueId },
+        { autoCommit: true }
+      );
+    });
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Polled by the browser after queueing a Retail CSV, so the person who
+//      clicked the button sees the till actually working through it instead
+//      of a silent gap between "downloaded" and "done". ----
+app.get('/api/vector-import/:id/status', async (req, res) => {
+  const queueId = Number(req.params.id);
+  if (!queueId) return res.status(400).json({ error: 'valid queue id is required' });
+  try {
+    const row = await withConnection(async conn => {
+      const result = await conn.execute(
+        `SELECT QUEUE_ID, FILE_NAME, STATUS, STATUS_MESSAGE, ERROR_MESSAGE, CREATED_AT, UPDATED_AT
+         FROM VECTOR_IMPORT_QUEUE WHERE QUEUE_ID = :id`,
+        { id: queueId }
+      );
+      return result.rows.length ? lower(result.rows)[0] : null;
+    });
+    if (!row) return res.status(404).json({ error: 'Queued import not found' });
+    res.json(row);
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
