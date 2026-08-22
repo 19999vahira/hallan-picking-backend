@@ -1719,6 +1719,8 @@ app.delete('/api/goods-in/sessions/:id', async (req, res) => {
 //     QUEUE_ID       NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
 //     FILE_NAME      VARCHAR2(255) NOT NULL,
 //     CSV_CONTENT    CLOB NOT NULL,
+//     IMPORT_TYPE    VARCHAR2(20) DEFAULT 'RETAIL' NOT NULL, -- RETAIL (price update) or RECEIPT (goods-in receipt note)
+//     SUPPLIER_NAME  VARCHAR2(255),                          -- only used by RECEIPT imports, to search the Supplier List picker
 //     CREATED_AT     TIMESTAMP DEFAULT SYSTIMESTAMP,
 //     CONSUMED_AT    TIMESTAMP,
 //     STATUS         VARCHAR2(20) DEFAULT 'QUEUED' NOT NULL,
@@ -1726,20 +1728,31 @@ app.delete('/api/goods-in/sessions/:id', async (req, res) => {
 //     ERROR_MESSAGE  VARCHAR2(4000),
 //     UPDATED_AT     TIMESTAMP DEFAULT SYSTIMESTAMP
 //   );
+// If this table already exists from before RECEIPT imports existed, run:
+//   ALTER TABLE VECTOR_IMPORT_QUEUE ADD (IMPORT_TYPE VARCHAR2(20) DEFAULT 'RETAIL' NOT NULL);
+//   ALTER TABLE VECTOR_IMPORT_QUEUE ADD (SUPPLIER_NAME VARCHAR2(255));
 // STATUS moves QUEUED -> PULLED -> IMPORTING -> COMPLETED / FAILED, so the
-// person who clicked "Retail CSV" can see it happen instead of just staring
-// at a downloaded file with no idea whether the till has even noticed it yet.
+// person who clicked "Retail CSV" / "Quantity CSV" can see it happen instead
+// of just staring at a downloaded file with no idea whether the till has
+// even noticed it yet.
 app.post('/api/vector-import/queue', async (req, res) => {
   try {
-    const { file_name, csv_content } = req.body;
+    const { file_name, csv_content, type, supplier_name } = req.body;
     if (!file_name || !csv_content) return res.status(400).json({ error: 'file_name and csv_content are required' });
+    const importType = (type || 'RETAIL').toUpperCase();
+    if (importType === 'RECEIPT' && !supplier_name) {
+      return res.status(400).json({ error: 'supplier_name is required for RECEIPT imports' });
+    }
     const queueId = await withConnection(async conn => {
       const result = await conn.execute(
-        `INSERT INTO VECTOR_IMPORT_QUEUE (FILE_NAME, CSV_CONTENT) VALUES (:fileName, :csvContent)
+        `INSERT INTO VECTOR_IMPORT_QUEUE (FILE_NAME, CSV_CONTENT, IMPORT_TYPE, SUPPLIER_NAME)
+         VALUES (:fileName, :csvContent, :importType, :supplierName)
          RETURNING QUEUE_ID INTO :queueId`,
         {
           fileName: file_name,
           csvContent: { val: csv_content, type: oracledb.CLOB },
+          importType,
+          supplierName: supplier_name || null,
           queueId: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT }
         },
         { autoCommit: true }
@@ -1759,7 +1772,7 @@ app.get('/api/vector-import/next', async (req, res) => {
   try {
     await withConnection(async conn => {
       const result = await conn.execute(
-        `SELECT QUEUE_ID, FILE_NAME, CSV_CONTENT FROM VECTOR_IMPORT_QUEUE
+        `SELECT QUEUE_ID, FILE_NAME, CSV_CONTENT, IMPORT_TYPE, SUPPLIER_NAME FROM VECTOR_IMPORT_QUEUE
          WHERE CONSUMED_AT IS NULL ORDER BY CREATED_AT FETCH FIRST 1 ROW ONLY`
       );
       if (result.rows.length === 0) { res.status(204).end(); return; }
@@ -1775,6 +1788,8 @@ app.get('/api/vector-import/next', async (req, res) => {
       res.setHeader('Content-Type', 'text/csv');
       res.setHeader('Content-Disposition', `attachment; filename="${row.file_name}"`);
       res.setHeader('X-Queue-Id', String(row.queue_id));
+      res.setHeader('X-Import-Type', row.import_type || 'RETAIL');
+      if (row.supplier_name) res.setHeader('X-Supplier-Name', encodeURIComponent(row.supplier_name));
       res.send(csvText);
     });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
@@ -1812,7 +1827,7 @@ app.get('/api/vector-import/:id/status', async (req, res) => {
   try {
     const row = await withConnection(async conn => {
       const result = await conn.execute(
-        `SELECT QUEUE_ID, FILE_NAME, STATUS, STATUS_MESSAGE, ERROR_MESSAGE, CREATED_AT, UPDATED_AT
+        `SELECT QUEUE_ID, FILE_NAME, IMPORT_TYPE, SUPPLIER_NAME, STATUS, STATUS_MESSAGE, ERROR_MESSAGE, CREATED_AT, UPDATED_AT
          FROM VECTOR_IMPORT_QUEUE WHERE QUEUE_ID = :id`,
         { id: queueId }
       );
