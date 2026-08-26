@@ -2832,6 +2832,35 @@ function legacyHash(password, salt) {
   return crypto.createHash('sha256').update(String(password) + String(salt)).digest('hex');
 }
 
+// Every role the login/signup forms can send. Anything else is rejected
+// outright instead of silently falling through every check below (which is
+// exactly how 'rota_editor' used to slip past the department check).
+const STAFF_ROLES = ['staff', 'rota_editor', 'manager', 'hr'];
+
+// Shared by /login and /signup. 'staff' and 'rota_editor' are treated the
+// same here — rota_editor doesn't grant any extra access by itself; the
+// real per-department edit rights come from the Access tab in schedule.html
+// (looked up by rota_login_id), not from this token's role. All this does
+// is stop a Manager/HR department member from quietly picking a lower role,
+// and stop anyone NOT in Manager/HR from claiming those roles. Returns an
+// error string, or null if the role is fine for that department.
+function checkRoleForDepartment(role, department) {
+  const dept = (department || '').toLowerCase().replace(/\s+/g, '');
+  const isManager = dept.includes('manage');
+  const isHR = dept.includes('hr');
+
+  if (role === 'manager' && !isManager) {
+    return 'Your department does not allow Manager access. Please select the correct role.';
+  }
+  if (role === 'hr' && !isHR) {
+    return 'You are not a member of the HR department. Please select the correct role.';
+  }
+  if ((role === 'staff' || role === 'rota_editor') && (isManager || isHR)) {
+    return `Please select the ${isManager ? 'Manager' : 'HR'} role according to your department.`;
+  }
+  return null;
+}
+
 function staffAuthMiddleware(req, res, next) {
   const header = req.headers.authorization || '';
   const token = header.startsWith('Bearer ') ? header.slice(7) : null;
@@ -2860,6 +2889,9 @@ app.post('/api/staff/login', async (req, res) => {
   const { employeeId, password, role } = req.body || {};
   if (!employeeId || !password || !role) {
     return res.status(400).json({ ok: false, error: 'Employee ID, password and role are required' });
+  }
+  if (!STAFF_ROLES.includes(role)) {
+    return res.status(400).json({ ok: false, error: 'Invalid role selected' });
   }
   try {
     const result = await withConnection(async (conn) => {
@@ -2897,19 +2929,8 @@ app.post('/api/staff/login', async (req, res) => {
       }
       if (!passwordOk) return { ok: false, error: 'Incorrect password' };
 
-      const dept = (emp.department || '').toLowerCase().replace(/\s+/g, '');
-      const isManager = dept.includes('manage');
-      const isHR = dept.includes('hr');
-
-      if (role === 'manager' && !isManager) {
-        return { ok: false, error: 'Your department does not allow Manager access. Please select the correct role.' };
-      }
-      if (role === 'hr' && !isHR) {
-        return { ok: false, error: 'You are not a member of the HR department. Please select the correct role.' };
-      }
-      if (role === 'staff' && (isManager || isHR)) {
-        return { ok: false, error: `Please select the ${isManager ? 'Manager' : 'HR'} role according to your department.` };
-      }
+      const roleErr = checkRoleForDepartment(role, emp.department);
+      if (roleErr) return { ok: false, error: roleErr };
 
       const token = jwt.sign(
         { employeeId: emp.employee_id, role, name: emp.full_name },
@@ -2942,6 +2963,143 @@ app.post('/api/staff/login', async (req, res) => {
   } catch (err) {
     console.error('staff login error', err);
     res.status(500).json({ ok: false, error: 'Login failed, please try again' });
+  }
+});
+
+// ---- Sign up: { employeeId, name, password, role } ----
+// This only ever creates the staff_auth row (the password) for an employee
+// HR has ALREADY added to staff_employees — the same table login, the rota,
+// and the Access tab in schedule.html all key off, so an ID that isn't
+// already sitting there active=1 can never sign up. It also requires the
+// typed name to match the name HR has on file, so someone can't claim an
+// account just by guessing a valid Employee ID number.
+// If staff_auth already has a row for that ID — including one created by
+// /api/staff/seed-default-passwords, whose default password is just the
+// employee's own ID — signup is refused rather than silently overwritten.
+// That existing password still logs them in; /api/staff/change-password
+// below is the correct way to change it from there.
+app.post('/api/staff/signup', async (req, res) => {
+  const { employeeId, name, password, role } = req.body || {};
+  if (!employeeId || !name || !password || !role) {
+    return res.status(400).json({ ok: false, error: 'Employee ID, name, password and role are required' });
+  }
+  if (String(password).length < 6) {
+    return res.status(400).json({ ok: false, error: 'Password must be at least 6 characters' });
+  }
+  if (!STAFF_ROLES.includes(role)) {
+    return res.status(400).json({ ok: false, error: 'Invalid role selected' });
+  }
+  try {
+    const result = await withConnection(async (conn) => {
+      const empRs = await conn.execute(
+        `SELECT employee_id, full_name, email, department, position, phone,
+                holiday_allocation, holiday_taken, holiday_balance
+           FROM staff_employees WHERE employee_id = :id AND active = 1`,
+        { id: employeeId }
+      );
+      if (empRs.rows.length === 0) {
+        return { ok: false, error: 'Employee ID not found — check it with HR and try again.' };
+      }
+      const emp = lower(empRs.rows)[0];
+
+      const normalize = s => String(s || '').trim().toLowerCase().replace(/\s+/g, ' ');
+      if (normalize(name) !== normalize(emp.full_name)) {
+        return { ok: false, error: "That name doesn't match our records for this Employee ID — check with HR." };
+      }
+
+      const roleErr = checkRoleForDepartment(role, emp.department);
+      if (roleErr) return { ok: false, error: roleErr };
+
+      const existingAuth = await conn.execute(
+        `SELECT employee_id FROM staff_auth WHERE employee_id = :id`,
+        { id: employeeId }
+      );
+      if (existingAuth.rows.length > 0) {
+        return { ok: false, error: 'An account already exists for this Employee ID. Log in instead, or ask HR to reset your password.' };
+      }
+
+      const hash = await bcrypt.hash(password, 10);
+      await conn.execute(
+        `INSERT INTO staff_auth (employee_id, password_hash) VALUES (:id, :hash)`,
+        { id: employeeId, hash },
+        { autoCommit: true }
+      );
+
+      const token = jwt.sign(
+        { employeeId: emp.employee_id, role, name: emp.full_name },
+        JWT_SECRET,
+        { expiresIn: TOKEN_TTL }
+      );
+
+      return {
+        ok: true,
+        token,
+        emp: {
+          id: emp.employee_id,
+          name: emp.full_name,
+          email: emp.email,
+          department: emp.department,
+          position: emp.position,
+          phone: emp.phone,
+          holidayAllocation: emp.holiday_allocation,
+          holidayTaken: emp.holiday_taken,
+          holidayBalance: emp.holiday_balance
+        },
+        role,
+        isAdmin: role === 'hr',
+        isManager: role === 'manager'
+      };
+    });
+
+    if (!result.ok) return res.status(400).json(result);
+    res.json(result);
+  } catch (err) {
+    console.error('staff signup error', err);
+    res.status(500).json({ ok: false, error: 'Sign up failed, please try again' });
+  }
+});
+
+// ---- Change password (must already be signed in): { old_password, new_password } ----
+app.post('/api/staff/change-password', staffAuthMiddleware, async (req, res) => {
+  const { old_password, new_password } = req.body || {};
+  if (!old_password || !new_password) {
+    return res.status(400).json({ ok: false, error: 'Current and new password are required' });
+  }
+  if (String(new_password).length < 6) {
+    return res.status(400).json({ ok: false, error: 'New password must be at least 6 characters' });
+  }
+  try {
+    const result = await withConnection(async (conn) => {
+      const authRs = await conn.execute(
+        `SELECT password_hash, legacy_salt, legacy_hash FROM staff_auth WHERE employee_id = :id`,
+        { id: req.staffUser.employeeId }
+      );
+      if (authRs.rows.length === 0) return { ok: false, error: 'No password set for this account yet' };
+      const auth = lower(authRs.rows)[0];
+
+      let passwordOk = false;
+      if (auth.password_hash) {
+        passwordOk = await bcrypt.compare(old_password, auth.password_hash);
+      }
+      if (!passwordOk && auth.legacy_hash && auth.legacy_salt) {
+        passwordOk = legacyHash(old_password, auth.legacy_salt) === auth.legacy_hash;
+      }
+      if (!passwordOk) return { ok: false, error: 'Current password is incorrect' };
+
+      const newHash = await bcrypt.hash(new_password, 10);
+      await conn.execute(
+        `UPDATE staff_auth SET password_hash = :h, legacy_salt = NULL, legacy_hash = NULL, updated_at = SYSTIMESTAMP
+         WHERE employee_id = :id`,
+        { h: newHash, id: req.staffUser.employeeId },
+        { autoCommit: true }
+      );
+      return { ok: true };
+    });
+    if (!result.ok) return res.status(400).json(result);
+    res.json(result);
+  } catch (err) {
+    console.error('staff change-password error', err);
+    res.status(500).json({ ok: false, error: 'Could not change password, please try again' });
   }
 });
 
