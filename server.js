@@ -2832,34 +2832,26 @@ function legacyHash(password, salt) {
   return crypto.createHash('sha256').update(String(password) + String(salt)).digest('hex');
 }
 
-// Every role the login/signup forms can send. Anything else is rejected
-// outright instead of silently falling through every check below (which is
-// exactly how 'rota_editor' used to slip past the department check).
-const STAFF_ROLES = ['staff', 'rota_editor', 'manager', 'hr'];
-
-// Shared by /login and /signup. 'staff' and 'rota_editor' are treated the
-// same here — rota_editor doesn't grant any extra access by itself; the
-// real per-department edit rights come from the Access tab in schedule.html
-// (looked up by rota_login_id), not from this token's role. All this does
-// is stop a Manager/HR department member from quietly picking a lower role,
-// and stop anyone NOT in Manager/HR from claiming those roles. Returns an
-// error string, or null if the role is fine for that department.
-function checkRoleForDepartment(role, department) {
+// Role is never taken from the client anymore — it's derived from whatever
+// department is actually on file for the employee in staff_employees. This
+// removes any need for the login/signup forms to ask "what role/access are
+// you signing in as" and removes the old cross-check that used to exist to
+// stop someone picking a role their department didn't allow — now there's
+// nothing for them to pick. 'staff' covers everyone not in a Manager/HR
+// department; the old separate 'rota_editor' role never granted anything
+// beyond 'staff' at the token level (real per-department edit rights come
+// from the Access tab in schedule.html, keyed by rota_login_id), so it's
+// folded into 'staff' here.
+function deriveRoleFromDepartment(department) {
   const dept = (department || '').toLowerCase().replace(/\s+/g, '');
-  const isManager = dept.includes('manage');
-  const isHR = dept.includes('hr');
-
-  if (role === 'manager' && !isManager) {
-    return 'Your department does not allow Manager access. Please select the correct role.';
-  }
-  if (role === 'hr' && !isHR) {
-    return 'You are not a member of the HR department. Please select the correct role.';
-  }
-  if ((role === 'staff' || role === 'rota_editor') && (isManager || isHR)) {
-    return `Please select the ${isManager ? 'Manager' : 'HR'} role according to your department.`;
-  }
-  return null;
+  if (dept.includes('manage')) return 'manager';
+  if (dept.includes('hr')) return 'hr';
+  return 'staff';
 }
+
+// Case/whitespace-insensitive exact match, used to compare what the person
+// typed (name, department) against what HR has on file.
+const normalizeText = s => String(s || '').trim().toLowerCase().replace(/\s+/g, ' ');
 
 function staffAuthMiddleware(req, res, next) {
   const header = req.headers.authorization || '';
@@ -2884,14 +2876,17 @@ function requireStaffRole(...roles) {
 
 app.get('/api/staff/health', (req, res) => res.json({ status: 'ok', area: 'staff-portal' }));
 
-// ---- Login: { employeeId, password, role } ----
+// ---- Login: { employeeId, password, department } ----
+// Department is checked against HR's record for this Employee ID as a
+// second identity factor alongside the password (not because it's needed
+// to authenticate on its own — the password already does that — but so a
+// stale/incorrect department can't silently mint a token with a role that
+// doesn't match reality). The role in the token is ALWAYS derived from the
+// real department on file, never from what was typed.
 app.post('/api/staff/login', async (req, res) => {
-  const { employeeId, password, role } = req.body || {};
-  if (!employeeId || !password || !role) {
-    return res.status(400).json({ ok: false, error: 'Employee ID, password and role are required' });
-  }
-  if (!STAFF_ROLES.includes(role)) {
-    return res.status(400).json({ ok: false, error: 'Invalid role selected' });
+  const { employeeId, password, department } = req.body || {};
+  if (!employeeId || !password || !department) {
+    return res.status(400).json({ ok: false, error: 'Employee ID, password and department are required' });
   }
   try {
     const result = await withConnection(async (conn) => {
@@ -2929,8 +2924,11 @@ app.post('/api/staff/login', async (req, res) => {
       }
       if (!passwordOk) return { ok: false, error: 'Incorrect password' };
 
-      const roleErr = checkRoleForDepartment(role, emp.department);
-      if (roleErr) return { ok: false, error: roleErr };
+      if (normalizeText(department) !== normalizeText(emp.department)) {
+        return { ok: false, error: "That department doesn't match our records for this Employee ID — check with HR." };
+      }
+
+      const role = deriveRoleFromDepartment(emp.department);
 
       const token = jwt.sign(
         { employeeId: emp.employee_id, role, name: emp.full_name },
@@ -2966,28 +2964,25 @@ app.post('/api/staff/login', async (req, res) => {
   }
 });
 
-// ---- Sign up: { employeeId, name, password, role } ----
+// ---- Sign up: { employeeId, department, password } ----
 // This only ever creates the staff_auth row (the password) for an employee
-// HR has ALREADY added to staff_employees — the same table login, the rota,
-// and the Access tab in schedule.html all key off, so an ID that isn't
-// already sitting there active=1 can never sign up. It also requires the
-// typed name to match the name HR has on file, so someone can't claim an
-// account just by guessing a valid Employee ID number.
+// HR has ALREADY added to staff_employees. There's no password yet at this
+// point to prove who someone is, so we require the typed department to
+// match what HR has on file for that Employee ID before a password can be
+// set. Role is derived from the real department on file, never from
+// anything the client sends.
 // If staff_auth already has a row for that ID — including one created by
 // /api/staff/seed-default-passwords, whose default password is just the
 // employee's own ID — signup is refused rather than silently overwritten.
 // That existing password still logs them in; /api/staff/change-password
 // below is the correct way to change it from there.
 app.post('/api/staff/signup', async (req, res) => {
-  const { employeeId, name, password, role } = req.body || {};
-  if (!employeeId || !name || !password || !role) {
-    return res.status(400).json({ ok: false, error: 'Employee ID, name, password and role are required' });
+  const { employeeId, department, password } = req.body || {};
+  if (!employeeId || !department || !password) {
+    return res.status(400).json({ ok: false, error: 'Employee ID, department and password are required' });
   }
   if (String(password).length < 6) {
     return res.status(400).json({ ok: false, error: 'Password must be at least 6 characters' });
-  }
-  if (!STAFF_ROLES.includes(role)) {
-    return res.status(400).json({ ok: false, error: 'Invalid role selected' });
   }
   try {
     const result = await withConnection(async (conn) => {
@@ -3002,13 +2997,9 @@ app.post('/api/staff/signup', async (req, res) => {
       }
       const emp = lower(empRs.rows)[0];
 
-      const normalize = s => String(s || '').trim().toLowerCase().replace(/\s+/g, ' ');
-      if (normalize(name) !== normalize(emp.full_name)) {
-        return { ok: false, error: "That name doesn't match our records for this Employee ID — check with HR." };
+      if (normalizeText(department) !== normalizeText(emp.department)) {
+        return { ok: false, error: "That department doesn't match our records for this Employee ID — check with HR." };
       }
-
-      const roleErr = checkRoleForDepartment(role, emp.department);
-      if (roleErr) return { ok: false, error: roleErr };
 
       const existingAuth = await conn.execute(
         `SELECT employee_id FROM staff_auth WHERE employee_id = :id`,
@@ -3017,6 +3008,8 @@ app.post('/api/staff/signup', async (req, res) => {
       if (existingAuth.rows.length > 0) {
         return { ok: false, error: 'An account already exists for this Employee ID. Log in instead, or ask HR to reset your password.' };
       }
+
+      const role = deriveRoleFromDepartment(emp.department);
 
       const hash = await bcrypt.hash(password, 10);
       await conn.execute(
