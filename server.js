@@ -2874,19 +2874,33 @@ function requireStaffRole(...roles) {
   };
 }
 
+// ---- Departments list (public — used to populate the sign-up dropdown
+// so people pick a real department instead of retyping HR's exact
+// spelling) ----
+app.get('/api/staff/departments', async (req, res) => {
+  try {
+    const departments = await withConnection(async (conn) => {
+      const rs = await conn.execute(
+        `SELECT DISTINCT department FROM staff_employees WHERE active = 1 AND department IS NOT NULL ORDER BY department`
+      );
+      return lower(rs.rows).map(r => r.department);
+    });
+    res.json({ ok: true, departments });
+  } catch (err) {
+    console.error('departments list error', err);
+    res.status(500).json({ ok: false, error: 'Could not load departments' });
+  }
+});
+
 app.get('/api/staff/health', (req, res) => res.json({ status: 'ok', area: 'staff-portal' }));
 
-// ---- Login: { employeeId, password, department } ----
-// Department is checked against HR's record for this Employee ID as a
-// second identity factor alongside the password (not because it's needed
-// to authenticate on its own — the password already does that — but so a
-// stale/incorrect department can't silently mint a token with a role that
-// doesn't match reality). The role in the token is ALWAYS derived from the
-// real department on file, never from what was typed.
+// ---- Login: { employeeId, password } ----
+// Role comes entirely from the employee's real department on file —
+// nothing about role or department is ever asked at login.
 app.post('/api/staff/login', async (req, res) => {
-  const { employeeId, password, department } = req.body || {};
-  if (!employeeId || !password || !department) {
-    return res.status(400).json({ ok: false, error: 'Employee ID, password and department are required' });
+  const { employeeId, password } = req.body || {};
+  if (!employeeId || !password) {
+    return res.status(400).json({ ok: false, error: 'Employee ID and password are required' });
   }
   try {
     const result = await withConnection(async (conn) => {
@@ -2923,10 +2937,6 @@ app.post('/api/staff/login', async (req, res) => {
         }
       }
       if (!passwordOk) return { ok: false, error: 'Incorrect password' };
-
-      if (normalizeText(department) !== normalizeText(emp.department)) {
-        return { ok: false, error: "That department doesn't match our records for this Employee ID — check with HR." };
-      }
 
       const role = deriveRoleFromDepartment(emp.department);
 
@@ -3093,6 +3103,92 @@ app.post('/api/staff/change-password', staffAuthMiddleware, async (req, res) => 
   } catch (err) {
     console.error('staff change-password error', err);
     res.status(500).json({ ok: false, error: 'Could not change password, please try again' });
+  }
+});
+
+// ---- Rota app state (shared across every device/browser) ----
+// Everything the Schedule/Rota page needs — employees, shift types,
+// shifts, time off, and Access-tab grants — used to live only in
+// whichever browser's localStorage happened to set it, which is why data
+// looked "gone" on another device and Access-tab grants only applied on
+// the device that created them. It now lives as one JSON blob in a
+// single row (ID = 1) of ROTA_STATE, so every device reads and writes
+// the same thing. Run this once against the Oracle DB before deploying
+// this version of server.js:
+//
+//   CREATE TABLE ROTA_STATE (
+//     ID          NUMBER PRIMARY KEY,
+//     DATA        CLOB NOT NULL,
+//     UPDATED_AT  TIMESTAMP DEFAULT SYSTIMESTAMP,
+//     UPDATED_BY  VARCHAR2(50)
+//   );
+//
+// Saves use optimistic locking: the client sends back the updatedAt it
+// last loaded, and the save is rejected with 409 if someone else has
+// saved since then — so two people editing the rota on different
+// devices at the same time can't silently overwrite each other's
+// changes. The whole state is one blob rather than separate tables per
+// entity, which is the fastest way to close the "nothing syncs" gap
+// right now; splitting it into proper relational tables (EMPLOYEES,
+// SHIFTS, TIME_OFF, ACCESS_GRANTS) would be the sturdier long-term
+// shape if this keeps growing.
+app.get('/api/staff/rota-state', staffAuthMiddleware, async (req, res) => {
+  try {
+    const result = await withConnection(async (conn) => {
+      const rs = await conn.execute(`SELECT DATA, UPDATED_AT FROM ROTA_STATE WHERE ID = 1`);
+      if (rs.rows.length === 0) return { data: null, updatedAt: null };
+      const row = lower(rs.rows)[0];
+      const dataText = typeof row.data === 'string' ? row.data : await row.data.getData();
+      return { data: JSON.parse(dataText), updatedAt: row.updated_at };
+    });
+    res.json({ ok: true, data: result.data, updatedAt: result.updatedAt });
+  } catch (err) {
+    console.error('rota-state get error', err);
+    res.status(500).json({ ok: false, error: 'Could not load the rota' });
+  }
+});
+
+app.put('/api/staff/rota-state', staffAuthMiddleware, async (req, res) => {
+  const { data, expectedUpdatedAt } = req.body || {};
+  if (!data) return res.status(400).json({ ok: false, error: 'data is required' });
+  try {
+    const result = await withConnection(async (conn) => {
+      const rs = await conn.execute(`SELECT UPDATED_AT FROM ROTA_STATE WHERE ID = 1`);
+      const current = rs.rows.length ? lower(rs.rows)[0].updated_at : null;
+      const currentTime = current ? new Date(current).getTime() : null;
+      const expectedTime = expectedUpdatedAt ? new Date(expectedUpdatedAt).getTime() : null;
+
+      if (currentTime !== expectedTime) {
+        // Someone else saved since this client last loaded — refuse the
+        // overwrite instead of silently losing their change.
+        return { conflict: true };
+      }
+
+      const dataText = JSON.stringify(data);
+      if (rs.rows.length === 0) {
+        await conn.execute(
+          `INSERT INTO ROTA_STATE (ID, DATA, UPDATED_AT, UPDATED_BY) VALUES (1, :data, SYSTIMESTAMP, :by)`,
+          { data: { val: dataText, type: oracledb.CLOB }, by: req.staffUser.employeeId },
+          { autoCommit: true }
+        );
+      } else {
+        await conn.execute(
+          `UPDATE ROTA_STATE SET DATA = :data, UPDATED_AT = SYSTIMESTAMP, UPDATED_BY = :by WHERE ID = 1`,
+          { data: { val: dataText, type: oracledb.CLOB }, by: req.staffUser.employeeId },
+          { autoCommit: true }
+        );
+      }
+      const after = await conn.execute(`SELECT UPDATED_AT FROM ROTA_STATE WHERE ID = 1`);
+      return { conflict: false, updatedAt: lower(after.rows)[0].updated_at };
+    });
+
+    if (result.conflict) {
+      return res.status(409).json({ ok: false, error: 'Someone else saved changes to the rota since you last loaded it. Reload to get the latest version, then re-apply your change.' });
+    }
+    res.json({ ok: true, updatedAt: result.updatedAt });
+  } catch (err) {
+    console.error('rota-state put error', err);
+    res.status(500).json({ ok: false, error: 'Could not save the rota' });
   }
 });
 
