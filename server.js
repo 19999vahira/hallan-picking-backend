@@ -3167,14 +3167,14 @@ app.put('/api/staff/rota-state', staffAuthMiddleware, async (req, res) => {
       const dataText = JSON.stringify(data);
       if (rs.rows.length === 0) {
         await conn.execute(
-          `INSERT INTO ROTA_STATE (ID, DATA, UPDATED_AT, UPDATED_BY) VALUES (1, :data, SYSTIMESTAMP, :by)`,
-          { data: { val: dataText, type: oracledb.CLOB }, by: req.staffUser.employeeId },
+          `INSERT INTO ROTA_STATE (ID, DATA, UPDATED_AT, UPDATED_BY) VALUES (1, :data, SYSTIMESTAMP, :updatedBy)`,
+          { data: { val: dataText, type: oracledb.CLOB }, updatedBy: req.staffUser.employeeId },
           { autoCommit: true }
         );
       } else {
         await conn.execute(
-          `UPDATE ROTA_STATE SET DATA = :data, UPDATED_AT = SYSTIMESTAMP, UPDATED_BY = :by WHERE ID = 1`,
-          { data: { val: dataText, type: oracledb.CLOB }, by: req.staffUser.employeeId },
+          `UPDATE ROTA_STATE SET DATA = :data, UPDATED_AT = SYSTIMESTAMP, UPDATED_BY = :updatedBy WHERE ID = 1`,
+          { data: { val: dataText, type: oracledb.CLOB }, updatedBy: req.staffUser.employeeId },
           { autoCommit: true }
         );
       }
@@ -3300,9 +3300,9 @@ app.patch('/api/staff/leave-requests/:id/status', staffAuthMiddleware, requireSt
     await withConnection(async (conn) => {
       await conn.execute(
         `UPDATE staff_leave_requests
-            SET status = :status, decided_by = :by, decided_at = SYSTIMESTAMP
+            SET status = :status, decided_by = :decidedBy, decided_at = SYSTIMESTAMP
           WHERE request_id = :id`,
-        { status, by: req.staffUser.employeeId, id: req.params.id }
+        { status, decidedBy: req.staffUser.employeeId, id: req.params.id }
       );
       await conn.commit();
     });
