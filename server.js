@@ -3062,6 +3062,101 @@ app.post('/api/staff/signup', async (req, res) => {
   }
 });
 
+// ---- Forgot password: { employeeId, department, password } ----
+// For someone who already has an account but has forgotten the password
+// (this is the "no old password" counterpart to /change-password above,
+// which needs the old password and so can't help here). Uses the exact
+// same trust model as signup: proves who they are by typing the
+// department HR has on file for that Employee ID, not by knowing the
+// old password. If that matches, the existing password is overwritten
+// with the new one. Role/department are never taken from the client —
+// always re-derived from staff_employees.
+app.post('/api/staff/forgot-password', async (req, res) => {
+  const { employeeId, department, password } = req.body || {};
+  if (!employeeId || !department || !password) {
+    return res.status(400).json({ ok: false, error: 'Employee ID, department and new password are required' });
+  }
+  if (String(password).length < 6) {
+    return res.status(400).json({ ok: false, error: 'Password must be at least 6 characters' });
+  }
+  try {
+    const result = await withConnection(async (conn) => {
+      const empRs = await conn.execute(
+        `SELECT employee_id, full_name, email, department, position, phone,
+                holiday_allocation, holiday_taken, holiday_balance
+           FROM staff_employees WHERE employee_id = :id AND active = 1`,
+        { id: employeeId }
+      );
+      if (empRs.rows.length === 0) {
+        return { ok: false, error: 'Employee ID not found — check it with HR and try again.' };
+      }
+      const emp = lower(empRs.rows)[0];
+
+      if (normalizeText(department) !== normalizeText(emp.department)) {
+        return { ok: false, error: "That department doesn't match our records for this Employee ID — check with HR." };
+      }
+
+      const existingAuth = await conn.execute(
+        `SELECT employee_id FROM staff_auth WHERE employee_id = :id`,
+        { id: employeeId }
+      );
+
+      const hash = await bcrypt.hash(password, 10);
+
+      if (existingAuth.rows.length === 0) {
+        // No account yet — treat this the same as signup rather than
+        // erroring, since from the person's point of view they just
+        // want a working password.
+        await conn.execute(
+          `INSERT INTO staff_auth (employee_id, password_hash) VALUES (:id, :hash)`,
+          { id: employeeId, hash },
+          { autoCommit: true }
+        );
+      } else {
+        await conn.execute(
+          `UPDATE staff_auth SET password_hash = :hash, legacy_salt = NULL, legacy_hash = NULL, updated_at = SYSTIMESTAMP
+           WHERE employee_id = :id`,
+          { hash, id: employeeId },
+          { autoCommit: true }
+        );
+      }
+
+      const role = deriveRoleFromDepartment(emp.department);
+
+      const token = jwt.sign(
+        { employeeId: emp.employee_id, role, name: emp.full_name },
+        JWT_SECRET,
+        { expiresIn: TOKEN_TTL }
+      );
+
+      return {
+        ok: true,
+        token,
+        emp: {
+          id: emp.employee_id,
+          name: emp.full_name,
+          email: emp.email,
+          department: emp.department,
+          position: emp.position,
+          phone: emp.phone,
+          holidayAllocation: emp.holiday_allocation,
+          holidayTaken: emp.holiday_taken,
+          holidayBalance: emp.holiday_balance
+        },
+        role,
+        isAdmin: role === 'hr',
+        isManager: role === 'manager'
+      };
+    });
+
+    if (!result.ok) return res.status(400).json(result);
+    res.json(result);
+  } catch (err) {
+    console.error('staff forgot-password error', err);
+    res.status(500).json({ ok: false, error: 'Could not reset password, please try again' });
+  }
+});
+
 // ---- Change password (must already be signed in): { old_password, new_password } ----
 app.post('/api/staff/change-password', staffAuthMiddleware, async (req, res) => {
   const { old_password, new_password } = req.body || {};
