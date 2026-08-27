@@ -3287,6 +3287,101 @@ app.put('/api/staff/rota-state', staffAuthMiddleware, async (req, res) => {
   }
 });
 
+// ---- Timesheet clock-in/out data (shared across every device/browser) ----
+// This used to live only in a 'hallan_timesheet_v1' localStorage key, on
+// the assumption that the Time Clock kiosk (clockin.html) and this
+// Schedule/Timesheet page would always be used on the same device. In
+// practice staff clock in from their own phones while managers view the
+// Timesheet tab elsewhere, so punches never left the phone they were
+// made on. This moves each day's punch to its own row in Oracle instead,
+// so every device sees the same data. One row per employee per day
+// (rather than one big JSON blob like ROTA_STATE) so one person clocking
+// in never has to fight another person's edit for the same lock. Run
+// this once against the Oracle DB before deploying this version of
+// server.js:
+//
+//   CREATE TABLE TIMESHEET_ENTRIES (
+//     EMPLOYEE_ID  VARCHAR2(50)  NOT NULL,
+//     ENTRY_DATE   VARCHAR2(10)  NOT NULL,   -- 'YYYY-MM-DD'
+//     CLOCK_IN     VARCHAR2(5),              -- 'HH:MM' 24hr, or NULL
+//     BREAK_START  VARCHAR2(5),
+//     BREAK_END    VARCHAR2(5),
+//     CLOCK_OUT    VARCHAR2(5),
+//     REMARKS      VARCHAR2(500),
+//     UPDATED_AT   TIMESTAMP DEFAULT SYSTIMESTAMP,
+//     UPDATED_BY   VARCHAR2(50),
+//     CONSTRAINT TIMESHEET_ENTRIES_PK PRIMARY KEY (EMPLOYEE_ID, ENTRY_DATE)
+//   );
+//
+// Returns the same { days: { employeeId: { dateStr: {...} } } } shape the
+// front end already used for its localStorage copy, so schedule.html only
+// needed its load/save plumbing changed, not every call site.
+app.get('/api/staff/timesheet-state', staffAuthMiddleware, async (req, res) => {
+  try {
+    const days = await withConnection(async (conn) => {
+      const rs = await conn.execute(
+        `SELECT EMPLOYEE_ID, ENTRY_DATE, CLOCK_IN, BREAK_START, BREAK_END, CLOCK_OUT, REMARKS
+           FROM TIMESHEET_ENTRIES`
+      );
+      const out = {};
+      lower(rs.rows).forEach(r => {
+        if (!out[r.employee_id]) out[r.employee_id] = {};
+        out[r.employee_id][r.entry_date] = {
+          in: r.clock_in || null,
+          breakStart: r.break_start || null,
+          breakEnd: r.break_end || null,
+          out: r.clock_out || null,
+          comment: r.remarks || ''
+        };
+      });
+      return out;
+    });
+    res.json({ ok: true, days });
+  } catch (err) {
+    console.error('timesheet-state get error', err);
+    res.status(500).json({ ok: false, error: 'Could not load the timesheet' });
+  }
+});
+
+// ---- Upsert one employee's one day: { employeeId, date, in, breakStart, breakEnd, out, comment } ----
+// Used both by the Timesheet tab's per-row Save button and by the Time
+// Clock kiosk on each clock-in/break/clock-out button press.
+app.put('/api/staff/timesheet-entry', staffAuthMiddleware, async (req, res) => {
+  const { employeeId, date, in: clockIn, breakStart, breakEnd, out: clockOut, comment } = req.body || {};
+  if (!employeeId || !date) {
+    return res.status(400).json({ ok: false, error: 'employeeId and date are required' });
+  }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    return res.status(400).json({ ok: false, error: 'date must be YYYY-MM-DD' });
+  }
+  try {
+    await withConnection(async (conn) => {
+      await conn.execute(
+        `MERGE INTO TIMESHEET_ENTRIES t
+         USING (SELECT :employeeId AS employee_id, :entryDate AS entry_date FROM dual) src
+         ON (t.EMPLOYEE_ID = src.employee_id AND t.ENTRY_DATE = src.entry_date)
+         WHEN MATCHED THEN UPDATE SET
+           CLOCK_IN = :clockIn, BREAK_START = :breakStart, BREAK_END = :breakEnd,
+           CLOCK_OUT = :clockOut, REMARKS = :remarks,
+           UPDATED_AT = SYSTIMESTAMP, UPDATED_BY = :updatedBy
+         WHEN NOT MATCHED THEN INSERT (EMPLOYEE_ID, ENTRY_DATE, CLOCK_IN, BREAK_START, BREAK_END, CLOCK_OUT, REMARKS, UPDATED_AT, UPDATED_BY)
+           VALUES (:employeeId, :entryDate, :clockIn, :breakStart, :breakEnd, :clockOut, :remarks, SYSTIMESTAMP, :updatedBy)`,
+        {
+          employeeId, entryDate: date,
+          clockIn: clockIn || null, breakStart: breakStart || null, breakEnd: breakEnd || null,
+          clockOut: clockOut || null, remarks: comment || null,
+          updatedBy: req.staffUser.employeeId
+        },
+        { autoCommit: true }
+      );
+    });
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('timesheet-entry put error', err);
+    res.status(500).json({ ok: false, error: 'Could not save the timesheet entry' });
+  }
+});
+
 app.get('/api/staff/me', staffAuthMiddleware, async (req, res) => {
   try {
     const emp = await withConnection(async (conn) => {
