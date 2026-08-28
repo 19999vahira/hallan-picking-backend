@@ -550,6 +550,94 @@ app.post('/api/wholesale/auth/change', async (req, res) => {
 });
 
 /* ---------------------------------------------------------
+   WHOLESALE COLOUR FLYER — saved images
+   Powers the "Upload Images" / "Download Colour Flyer" buttons on the
+   Wholesale Pricing List. Each image (the cover/first page, the closing
+   "thank you"/last page, and one layout image per department) is stored
+   as a full data URL string (e.g. "data:image/jpeg;base64,...") in a
+   CLOB, keyed by a SLOT_KEY:
+     'FIRST_PAGE'            — the cover page background
+     'LAST_PAGE'             — the closing page background
+     'DEPT::<department>'    — that department's page background
+   One row per slot (uploading again overwrites it, same idea as
+   APP_SETTINGS/ROTA_STATE elsewhere in this file), so every device
+   always sees the latest image without piling up old versions.
+   Requires this table:
+     CREATE TABLE WHOLESALE_FLYER_IMAGES (
+       SLOT_KEY    VARCHAR2(300) PRIMARY KEY,
+       IMAGE_DATA  CLOB NOT NULL,
+       UPDATED_AT  TIMESTAMP DEFAULT SYSTIMESTAMP
+     );
+   --------------------------------------------------------- */
+app.get('/api/wholesale/flyer/images', async (req, res) => {
+  try {
+    const images = await withConnection(async conn => {
+      const result = await conn.execute(`SELECT SLOT_KEY, IMAGE_DATA FROM WHOLESALE_FLYER_IMAGES`);
+      const rows = lower(result.rows);
+      const out = {};
+      for (const r of rows) {
+        out[r.slot_key] = typeof r.image_data === 'string' ? r.image_data : await r.image_data.getData();
+      }
+      return out;
+    });
+    res.json({ images });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+app.post('/api/wholesale/flyer/images', async (req, res) => {
+  const { slot_key, image_data } = req.body || {};
+  if (!slot_key || !image_data) {
+    return res.status(400).json({ error: 'slot_key and image_data are required' });
+  }
+  try {
+    await withConnection(async conn => {
+      const existing = await conn.execute(
+        `SELECT SLOT_KEY FROM WHOLESALE_FLYER_IMAGES WHERE SLOT_KEY = :slot_key`,
+        { slot_key }
+      );
+      if (existing.rows.length === 0) {
+        await conn.execute(
+          `INSERT INTO WHOLESALE_FLYER_IMAGES (SLOT_KEY, IMAGE_DATA, UPDATED_AT) VALUES (:slot_key, :image_data, SYSTIMESTAMP)`,
+          { slot_key, image_data: { val: image_data, type: oracledb.CLOB } },
+          { autoCommit: true }
+        );
+      } else {
+        await conn.execute(
+          `UPDATE WHOLESALE_FLYER_IMAGES SET IMAGE_DATA = :image_data, UPDATED_AT = SYSTIMESTAMP WHERE SLOT_KEY = :slot_key`,
+          { image_data: { val: image_data, type: oracledb.CLOB }, slot_key },
+          { autoCommit: true }
+        );
+      }
+    });
+    res.json({ ok: true });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+app.post('/api/wholesale/flyer/images/delete', async (req, res) => {
+  // POST rather than a DELETE + path param on purpose — department names
+  // (used as part of the slot key) can contain spaces/slashes that are
+  // awkward to round-trip through a URL segment, so the key travels in the
+  // body instead (same reasoning as the auth endpoints above).
+  const { slot_key } = req.body || {};
+  if (!slot_key) return res.status(400).json({ error: 'slot_key is required' });
+  try {
+    await withConnection(conn => conn.execute(
+      `DELETE FROM WHOLESALE_FLYER_IMAGES WHERE SLOT_KEY = :slot_key`,
+      { slot_key },
+      { autoCommit: true }
+    ));
+    res.json({ ok: true });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+/* ---------------------------------------------------------
    RESTAURANT ORDERS: ADMIN PASSWORD
    Same gate as Wholesale Pricing (a single shared password, hashed the
    same way, stored under its own APP_SETTINGS key) — protects the
