@@ -474,6 +474,19 @@ app.get('/api/wholesale/pricing', async (req, res) => {
     // other. Verify against Vector for items with multiple suppliers at
     // genuinely identical cost, since a tie still falls back to lowest
     // SUPPID.
+    //
+    // KIT ITEMS: kits have no SUPPLIER_STOCK row of their own (they're
+    // assembled from components, not bought from a supplier directly), so
+    // the subquery above always misses for them and SUPPLIER_NAME came back
+    // blank on the Download CSV — same underlying cause as the SUPPCOST_NET
+    // kit issue already fixed via KITCOST. Fixed the same way: WHOLESALE_PRICING
+    // now also carries KIT_SUPPLIER_NAME, resolved on the Firebird side
+    // (test_oracle.py's KITSUPPLIER CTE) from the kit's actual components —
+    // the supplier of whichever component contributes the most cost to the
+    // kit. SUPPLIER_NAME below is COALESCE'd against it, so non-kit items
+    // are untouched and kit items fall back to the component-derived name
+    // instead of NULL. PACK_SIZE has the same gap for kit items but isn't
+    // fixed here — flag if that also needs resolving.
     const result = await withConnection(conn => conn.execute(
       `SELECT wp.STOCK_NAME, wp.SUPPCOST_NET,
               CASE WHEN wp.VATID = 1 AND wp.PRICE_VAT = 0 THEN wp.PRICE_NET / 1.2 ELSE wp.PRICE_NET END AS PRICE_NET,
@@ -488,12 +501,20 @@ app.get('/api/wholesale/pricing', async (req, res) => {
                WHERE UPPER(TRIM(s2.NAME)) = UPPER(TRIM(wp.STOCK_NAME))
                ORDER BY ABS(NVL(ss.COST_NET, 0) - NVL(wp.SUPPCOST_NET, 0)), ss.SUPPID
                FETCH FIRST 1 ROW ONLY) AS PACK_SIZE,
-              (SELECT sup.NAME
-               FROM SUPPLIER_STOCK ss JOIN VESTOCK s3 ON s3.STOCKID = ss.STOCKID
-               JOIN SUPPLIERS sup ON sup.SUPPID = ss.SUPPID
-               WHERE UPPER(TRIM(s3.NAME)) = UPPER(TRIM(wp.STOCK_NAME))
-               ORDER BY ABS(NVL(ss.COST_NET, 0) - NVL(wp.SUPPCOST_NET, 0)), ss.SUPPID
-               FETCH FIRST 1 ROW ONLY) AS SUPPLIER_NAME
+              COALESCE(
+                (SELECT sup.NAME
+                 FROM SUPPLIER_STOCK ss JOIN VESTOCK s3 ON s3.STOCKID = ss.STOCKID
+                 JOIN SUPPLIERS sup ON sup.SUPPID = ss.SUPPID
+                 WHERE UPPER(TRIM(s3.NAME)) = UPPER(TRIM(wp.STOCK_NAME))
+                 ORDER BY ABS(NVL(ss.COST_NET, 0) - NVL(wp.SUPPCOST_NET, 0)), ss.SUPPID
+                 FETCH FIRST 1 ROW ONLY),
+                -- Kit items have no SUPPLIER_STOCK row of their own (see the
+                -- KITSUPPLIER CTE comment in test_oracle.py), so the lookup
+                -- above misses for them. KIT_SUPPLIER_NAME is resolved on
+                -- the Firebird side from the kit's actual components — this
+                -- COALESCE is the only place that value gets used.
+                wp.KIT_SUPPLIER_NAME
+              ) AS SUPPLIER_NAME
        FROM WHOLESALE_PRICING wp
        ORDER BY wp.DEPARTMENT_NAME, wp.STOCK_NAME`
     ));
