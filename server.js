@@ -442,13 +442,35 @@ app.get('/api/wholesale/pricing', async (req, res) => {
     // actually VAT-inclusive and needs ÷1.2 to recover the true net price.
     // Every other row (VATID = 1 with PRICE_VAT already populated, or
     // VATID = 2 non-VAT items) is passed through untouched.
+    // PACK_SIZE and SUPPLIER_NAME are pulled the same way BARCODE already is —
+    // matched by name into VESTOCK, then into SUPPLIER_STOCK/SUPPLIERS — since
+    // WHOLESALE_PRICING itself only carries name/cost/price/department, not
+    // these. Used by the "Download CSV" Vector-import export below: it only
+    // ever changes Selling Price, so everything else in that file (cost,
+    // pack size, barcode, department, supplier) has to come from here rather
+    // than being left blank and wiping those fields in Vector on import.
+    // NOTE: a stock item can be linked to more than one supplier in
+    // SUPPLIER_STOCK (composite STOCKID+SUPPID key) and there's no "primary
+    // supplier" flag to prefer one — this just takes FETCH FIRST 1 ROW ONLY,
+    // same best-guess fallback already used by detectSupplierForStock
+    // elsewhere in this file. Verify against Vector for items with multiple
+    // suppliers if the wrong one's cost/pack size ever looks off.
     const result = await withConnection(conn => conn.execute(
       `SELECT wp.STOCK_NAME, wp.SUPPCOST_NET,
               CASE WHEN wp.VATID = 1 AND wp.PRICE_VAT = 0 THEN wp.PRICE_NET / 1.2 ELSE wp.PRICE_NET END AS PRICE_NET,
               wp.PRICENAME, wp.DEPARTMENT_NAME, wp.VATID,
               (SELECT LISTAGG(b.BARCODE, ', ') WITHIN GROUP (ORDER BY b.BARCODE)
                FROM VEBARCODES b JOIN VESTOCK s ON s.STOCKID = b.STOCKID
-               WHERE UPPER(TRIM(s.NAME)) = UPPER(TRIM(wp.STOCK_NAME))) AS BARCODE
+               WHERE UPPER(TRIM(s.NAME)) = UPPER(TRIM(wp.STOCK_NAME))) AS BARCODE,
+              (SELECT ss.PACKSIZE
+               FROM SUPPLIER_STOCK ss JOIN VESTOCK s2 ON s2.STOCKID = ss.STOCKID
+               WHERE UPPER(TRIM(s2.NAME)) = UPPER(TRIM(wp.STOCK_NAME))
+               FETCH FIRST 1 ROW ONLY) AS PACK_SIZE,
+              (SELECT sup.NAME
+               FROM SUPPLIER_STOCK ss JOIN VESTOCK s3 ON s3.STOCKID = ss.STOCKID
+               JOIN SUPPLIERS sup ON sup.SUPPID = ss.SUPPID
+               WHERE UPPER(TRIM(s3.NAME)) = UPPER(TRIM(wp.STOCK_NAME))
+               FETCH FIRST 1 ROW ONLY) AS SUPPLIER_NAME
        FROM WHOLESALE_PRICING wp
        ORDER BY wp.DEPARTMENT_NAME, wp.STOCK_NAME`
     ));
