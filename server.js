@@ -449,27 +449,50 @@ app.get('/api/wholesale/pricing', async (req, res) => {
     // ever changes Selling Price, so everything else in that file (cost,
     // pack size, barcode, department, supplier) has to come from here rather
     // than being left blank and wiping those fields in Vector on import.
-    // NOTE: a stock item can be linked to more than one supplier in
-    // SUPPLIER_STOCK (composite STOCKID+SUPPID key) and there's no "primary
-    // supplier" flag to prefer one — this just takes FETCH FIRST 1 ROW ONLY,
-    // same best-guess fallback already used by detectSupplierForStock
-    // elsewhere in this file. Verify against Vector for items with multiple
-    // suppliers if the wrong one's cost/pack size ever looks off.
+    //
+    // BARCODE: used to LISTAGG every barcode on the item into one
+    // comma-joined string. Fine for on-screen display, but the Download CSV
+    // export puts this straight into a single Barcode column that Vector's
+    // importer expects to hold exactly one value — a comma-joined cell made
+    // Vector reject the whole row. Fixed to take a single barcode
+    // (deterministically, lowest value first) instead of aggregating all of
+    // them.
+    //
+    // SUPPLIER_NAME / PACK_SIZE: a stock item can be linked to more than one
+    // supplier in SUPPLIER_STOCK (composite STOCKID+SUPPID key), and there's
+    // no "primary supplier" flag to prefer one. This used to be two
+    // SEPARATE, unordered "FETCH FIRST 1 ROW ONLY" subqueries — with no
+    // ORDER BY, Oracle can hand back any linked supplier's row, which is how
+    // an item like "10 X 10 White Bag" (should be HCC) was coming out with
+    // some other, unrelated supplier. Worse, because the two subqueries were
+    // independent, PACK_SIZE and SUPPLIER_NAME weren't even guaranteed to
+    // come from the same supplier's row. Fixed to a single subquery that
+    // picks the linked supplier whose SUPPLIER_STOCK.COST_NET is closest to
+    // this item's WHOLESALE_PRICING.SUPPCOST_NET (ties broken by SUPPID for
+    // determinism), and pulls both PACK_SIZE and SUPPLIER_NAME from that one
+    // matched row — so cost, pack size and supplier all agree with each
+    // other. Verify against Vector for items with multiple suppliers at
+    // genuinely identical cost, since a tie still falls back to lowest
+    // SUPPID.
     const result = await withConnection(conn => conn.execute(
       `SELECT wp.STOCK_NAME, wp.SUPPCOST_NET,
               CASE WHEN wp.VATID = 1 AND wp.PRICE_VAT = 0 THEN wp.PRICE_NET / 1.2 ELSE wp.PRICE_NET END AS PRICE_NET,
               wp.PRICENAME, wp.DEPARTMENT_NAME, wp.VATID,
-              (SELECT LISTAGG(b.BARCODE, ', ') WITHIN GROUP (ORDER BY b.BARCODE)
+              (SELECT b.BARCODE
                FROM VEBARCODES b JOIN VESTOCK s ON s.STOCKID = b.STOCKID
-               WHERE UPPER(TRIM(s.NAME)) = UPPER(TRIM(wp.STOCK_NAME))) AS BARCODE,
+               WHERE UPPER(TRIM(s.NAME)) = UPPER(TRIM(wp.STOCK_NAME))
+               ORDER BY b.BARCODE
+               FETCH FIRST 1 ROW ONLY) AS BARCODE,
               (SELECT ss.PACKSIZE
                FROM SUPPLIER_STOCK ss JOIN VESTOCK s2 ON s2.STOCKID = ss.STOCKID
                WHERE UPPER(TRIM(s2.NAME)) = UPPER(TRIM(wp.STOCK_NAME))
+               ORDER BY ABS(NVL(ss.COST_NET, 0) - NVL(wp.SUPPCOST_NET, 0)), ss.SUPPID
                FETCH FIRST 1 ROW ONLY) AS PACK_SIZE,
               (SELECT sup.NAME
                FROM SUPPLIER_STOCK ss JOIN VESTOCK s3 ON s3.STOCKID = ss.STOCKID
                JOIN SUPPLIERS sup ON sup.SUPPID = ss.SUPPID
                WHERE UPPER(TRIM(s3.NAME)) = UPPER(TRIM(wp.STOCK_NAME))
+               ORDER BY ABS(NVL(ss.COST_NET, 0) - NVL(wp.SUPPCOST_NET, 0)), ss.SUPPID
                FETCH FIRST 1 ROW ONLY) AS SUPPLIER_NAME
        FROM WHOLESALE_PRICING wp
        ORDER BY wp.DEPARTMENT_NAME, wp.STOCK_NAME`
