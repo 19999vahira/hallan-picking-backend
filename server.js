@@ -417,6 +417,82 @@ app.get('/api/stock/info', async (req, res) => {
 });
  
 /* ---------------------------------------------------------
+   WHOLESALE VEGETABLES DEPARTMENT OVERRIDE
+   These items were never given their own WHOLESALE_PRICING.DEPARTMENT_NAME
+   — test_oracle.py's sync just carries over whatever department each item
+   already sits in over in Vector, and these ended up scattered across
+   several unrelated departments there. Rather than touching Vector itself
+   (or test_oracle.py, which lives outside this app), the fix is applied
+   here: after the query below runs, any row whose barcode matches this list
+   has its department_name overridden to WHOLESALE_VEG_DEPT_NAME — so it
+   shows up grouped together on the Wholesale Pricing List screen, PDF,
+   Excel and CSV export, exactly like a real synced department would.
+
+   Matched on BARCODE ONLY, never on name — item names in this system
+   aren't guaranteed unique, and the whole point of being given barcodes
+   was to avoid grabbing the wrong item. If a barcode below is ever
+   re-used in Vector for a different product, this override would
+   silently follow the barcode onto the wrong item, so it's worth
+   spot-checking after any big Vector barcode clean-up.
+
+   Named "Wholesale Whole Vegetables" (not just "Whole Vegetables") to
+   match how every other synced department is named here (e.g. "Wholesale
+   Cleaning & Hygiene") — the customer-facing flyer PDF already strips the
+   leading "Wholesale " off automatically (see flyerDeptDisplayName in
+   index.html), so it still reads as "Whole Vegetables" there. Change
+   WHOLESALE_VEG_DEPT_NAME below if a different exact name is wanted.
+   --------------------------------------------------------- */
+const WHOLESALE_VEG_DEPT_NAME = 'Wholesale Whole Vegetables';
+const WHOLESALE_VEG_DEPT_BARCODES = new Map([
+  ['200400100024', 'Bag - Onions Catering'],
+  ['200400100054', 'Bag - Red Potatoes Catering'],
+  ['200400100052', 'Bag - Potatoes Catering'],
+  ['200400100161', 'Mushroom Button Fresh Box'],
+  ['100960',       'Mushroom Closed Cup Box'],
+  ['100397',       'Capsicum - Red Box'],
+  ['100396',       'Capsicum - Green Box'],
+  ['200700100005', 'Cucumber'],
+  ['100395',       'Tomato Box'],
+  ['100608',       'Salad Tomatoes Box'],
+  ['100387',       'Coriander - Dhania Box'],
+  ['200400100004', 'Curry Leaves Pre Pack'],
+  ['200800100028', 'Aubergine - Large'],
+  ['100400',       'Chilli - Green Hot Box 2.5kg'],
+  ['100684',       'Chilli - Rocket Box 2.5KG'],
+  ['200900100019', 'Chilli - Red Long'],
+  ['200400100012', 'LF - Mint Bunch'],
+  ['101190',       'Lemon Loose'],
+  ['200400100057', 'Garlic - Peeled Garlic'],
+  ['100404',       'Garlic Fresh Box'],
+  ['100289',       'Ginger Fresh Box'],
+]);
+
+/* ---------------------------------------------------------
+   WHOLESALE KIT COST OVERRIDE
+   Confirmed kits among the Whole Vegetables items above, each mapped to
+   the individual (non-kit) item whose own SUPPLIER_STOCK cost the kit's
+   cost should be based on, and the pack size (how many of that individual
+   item go into the box). The final cost used is that component's cost x
+   packSize — only applied when the kit's own SUPPCOST_NET comes back 0 or
+   null, so a kit that already has a real cost is never overridden.
+
+   Lemon Loose and Garlic - Peeled Garlic are NOT kits, so they aren't
+   listed here — they're only in the department map above and are priced
+   straight from their own SUPPCOST_NET as normal.
+   --------------------------------------------------------- */
+const WHOLESALE_KIT_COST_OVERRIDES = {
+  '100397': { componentBarcode: '200900100024', packSize: 5 },   // Capsicum - Red Box <- Capsicum - Red
+  '100396': { componentBarcode: '200900100014', packSize: 5 },   // Capsicum - Green Box <- Capsicum - Green
+  '100395': { componentBarcode: '200700100004', packSize: 5 },   // Tomato Box <- Tomatoes Fresh
+  '100608': { componentBarcode: '100454',       packSize: 6 },   // Salad Tomatoes Box <- Tomatoes - Salad Tomato Per Kg
+  '100387': { componentBarcode: '200400100009', packSize: 20 },  // Coriander - Dhania Box <- LF - Coriander Dhaniya Bunch (20pcs)
+  '100400': { componentBarcode: '200900100001', packSize: 2.5 }, // Chilli - Green Hot Box 2.5kg <- Chilli - Green Hot
+  '100684': { componentBarcode: '200900100002', packSize: 2.5 }, // Chilli - Rocket Box 2.5KG <- Chilli - Rocket
+  '100404': { componentBarcode: '200400100016', packSize: 7 },   // Garlic Fresh Box <- Garlic - Loose
+  '100289': { componentBarcode: '200400100008', packSize: 9 },   // Ginger Fresh Box <- Ginger Per Kg
+};
+
+/* ---------------------------------------------------------
    WHOLESALE PRICING LIST (read-only reference list)
    Populated by test_oracle.py from the Wholesale/Trade 3 CTE query
    against Firebird — this endpoint just reads the synced Oracle table.
@@ -518,7 +594,52 @@ app.get('/api/wholesale/pricing', async (req, res) => {
        FROM WHOLESALE_PRICING wp
        ORDER BY wp.DEPARTMENT_NAME, wp.STOCK_NAME`
     ));
-    res.json({ items: lower(result.rows) });
+    const rows = lower(result.rows);
+
+    // ---- Apply the Whole Vegetables department override (see the map
+    // above) — matched on barcode only. ----
+    for (const r of rows) {
+      const bc = (r.barcode || '').toString().trim();
+      if (WHOLESALE_VEG_DEPT_BARCODES.has(bc)) {
+        r.department_name = WHOLESALE_VEG_DEPT_NAME;
+      }
+    }
+
+    // ---- Apply kit cost overrides (see the map above) — only for rows
+    // whose own SUPPCOST_NET came back 0 or null, and only for entries that
+    // have a packSize configured; a no-op for the rest until it's filled in. ----
+    const kitEntries = Object.entries(WHOLESALE_KIT_COST_OVERRIDES)
+      .filter(([, cfg]) => cfg.packSize !== null && cfg.packSize !== undefined);
+    if (kitEntries.length) {
+      const componentBarcodes = [...new Set(kitEntries.map(([, cfg]) => cfg.componentBarcode))];
+      const placeholders = componentBarcodes.map((_, i) => `:bc${i}`).join(', ');
+      const binds = {};
+      componentBarcodes.forEach((bc, i) => { binds[`bc${i}`] = bc; });
+      const costResult = await withConnection(conn => conn.execute(
+        `SELECT b.BARCODE AS BARCODE, MIN(ss.COST_NET) AS COST_NET
+         FROM VEBARCODES b
+         JOIN VESTOCK s ON s.STOCKID = b.STOCKID
+         JOIN SUPPLIER_STOCK ss ON ss.STOCKID = s.STOCKID
+         WHERE b.BARCODE IN (${placeholders})
+         GROUP BY b.BARCODE`,
+        binds
+      ));
+      const costByBarcode = new Map(
+        lower(costResult.rows).map(r => [(r.barcode || '').toString().trim(), r.cost_net])
+      );
+      const kitCostOverridesByBarcode = new Map(kitEntries);
+      for (const r of rows) {
+        const bc = (r.barcode || '').toString().trim();
+        const cfg = kitCostOverridesByBarcode.get(bc);
+        if (!cfg || cfg.packSize === null || cfg.packSize === undefined) continue;
+        if (r.suppcost_net !== null && r.suppcost_net !== undefined && r.suppcost_net !== 0) continue;
+        const componentCost = costByBarcode.get(cfg.componentBarcode);
+        if (componentCost === null || componentCost === undefined) continue;
+        r.suppcost_net = Number(componentCost) * cfg.packSize;
+      }
+    }
+
+    res.json({ items: rows });
   } catch (e) {
     console.error(e);
     res.status(500).json({ error: e.message });
