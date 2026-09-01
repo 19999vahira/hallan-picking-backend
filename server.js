@@ -13,6 +13,17 @@ try {
   console.warn('compression package not installed — responses will not be gzipped. Run: npm install compression');
   compression = null;
 }
+// nodemailer is optional the same way compression is above: if it isn't in
+// package.json yet, the server should still start (scheduled Wholesale
+// emails just won't send until it's installed) rather than crashing.
+// Run: npm install nodemailer
+let nodemailer;
+try {
+  nodemailer = require('nodemailer');
+} catch (e) {
+  console.warn('nodemailer package not installed — scheduled Wholesale emails will not be sent. Run: npm install nodemailer');
+  nodemailer = null;
+}
 const oracledb = require('oracledb');
 const fs = require('fs');
 const path = require('path');
@@ -181,6 +192,52 @@ function lower(rows) {
     for (const k in r) out[k.toLowerCase()] = r[k];
     return out;
   });
+}
+
+/* ---------------------------------------------------------
+   OUTBOUND EMAIL (used by the Wholesale Pricing schedule below to send
+   status updates once a scheduled CSV run finishes, since a scheduled
+   run has nobody watching the screen the way a manual "Download CSV"
+   click does).
+   Configure via environment variables — nothing is hardcoded:
+     SMTP_HOST, SMTP_PORT, SMTP_SECURE ('true'/'false'), SMTP_USER,
+     SMTP_PASS, MAIL_FROM (defaults to SMTP_USER if not set)
+   If these aren't set, or nodemailer isn't installed, sendMail() logs a
+   warning and resolves without throwing — a schedule still runs and
+   updates its own status/history in the app, it just can't email out
+   until SMTP is configured.
+   --------------------------------------------------------- */
+let mailTransporter = null;
+function getMailTransporter() {
+  if (!nodemailer) return null;
+  if (mailTransporter) return mailTransporter;
+  if (!process.env.SMTP_HOST || !process.env.SMTP_USER || !process.env.SMTP_PASS) return null;
+  mailTransporter = nodemailer.createTransport({
+    host: process.env.SMTP_HOST,
+    port: Number(process.env.SMTP_PORT || 587),
+    secure: process.env.SMTP_SECURE === 'true',
+    auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS }
+  });
+  return mailTransporter;
+}
+async function sendMail({ to, subject, text, html }) {
+  const transporter = getMailTransporter();
+  if (!transporter) {
+    console.warn('sendMail skipped (SMTP not configured or nodemailer missing):', subject, '->', to);
+    return { sent: false, reason: 'SMTP not configured' };
+  }
+  await transporter.sendMail({
+    from: process.env.MAIL_FROM || process.env.SMTP_USER,
+    to: Array.isArray(to) ? to.join(',') : to,
+    subject,
+    text,
+    html
+  });
+  return { sent: true };
+}
+function sleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
+function isValidEmail(email) {
+  return typeof email === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim());
 }
  
 /* ---------------------------------------------------------
@@ -422,110 +479,524 @@ app.get('/api/stock/info', async (req, res) => {
    against Firebird — this endpoint just reads the synced Oracle table.
    Requires the WHOLESALE_PRICING table — see the CREATE TABLE statement
    noted alongside this file.
+
+   PERFORMANCE (load-time fix): the query below used to run three
+   correlated subqueries (barcode, pack size, supplier name) PER ROW of
+   WHOLESALE_PRICING, each one independently re-scanning VESTOCK /
+   SUPPLIER_STOCK / SUPPLIERS from scratch with a non-sargable
+   UPPER(TRIM(...)) comparison. For a few hundred wholesale rows against
+   a multi-thousand-row VESTOCK table, that's effectively an N×M nested
+   loop three times over — the actual cause of the slow load, not
+   network/frontend rendering. Rewritten below to compute the
+   name-normalisation ONCE per VESTOCK row (name_norm CTE), aggregate
+   barcodes/suppliers ONCE with GROUP BY / ROW_NUMBER(), and then LEFT
+   JOIN those pre-computed sets onto WHOLESALE_PRICING a single time.
+   Same matching rules, same tie-breaks, same result set — just computed
+   as set-based joins instead of row-by-row subqueries, which lets
+   Oracle use a hash/merge join and a couple of full scans instead of
+   thousands of tiny lookups. If DBA access is available, these two
+   indexes make it faster still (optional, not required):
+     CREATE INDEX IDX_VESTOCK_NAME_NORM ON VESTOCK (UPPER(TRIM(NAME)));
+     CREATE INDEX IDX_SUPPLIER_STOCK_STOCKID ON SUPPLIER_STOCK (STOCKID);
+
+   Also cached in-memory for WHOLESALE_PRICING_CACHE_MS (see below) since
+   the underlying table only changes when test_oracle.py runs its sync —
+   not on every page open — so repeat opens of the list by different
+   staff don't each re-run the full query. Pass ?refresh=1 to bypass the
+   cache and force a fresh read straight after a sync.
    --------------------------------------------------------- */
+const WHOLESALE_PRICING_SQL = `
+  WITH name_norm AS (
+    SELECT STOCKID, UPPER(TRIM(NAME)) AS NKEY FROM VESTOCK
+  ),
+  barcode_pick AS (
+    SELECT nn.NKEY, MIN(b.BARCODE) AS BARCODE
+    FROM name_norm nn
+    JOIN VEBARCODES b ON b.STOCKID = nn.STOCKID
+    GROUP BY nn.NKEY
+  ),
+  supplier_ranked AS (
+    SELECT wp.STOCK_NAME AS SNAME, ss.PACKSIZE, sup.NAME AS SUPPLIER_NAME,
+           ROW_NUMBER() OVER (
+             PARTITION BY wp.STOCK_NAME
+             ORDER BY ABS(NVL(ss.COST_NET, 0) - NVL(wp.SUPPCOST_NET, 0)), ss.SUPPID
+           ) AS RN
+    FROM WHOLESALE_PRICING wp
+    JOIN name_norm nn ON nn.NKEY = UPPER(TRIM(wp.STOCK_NAME))
+    JOIN SUPPLIER_STOCK ss ON ss.STOCKID = nn.STOCKID
+    JOIN SUPPLIERS sup ON sup.SUPPID = ss.SUPPID
+  )
+  SELECT wp.STOCK_NAME, wp.SUPPCOST_NET,
+         CASE WHEN wp.VATID = 1 AND wp.PRICE_VAT = 0 THEN wp.PRICE_NET / 1.2 ELSE wp.PRICE_NET END AS PRICE_NET,
+         wp.PRICENAME, wp.DEPARTMENT_NAME, wp.VATID,
+         bp.BARCODE,
+         sr.PACKSIZE AS PACK_SIZE,
+         -- Kit items have no SUPPLIER_STOCK row of their own (see the
+         -- KITSUPPLIER CTE comment in test_oracle.py), so supplier_ranked
+         -- above misses for them. KIT_SUPPLIER_NAME is resolved on the
+         -- Firebird side from the kit's actual components — this COALESCE
+         -- is the only place that value gets used.
+         COALESCE(sr.SUPPLIER_NAME, wp.KIT_SUPPLIER_NAME) AS SUPPLIER_NAME
+  FROM WHOLESALE_PRICING wp
+  LEFT JOIN barcode_pick bp ON bp.NKEY = UPPER(TRIM(wp.STOCK_NAME))
+  LEFT JOIN supplier_ranked sr ON sr.SNAME = wp.STOCK_NAME AND sr.RN = 1
+  ORDER BY wp.DEPARTMENT_NAME, wp.STOCK_NAME`;
+
+const WHOLESALE_PRICING_CACHE_MS = 3 * 60 * 1000; // 3 minutes — plenty fresh vs. the sync's own schedule
+let wholesalePricingCache = { rows: null, at: 0 };
+
+async function fetchWholesalePricingRows(conn) {
+  const result = await conn.execute(WHOLESALE_PRICING_SQL);
+  return lower(result.rows);
+}
+// Shared by the GET endpoint below and the scheduled CSV runner, so both
+// paths always see the exact same cost/price data.
+async function getWholesalePricingRows(forceRefresh) {
+  const now = Date.now();
+  if (!forceRefresh && wholesalePricingCache.rows && (now - wholesalePricingCache.at) < WHOLESALE_PRICING_CACHE_MS) {
+    return wholesalePricingCache.rows;
+  }
+  const rows = await withConnection(conn => fetchWholesalePricingRows(conn));
+  wholesalePricingCache = { rows, at: now };
+  return rows;
+}
+
 app.get('/api/wholesale/pricing', async (req, res) => {
   try {
-    // WHOLESALE_PRICING has no STOCKID of its own (it's a flat synced snapshot),
-    // so barcodes are looked up by matching STOCK_NAME to VESTOCK.NAME. Plain
-    // "=" was coming back empty for everything — the two names likely differ
-    // in case and/or trailing padding (VESTOCK.NAME being a fixed-length CHAR
-    // column pads with spaces; the two systems may also differ in case), so
-    // this normalizes both sides with TRIM/UPPER before comparing.
-    //
-    // PRICE_NET in Vector's Trade 3 price is genuinely net for the vast
-    // majority of rows. The ÷1.2 "correction" this endpoint used to apply to
-    // every VATID = 1 row was wrong — it was based on a misreading of a
-    // handful of bad rows and ended up stripping 20% off every correctly-net
-    // VAT item's price. The actual, confirmed issue only affects rows where
-    // Vector's PRICE_VAT column shows 0 despite VATID = 1 (i.e. VAT was never
-    // calculated for that row) — on THOSE rows, and only those, PRICE_NET is
-    // actually VAT-inclusive and needs ÷1.2 to recover the true net price.
-    // Every other row (VATID = 1 with PRICE_VAT already populated, or
-    // VATID = 2 non-VAT items) is passed through untouched.
-    // PACK_SIZE and SUPPLIER_NAME are pulled the same way BARCODE already is —
-    // matched by name into VESTOCK, then into SUPPLIER_STOCK/SUPPLIERS — since
-    // WHOLESALE_PRICING itself only carries name/cost/price/department, not
-    // these. Used by the "Download CSV" Vector-import export below: it only
-    // ever changes Selling Price, so everything else in that file (cost,
-    // pack size, barcode, department, supplier) has to come from here rather
-    // than being left blank and wiping those fields in Vector on import.
-    //
-    // BARCODE: used to LISTAGG every barcode on the item into one
-    // comma-joined string. Fine for on-screen display, but the Download CSV
-    // export puts this straight into a single Barcode column that Vector's
-    // importer expects to hold exactly one value — a comma-joined cell made
-    // Vector reject the whole row. Fixed to take a single barcode
-    // (deterministically, lowest value first) instead of aggregating all of
-    // them.
-    //
-    // SUPPLIER_NAME / PACK_SIZE: a stock item can be linked to more than one
-    // supplier in SUPPLIER_STOCK (composite STOCKID+SUPPID key), and there's
-    // no "primary supplier" flag to prefer one. This used to be two
-    // SEPARATE, unordered "FETCH FIRST 1 ROW ONLY" subqueries — with no
-    // ORDER BY, Oracle can hand back any linked supplier's row, which is how
-    // an item like "10 X 10 White Bag" (should be HCC) was coming out with
-    // some other, unrelated supplier. Worse, because the two subqueries were
-    // independent, PACK_SIZE and SUPPLIER_NAME weren't even guaranteed to
-    // come from the same supplier's row. Fixed to a single subquery that
-    // picks the linked supplier whose SUPPLIER_STOCK.COST_NET is closest to
-    // this item's WHOLESALE_PRICING.SUPPCOST_NET (ties broken by SUPPID for
-    // determinism), and pulls both PACK_SIZE and SUPPLIER_NAME from that one
-    // matched row — so cost, pack size and supplier all agree with each
-    // other. Verify against Vector for items with multiple suppliers at
-    // genuinely identical cost, since a tie still falls back to lowest
-    // SUPPID.
-    //
-    // KIT ITEMS: kits have no SUPPLIER_STOCK row of their own (they're
-    // assembled from components, not bought from a supplier directly), so
-    // the subquery above always misses for them and SUPPLIER_NAME came back
-    // blank on the Download CSV — same underlying cause as the SUPPCOST_NET
-    // kit issue already fixed via KITCOST. Fixed the same way: WHOLESALE_PRICING
-    // now also carries KIT_SUPPLIER_NAME, resolved on the Firebird side
-    // (test_oracle.py's KITSUPPLIER CTE) from the kit's actual components —
-    // the supplier of whichever component contributes the most cost to the
-    // kit. SUPPLIER_NAME below is COALESCE'd against it, so non-kit items
-    // are untouched and kit items fall back to the component-derived name
-    // instead of NULL. PACK_SIZE has the same gap for kit items but isn't
-    // fixed here — flag if that also needs resolving.
-    const result = await withConnection(conn => conn.execute(
-      `SELECT wp.STOCK_NAME, wp.SUPPCOST_NET,
-              CASE WHEN wp.VATID = 1 AND wp.PRICE_VAT = 0 THEN wp.PRICE_NET / 1.2 ELSE wp.PRICE_NET END AS PRICE_NET,
-              wp.PRICENAME, wp.DEPARTMENT_NAME, wp.VATID,
-              (SELECT b.BARCODE
-               FROM VEBARCODES b JOIN VESTOCK s ON s.STOCKID = b.STOCKID
-               WHERE UPPER(TRIM(s.NAME)) = UPPER(TRIM(wp.STOCK_NAME))
-               ORDER BY b.BARCODE
-               FETCH FIRST 1 ROW ONLY) AS BARCODE,
-              (SELECT ss.PACKSIZE
-               FROM SUPPLIER_STOCK ss JOIN VESTOCK s2 ON s2.STOCKID = ss.STOCKID
-               WHERE UPPER(TRIM(s2.NAME)) = UPPER(TRIM(wp.STOCK_NAME))
-               ORDER BY ABS(NVL(ss.COST_NET, 0) - NVL(wp.SUPPCOST_NET, 0)), ss.SUPPID
-               FETCH FIRST 1 ROW ONLY) AS PACK_SIZE,
-              COALESCE(
-                (SELECT sup.NAME
-                 FROM SUPPLIER_STOCK ss JOIN VESTOCK s3 ON s3.STOCKID = ss.STOCKID
-                 JOIN SUPPLIERS sup ON sup.SUPPID = ss.SUPPID
-                 WHERE UPPER(TRIM(s3.NAME)) = UPPER(TRIM(wp.STOCK_NAME))
-                 ORDER BY ABS(NVL(ss.COST_NET, 0) - NVL(wp.SUPPCOST_NET, 0)), ss.SUPPID
-                 FETCH FIRST 1 ROW ONLY),
-                -- Kit items have no SUPPLIER_STOCK row of their own (see the
-                -- KITSUPPLIER CTE comment in test_oracle.py), so the lookup
-                -- above misses for them. KIT_SUPPLIER_NAME is resolved on
-                -- the Firebird side from the kit's actual components — this
-                -- COALESCE is the only place that value gets used.
-                wp.KIT_SUPPLIER_NAME
-              ) AS SUPPLIER_NAME
-       FROM WHOLESALE_PRICING wp
-       ORDER BY wp.DEPARTMENT_NAME, wp.STOCK_NAME`
-    ));
-    const rows = lower(result.rows);
-
+    const forceRefresh = req.query.refresh === '1';
+    const rows = await getWholesalePricingRows(forceRefresh);
     res.json({ items: rows });
   } catch (e) {
     console.error(e);
     res.status(500).json({ error: e.message });
   }
 });
+
+/* ---------------------------------------------------------
+   WHOLESALE SELLING PRICE LOCK ("Block" / "Release")
+   Lets staff lock in the selling prices they've manually typed on the
+   Wholesale Pricing List so a fresh Firebird sync (new cost/list price
+   from test_oracle.py) doesn't silently overwrite them on next page
+   load. Supplier Cost always reflects the latest sync regardless —
+   only the Selling Price / Margin the frontend seeds into each row is
+   affected by this.
+     - "Block": snapshots whatever is currently on screen into
+       WHOLESALE_PRICE_LOCK and flips WHOLESALE_PRICES_BLOCKED on in
+       APP_SETTINGS. While blocked, every further edit a person makes to
+       a row's price/margin is also saved here immediately (see
+       /price-lock/update), so it survives the next refresh too.
+     - "Release": clears every locked row and flips the flag back off,
+       so the list goes back to always showing the freshly-synced
+       default price on load (today's behaviour).
+   Requires:
+     CREATE TABLE WHOLESALE_PRICE_LOCK (
+       STOCK_NAME     VARCHAR2(500) PRIMARY KEY,
+       LOCKED_PRICE   NUMBER,
+       LOCKED_MARGIN  NUMBER,
+       LOCKED_AT      TIMESTAMP DEFAULT SYSTIMESTAMP
+     );
+   Reuses the existing APP_SETTINGS table (see the Wholesale Pricing
+   Password section above) for the WHOLESALE_PRICES_BLOCKED flag — no
+   extra table needed for that part.
+   --------------------------------------------------------- */
+async function getWholesaleBlockedFlag(conn) {
+  const v = await getStoredSetting(conn, 'WHOLESALE_PRICES_BLOCKED');
+  return v === '1';
+}
+async function setWholesaleBlockedFlag(conn, blocked) {
+  await conn.execute(
+    `MERGE INTO APP_SETTINGS s
+     USING (SELECT 'WHOLESALE_PRICES_BLOCKED' AS k, :v AS v FROM dual) d
+     ON (s.SETTING_KEY = d.k)
+     WHEN MATCHED THEN UPDATE SET s.SETTING_VALUE = d.v
+     WHEN NOT MATCHED THEN INSERT (SETTING_KEY, SETTING_VALUE) VALUES (d.k, d.v)`,
+    { v: blocked ? '1' : '0' }
+  );
+}
+async function getWholesalePriceLocks(conn) {
+  const result = await conn.execute(`SELECT STOCK_NAME, LOCKED_PRICE, LOCKED_MARGIN FROM WHOLESALE_PRICE_LOCK`);
+  const map = {};
+  for (const r of lower(result.rows)) {
+    map[r.stock_name] = { price: r.locked_price, margin: r.locked_margin };
+  }
+  return map;
+}
+async function upsertWholesalePriceLock(conn, stockName, price, margin) {
+  await conn.execute(
+    `MERGE INTO WHOLESALE_PRICE_LOCK t
+     USING (SELECT :name AS n FROM dual) d
+     ON (t.STOCK_NAME = d.n)
+     WHEN MATCHED THEN UPDATE SET t.LOCKED_PRICE = :price, t.LOCKED_MARGIN = :margin, t.LOCKED_AT = SYSTIMESTAMP
+     WHEN NOT MATCHED THEN INSERT (STOCK_NAME, LOCKED_PRICE, LOCKED_MARGIN) VALUES (:name, :price, :margin)`,
+    { name: stockName, price: price === null || price === undefined || price === '' ? null : Number(price),
+      margin: margin === null || margin === undefined || margin === '' ? null : Number(margin) }
+  );
+}
+
+// ---- Current lock state: whether blocked, and every locked price/margin. ----
+app.get('/api/wholesale/price-lock', async (req, res) => {
+  try {
+    const data = await withConnection(async conn => {
+      const blocked = await getWholesaleBlockedFlag(conn);
+      const prices = await getWholesalePriceLocks(conn);
+      return { blocked, prices };
+    });
+    res.json(data);
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+// ---- "Block" button: snapshot whatever's currently on screen and turn locking on. ----
+app.post('/api/wholesale/price-lock/block', async (req, res) => {
+  const { prices } = req.body || {};
+  try {
+    await withConnection(async conn => {
+      if (Array.isArray(prices)) {
+        for (const p of prices) {
+          if (!p || !p.stock_name) continue;
+          await upsertWholesalePriceLock(conn, p.stock_name, p.price, p.margin);
+        }
+      }
+      await setWholesaleBlockedFlag(conn, true);
+      await conn.commit();
+    });
+    res.json({ ok: true, blocked: true });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+// ---- Saves one row's edit while blocked, so it survives the next refresh
+//      without waiting for the person to click Block again. ----
+app.post('/api/wholesale/price-lock/update', async (req, res) => {
+  const { stock_name, price, margin } = req.body || {};
+  if (!stock_name) return res.status(400).json({ error: 'stock_name is required' });
+  try {
+    await withConnection(async conn => {
+      await upsertWholesalePriceLock(conn, stock_name, price, margin);
+      await conn.commit();
+    });
+    res.json({ ok: true });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+// ---- "Release" button: clear every lock and turn locking off. ----
+app.post('/api/wholesale/price-lock/release', async (req, res) => {
+  try {
+    await withConnection(async conn => {
+      await conn.execute(`DELETE FROM WHOLESALE_PRICE_LOCK`);
+      await setWholesaleBlockedFlag(conn, false);
+      await conn.commit();
+    });
+    res.json({ ok: true, blocked: false });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+/* ---------------------------------------------------------
+   WHOLESALE PRICING — SCHEDULED CSV DOWNLOAD + EMAIL NOTIFICATIONS
+   Lets "Download CSV" / "Test Download CSV" be scheduled for a future
+   date/time (once, daily, or weekly) instead of only ever running from a
+   click. Since nobody's looking at the screen when a schedule fires, the
+   result (queued / picked up by the till / imported / failed) is emailed
+   instead of shown in the on-screen import-status modal.
+
+   Saved email addresses (WHOLESALE_NOTIFY_EMAILS) persist so staff pick
+   from a list instead of retyping addresses every time; they stay until
+   someone deletes them.
+
+   Requires two tables:
+     CREATE TABLE WHOLESALE_NOTIFY_EMAILS (
+       EMAIL       VARCHAR2(255) PRIMARY KEY,
+       CREATED_AT  TIMESTAMP DEFAULT SYSTIMESTAMP
+     );
+     CREATE TABLE WHOLESALE_SCHEDULES (
+       SCHEDULE_ID   NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+       RUN_AT        TIMESTAMP NOT NULL,
+       RECURRENCE    VARCHAR2(20) DEFAULT 'ONCE' NOT NULL, -- ONCE | DAILY | WEEKLY
+       TEST_ONLY     NUMBER(1) DEFAULT 0 NOT NULL,
+       EMAILS        VARCHAR2(1000) NOT NULL,               -- comma-separated
+       STATUS        VARCHAR2(20) DEFAULT 'PENDING' NOT NULL, -- PENDING|RUNNING|DONE|FAILED|CANCELLED
+       LAST_RUN_AT   TIMESTAMP,
+       LAST_RESULT   VARCHAR2(4000),
+       CREATED_AT    TIMESTAMP DEFAULT SYSTIMESTAMP
+     );
+   --------------------------------------------------------- */
+
+// ---- Saved email list ----
+app.get('/api/wholesale/schedule/emails', async (req, res) => {
+  try {
+    const rows = await withConnection(async conn => {
+      const result = await conn.execute(`SELECT EMAIL FROM WHOLESALE_NOTIFY_EMAILS ORDER BY EMAIL`);
+      return lower(result.rows).map(r => r.email);
+    });
+    res.json({ emails: rows });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+app.post('/api/wholesale/schedule/emails', async (req, res) => {
+  const email = String((req.body || {}).email || '').trim().toLowerCase();
+  if (!isValidEmail(email)) return res.status(400).json({ error: 'A valid email address is required' });
+  try {
+    await withConnection(async conn => {
+      await conn.execute(
+        `MERGE INTO WHOLESALE_NOTIFY_EMAILS t
+         USING (SELECT :email AS e FROM dual) d
+         ON (t.EMAIL = d.e)
+         WHEN NOT MATCHED THEN INSERT (EMAIL) VALUES (:email)`,
+        { email },
+        { autoCommit: true }
+      );
+    });
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+app.delete('/api/wholesale/schedule/emails/:email', async (req, res) => {
+  // req.params.email is already URL-decoded by Express's router.
+  const email = String(req.params.email).trim().toLowerCase();
+  try {
+    await withConnection(async conn => {
+      await conn.execute(`DELETE FROM WHOLESALE_NOTIFY_EMAILS WHERE EMAIL = :email`, { email }, { autoCommit: true });
+    });
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Schedules: list / create / cancel ----
+app.get('/api/wholesale/schedule', async (req, res) => {
+  try {
+    const rows = await withConnection(async conn => {
+      const result = await conn.execute(
+        `SELECT SCHEDULE_ID, RUN_AT, RECURRENCE, TEST_ONLY, EMAILS, STATUS, LAST_RUN_AT, LAST_RESULT, CREATED_AT
+         FROM WHOLESALE_SCHEDULES ORDER BY RUN_AT DESC`
+      );
+      return lower(result.rows);
+    });
+    res.json({ schedules: rows });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+app.post('/api/wholesale/schedule', async (req, res) => {
+  try {
+    const { run_at, recurrence, test_only, emails } = req.body || {};
+    const runAtDate = new Date(run_at);
+    if (!run_at || isNaN(runAtDate.getTime())) {
+      return res.status(400).json({ error: 'A valid run_at date/time is required' });
+    }
+    const rec = ['ONCE', 'DAILY', 'WEEKLY'].includes(String(recurrence || '').toUpperCase())
+      ? String(recurrence).toUpperCase() : 'ONCE';
+    const emailList = (Array.isArray(emails) ? emails : []).map(e => String(e).trim().toLowerCase()).filter(isValidEmail);
+    if (emailList.length === 0) {
+      return res.status(400).json({ error: 'At least one valid recipient email is required' });
+    }
+    const scheduleId = await withConnection(async conn => {
+      const result = await conn.execute(
+        `INSERT INTO WHOLESALE_SCHEDULES (RUN_AT, RECURRENCE, TEST_ONLY, EMAILS)
+         VALUES (:runAt, :recurrence, :testOnly, :emails)
+         RETURNING SCHEDULE_ID INTO :scheduleId`,
+        {
+          runAt: runAtDate,
+          recurrence: rec,
+          testOnly: test_only ? 1 : 0,
+          emails: emailList.join(','),
+          scheduleId: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT }
+        },
+        { autoCommit: true }
+      );
+      return result.outBinds.scheduleId[0];
+    });
+    res.json({ ok: true, schedule_id: scheduleId });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+app.delete('/api/wholesale/schedule/:id', async (req, res) => {
+  const id = Number(req.params.id);
+  if (!id) return res.status(400).json({ error: 'valid schedule id is required' });
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `UPDATE WHOLESALE_SCHEDULES SET STATUS = 'CANCELLED' WHERE SCHEDULE_ID = :id AND STATUS = 'PENDING'`,
+      { id },
+      { autoCommit: true }
+    ));
+    if (result.rowsAffected === 0) {
+      return res.status(400).json({ error: 'Only a pending, not-yet-run schedule can be cancelled' });
+    }
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+/* ---- Server-side reproduction of the on-screen "Download CSV" export
+   logic (see downloadWholesaleCSV / wholesaleExportRows / wholesaleCsvSellingPrice
+   in the frontend), so a scheduled run produces byte-for-byte the same
+   kind of file a manual click would — including respecting any Blocked
+   selling prices from WHOLESALE_PRICE_LOCK. Only difference: a scheduled
+   run always covers every row (a manual click's "Test" mode only takes
+   whatever's first in the currently-searched/filtered table on someone's
+   screen, which doesn't apply here). ---- */
+function wholesaleIncVatPriceServer(netPrice, isVat) {
+  const STANDARD_VAT_RATE = 0.20;
+  return isVat ? netPrice * (1 + STANDARD_VAT_RATE) : netPrice;
+}
+function csvEscapeField(v) {
+  return '"' + String(v === undefined || v === null ? '' : v).replace(/"/g, '""') + '"';
+}
+function buildWholesaleCsvText(pricingRows, locks, testOnly) {
+  const headers = ['Description as per Vector', 'Qty per Box', 'Cost / Unit', 'Selling Price', 'Barcode', 'Department', 'Supplier'];
+  const dataRows = pricingRows.map(r => {
+    const lock = locks[r.stock_name];
+    // Default (unlocked) selling price is the freshly-synced Trade 3 net
+    // price, exactly like a row nobody has touched on screen yet. A locked
+    // row uses whatever selling price was blocked/last saved for it.
+    const netPrice = lock && lock.price !== null && lock.price !== undefined
+      ? Number(lock.price)
+      : (r.price_net === null || r.price_net === undefined ? null : Number(r.price_net));
+    const isVat = r.vatid === 1;
+    return {
+      'Description as per Vector': r.stock_name,
+      'Qty per Box': r.pack_size === null || r.pack_size === undefined ? '' : r.pack_size,
+      'Cost / Unit': r.suppcost_net === null || r.suppcost_net === undefined ? '' : Number(r.suppcost_net).toFixed(2),
+      'Selling Price': netPrice === null ? '' : wholesaleIncVatPriceServer(netPrice, isVat).toFixed(2),
+      'Barcode': r.barcode || '',
+      'Department': r.department_name || '',
+      'Supplier': r.supplier_name || ''
+    };
+  });
+  const rows = testOnly ? dataRows.slice(0, 1) : dataRows;
+  const csvLines = [headers.join(',')].concat(rows.map(row => headers.map(h => csvEscapeField(row[h])).join(',')));
+  return { headers, rows, csvText: csvLines.join('\n') };
+}
+
+// ---- Background runner: checks every WHOLESALE_SCHEDULE_POLL_MS for due
+//      schedules, queues the CSV the same way a manual click does, waits
+//      for the till to process it, then emails the outcome. ----
+const WHOLESALE_SCHEDULE_POLL_MS = 60 * 1000;       // how often to check for due schedules
+const WHOLESALE_IMPORT_POLL_MS = 15 * 1000;         // how often to check the till's progress on a queued file
+const WHOLESALE_IMPORT_TIMEOUT_MS = 15 * 60 * 1000; // give up waiting after this long (till may be offline)
+
+function nextRecurrenceRunAt(fromDate, recurrence) {
+  const next = new Date(fromDate);
+  const stepMs = recurrence === 'WEEKLY' ? 7 * 24 * 60 * 60 * 1000 : 24 * 60 * 60 * 1000;
+  // Keep stepping forward until it's back in the future — avoids a burst
+  // of catch-up runs if the server was offline when one or more
+  // occurrences were due.
+  while (next.getTime() <= Date.now()) next.setTime(next.getTime() + stepMs);
+  return next;
+}
+
+async function runOneWholesaleSchedule(schedule) {
+  const emails = (schedule.emails || '').split(',').map(e => e.trim()).filter(Boolean);
+  const testOnly = !!schedule.test_only;
+  let finalStatus = 'DONE';
+  let resultMessage = '';
+  try {
+    const pricingRows = await getWholesalePricingRows(true); // always fresh for a scheduled run
+    const locks = await withConnection(conn => getWholesalePriceLocks(conn));
+    const { rows, csvText } = buildWholesaleCsvText(pricingRows, locks, testOnly);
+    if (rows.length === 0) {
+      finalStatus = 'FAILED';
+      resultMessage = 'Nothing to export — the Wholesale Pricing List was empty at run time.';
+    } else {
+      const fileName = testOnly ? 'wholesale-price-update-test.csv' : 'wholesale-price-update.csv';
+      const queueId = await withConnection(conn => queueVectorImport(conn, { file_name: fileName, csv_content: csvText, type: 'WHOLESALE' }));
+
+      // Wait for the till's poller + vector_price_import.ps1 to pick it up
+      // and finish, same states the on-screen status modal watches for.
+      const startedAt = Date.now();
+      let last = { status: 'QUEUED', status_message: '', error_message: '' };
+      while (Date.now() - startedAt < WHOLESALE_IMPORT_TIMEOUT_MS) {
+        await sleep(WHOLESALE_IMPORT_POLL_MS);
+        const row = await withConnection(async conn => {
+          const result = await conn.execute(
+            `SELECT STATUS, STATUS_MESSAGE, ERROR_MESSAGE FROM VECTOR_IMPORT_QUEUE WHERE QUEUE_ID = :id`,
+            { id: queueId }
+          );
+          return result.rows.length ? lower(result.rows)[0] : null;
+        });
+        if (!row) break;
+        last = row;
+        if (row.status === 'COMPLETED' || row.status === 'FAILED') break;
+      }
+      if (last.status === 'COMPLETED') {
+        finalStatus = 'DONE';
+        resultMessage = `Queued ${rows.length} row(s) as ${fileName} and Vector confirmed the import completed. ` + (last.status_message || '');
+      } else if (last.status === 'FAILED') {
+        finalStatus = 'FAILED';
+        resultMessage = `Vector import failed: ${last.error_message || last.status_message || 'no further detail given'}`;
+      } else {
+        finalStatus = 'FAILED';
+        resultMessage = `Queued ${rows.length} row(s) as ${fileName}, but the till had not picked it up/finished within ${Math.round(WHOLESALE_IMPORT_TIMEOUT_MS / 60000)} minutes (last status: ${last.status}). Check that the till's poller and vector_price_import.ps1 are running.`;
+      }
+    }
+  } catch (e) {
+    console.error('Scheduled wholesale export failed', e);
+    finalStatus = 'FAILED';
+    resultMessage = 'Unexpected error: ' + e.message;
+  }
+
+  if (emails.length) {
+    const subject = `Wholesale ${testOnly ? 'Test ' : ''}Price Update — ${finalStatus === 'DONE' ? 'Completed' : 'Failed'}`;
+    const bodyText = `Scheduled Wholesale Pricing List ${testOnly ? 'test ' : ''}CSV run: ${finalStatus}\n\n${resultMessage}\n\nRun at: ${new Date().toLocaleString('en-GB', { timeZone: 'Europe/London' })} (UK time)`;
+    try {
+      await sendMail({ to: emails, subject, text: bodyText, html: `<p>${bodyText.replace(/\n/g, '<br>')}</p>` });
+    } catch (e) {
+      console.error('Could not send wholesale schedule result email', e);
+    }
+  }
+
+  await withConnection(async conn => {
+    if (schedule.recurrence === 'ONCE') {
+      await conn.execute(
+        `UPDATE WHOLESALE_SCHEDULES SET STATUS = :status, LAST_RUN_AT = SYSTIMESTAMP, LAST_RESULT = :result WHERE SCHEDULE_ID = :id`,
+        { status: finalStatus, result: resultMessage.slice(0, 4000), id: schedule.schedule_id },
+        { autoCommit: true }
+      );
+    } else {
+      const nextRun = nextRecurrenceRunAt(schedule.run_at, schedule.recurrence);
+      await conn.execute(
+        `UPDATE WHOLESALE_SCHEDULES SET STATUS = 'PENDING', RUN_AT = :nextRun, LAST_RUN_AT = SYSTIMESTAMP, LAST_RESULT = :result WHERE SCHEDULE_ID = :id`,
+        { nextRun, result: resultMessage.slice(0, 4000), id: schedule.schedule_id },
+        { autoCommit: true }
+      );
+    }
+  });
+}
+
+let wholesaleSchedulerRunning = false;
+async function pollWholesaleSchedules() {
+  if (wholesaleSchedulerRunning) return; // don't overlap if a previous tick is still mid-run
+  wholesaleSchedulerRunning = true;
+  try {
+    const due = await withConnection(async conn => {
+      const result = await conn.execute(
+        `SELECT SCHEDULE_ID, RUN_AT, RECURRENCE, TEST_ONLY, EMAILS
+         FROM WHOLESALE_SCHEDULES WHERE STATUS = 'PENDING' AND RUN_AT <= SYSTIMESTAMP`
+      );
+      return lower(result.rows);
+    });
+    for (const schedule of due) {
+      // Atomically claim it (guards against a second overlapping tick / instance
+      // picking up the same row) before doing the slow queue-and-wait work.
+      const claimed = await withConnection(async conn => {
+        const result = await conn.execute(
+          `UPDATE WHOLESALE_SCHEDULES SET STATUS = 'RUNNING' WHERE SCHEDULE_ID = :id AND STATUS = 'PENDING'`,
+          { id: schedule.schedule_id },
+          { autoCommit: true }
+        );
+        return result.rowsAffected === 1;
+      });
+      if (!claimed) continue;
+      await runOneWholesaleSchedule(schedule);
+    }
+  } catch (e) {
+    console.error('Wholesale schedule poll failed', e);
+  } finally {
+    wholesaleSchedulerRunning = false;
+  }
+}
+// Started from the initPool().then(...) block at the bottom of this file,
+// once the connection pool actually exists — see STARTUP.
 
 /* ---------------------------------------------------------
    WHOLESALE PRICING PASSWORD
@@ -1891,6 +2362,27 @@ app.delete('/api/goods-in/sessions/:id', async (req, res) => {
 // person who clicked "Retail CSV" / "Quantity CSV" can see it happen instead
 // of just staring at a downloaded file with no idea whether the till has
 // even noticed it yet.
+// Extracted so the Wholesale Pricing schedule runner (see further down)
+// can queue a CSV the exact same way a manual "Download CSV" click does,
+// without duplicating the insert. Behaviour is unchanged for the existing
+// caller below.
+async function queueVectorImport(conn, { file_name, csv_content, type, supplier_name }) {
+  const importType = (type || 'RETAIL').toUpperCase();
+  const result = await conn.execute(
+    `INSERT INTO VECTOR_IMPORT_QUEUE (FILE_NAME, CSV_CONTENT, IMPORT_TYPE, SUPPLIER_NAME)
+     VALUES (:fileName, :csvContent, :importType, :supplierName)
+     RETURNING QUEUE_ID INTO :queueId`,
+    {
+      fileName: file_name,
+      csvContent: { val: csv_content, type: oracledb.CLOB },
+      importType,
+      supplierName: supplier_name || null,
+      queueId: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT }
+    },
+    { autoCommit: true }
+  );
+  return result.outBinds.queueId[0];
+}
 app.post('/api/vector-import/queue', async (req, res) => {
   try {
     const { file_name, csv_content, type, supplier_name } = req.body;
@@ -1899,22 +2391,7 @@ app.post('/api/vector-import/queue', async (req, res) => {
     if (importType === 'RECEIPT' && !supplier_name) {
       return res.status(400).json({ error: 'supplier_name is required for RECEIPT imports' });
     }
-    const queueId = await withConnection(async conn => {
-      const result = await conn.execute(
-        `INSERT INTO VECTOR_IMPORT_QUEUE (FILE_NAME, CSV_CONTENT, IMPORT_TYPE, SUPPLIER_NAME)
-         VALUES (:fileName, :csvContent, :importType, :supplierName)
-         RETURNING QUEUE_ID INTO :queueId`,
-        {
-          fileName: file_name,
-          csvContent: { val: csv_content, type: oracledb.CLOB },
-          importType,
-          supplierName: supplier_name || null,
-          queueId: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT }
-        },
-        { autoCommit: true }
-      );
-      return result.outBinds.queueId[0];
-    });
+    const queueId = await withConnection(conn => queueVectorImport(conn, { file_name, csv_content, type, supplier_name }));
     res.json({ ok: true, queue_id: queueId });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
@@ -4513,6 +4990,9 @@ app.post('/api/whatsapp/send', async (req, res) => {
 initPool()
   .then(() => {
     app.listen(PORT, () => console.log('Hallan picking backend listening on port ' + PORT));
+    // Wholesale Pricing schedule runner — only starts once the pool exists,
+    // so it never fires against an undefined pool during startup.
+    setInterval(pollWholesaleSchedules, WHOLESALE_SCHEDULE_POLL_MS);
   })
   .catch(err => {
     console.error('Failed to create Oracle pool:', err);
