@@ -89,6 +89,10 @@ function requireLocalSyncSecret(req, res, next) {
 process.env.TZ = 'Europe/London';
 
 const app = express();
+// Render sits in front of this app as a reverse proxy, so without this,
+// req.ip always resolves to Render's internal proxy address instead of the
+// real visitor's IP — which would silently break the IP allowlist below.
+app.set('trust proxy', 1);
 app.use(cors());
 // Gzip every response — index.html alone is 200KB+ of inline JS, and every
 // JSON list (stock search, print data, HR records...) benefits. This is a
@@ -290,6 +294,341 @@ function scoreMatch(query, name) {
  
  
  
+/* ===========================================================
+   PORTAL LOGIN + IP ALLOWLIST + PER-SECTION PERMISSIONS
+
+   Replaces the old single shared "site password" (checked only in the
+   browser, in index.html) with real per-person passcodes issued by an
+   admin, checked here on the server, plus an IP allowlist (also
+   server-side — a leaked passcode alone is no longer enough) and
+   per-section (module) access so a given staff passcode can be limited
+   to just the sections an admin ticks for them.
+
+   Requires two new Oracle tables — run this once (e.g. via DBeaver):
+
+     CREATE TABLE PORTAL_USERS (
+       USER_ID        NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+       NAME           VARCHAR2(100) NOT NULL,
+       PASSCODE_HASH  VARCHAR2(200) NOT NULL,
+       ROLE           VARCHAR2(20) DEFAULT 'staff' NOT NULL, -- 'admin' or 'staff'
+       MODULES        VARCHAR2(500),                          -- comma-separated module keys; ignored for admin (admin = everything)
+       ACTIVE         NUMBER(1) DEFAULT 1 NOT NULL,
+       CREATED_AT     TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+     );
+
+     CREATE TABLE PORTAL_ALLOWED_IPS (
+       IP_ID       NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+       IP_ADDRESS  VARCHAR2(45) NOT NULL,
+       LABEL       VARCHAR2(100),
+       ADDED_BY    VARCHAR2(100),
+       CREATED_AT  TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+     );
+
+   Create your own first admin row once these tables exist, e.g.:
+
+     -- passcode here is a PLACEHOLDER — you must replace :hash with a real
+     -- bcrypt hash (10 rounds) of your chosen passcode; easiest is to run
+     -- `node -e "console.log(require('bcryptjs').hashSync('YOUR-PASSCODE',10))"`
+     -- locally and paste the output in below.
+     INSERT INTO PORTAL_USERS (NAME, PASSCODE_HASH, ROLE, MODULES, ACTIVE)
+     VALUES ('Shyamanth', '<paste bcrypt hash here>', 'admin', NULL, 1);
+     COMMIT;
+   =========================================================== */
+
+// The sections shown as tiles on the home screen. 'key' is what gets stored
+// in PORTAL_USERS.MODULES and checked against on every API call; 'label' is
+// only used to render checkboxes in Manage Users. Warehouse List, Retail
+// List and Making List share one 'picking' key below because they share
+// the same underlying /api/retail/* endpoints server-side — ticking
+// "Picking Lists" grants all three together.
+const PORTAL_MODULES = [
+  { key: 'picking',       label: 'Picking Lists (Warehouse / Retail / Making)' },
+  { key: 'wholesale',     label: 'Wholesale Pricing' },
+  { key: 'location',      label: 'Location Management' },
+  { key: 'replenishment', label: 'Shelf Replenishment' },
+  { key: 'stockinfo',     label: 'Stock Info' },
+  { key: 'supplier',      label: 'Supplier Orders' },
+  { key: 'invoices',      label: 'Invoices' },
+  { key: 'restaurant',    label: 'Restaurant Orders' },
+  { key: 'whatsapp',      label: 'WhatsApp Broadcast' }
+];
+
+// IPv4-mapped IPv6 addresses (::ffff:203.0.113.4) show up when Node's under
+// certain proxy configs — strip the prefix so what's stored/compared/shown
+// to the admin is the plain IPv4 form they'd expect from "what's my IP".
+function getClientIp(req) {
+  return String(req.ip || '').replace(/^::ffff:/, '');
+}
+
+// Which route this request belongs to, for the per-section permission
+// check. Returns null for routes that aren't tied to a specific home-screen
+// section (e.g. the /api/portal/* self-service endpoints) — those are only
+// gated by login, not by module.
+function resolvePortalModule(req) {
+  const p = req.path;
+  if (p.startsWith('/api/wholesale/')) return 'wholesale';
+  if (p.startsWith('/api/location/')) return p.includes('/replenishment') ? 'replenishment' : 'location';
+  if (p.startsWith('/api/stock/') || p.startsWith('/api/stock-images/')) return 'stockinfo';
+  if (p.startsWith('/api/suppliers/') || p.startsWith('/api/supplier-orders/')) return 'supplier';
+  if (p.startsWith('/api/invoices/')) return 'invoices';
+  if (p.startsWith('/api/restaurant/')) return 'restaurant';
+  if (p.startsWith('/api/whatsapp/')) return 'whatsapp';
+  if (p.startsWith('/api/retail/') || p.startsWith('/api/categories') || p.startsWith('/api/items')
+    || p.startsWith('/api/goods-in/') || p.startsWith('/api/departments/margins')
+    || p.startsWith('/api/vector-import/')) return 'picking';
+  return null;
+}
+
+// Routes that must stay completely outside the new login+IP gate:
+//  - /health: Render's own uptime check, must always respond
+//  - /api/portal/login: you can't require login to reach the login endpoint
+//  - /api/staff/*, /api/management/*: separate existing login systems (HR
+//    portal, management checklist) — untouched by this change
+//  - the few endpoints already called by unattended scripts on shop/till
+//    PCs (the XML order puller, the Vector import poller) rather than by
+//    a browser — they carry no staff login token and can't be made to
+function isPortalFullyExempt(req) {
+  if (req.path === '/health') return true;
+  if (req.path === '/api/portal/login') return true;
+  if (req.path.startsWith('/api/staff/')) return true;
+  if (req.path.startsWith('/api/management/')) return true;
+  if (req.path === '/api/restaurant/orders/pending-xml') return true;
+  if (/^\/api\/restaurant\/orders\/[^/]+\/mark-exported$/.test(req.path)) return true;
+  if (req.path === '/api/vector-import/next') return true;
+  if (req.method === 'POST' && /^\/api\/vector-import\/[^/]+\/status$/.test(req.path)) return true;
+  // Fired via navigator.sendBeacon() when a tab backgrounds/closes, to save
+  // the last few seconds of active time — the Beacon API cannot attach an
+  // Authorization header at all, so this one endpoint has to stay open.
+  // It only ever writes a small elapsed-seconds number, never reads data.
+  if (req.method === 'POST' && /^\/api\/retail\/lists\/[^/]+\/track-time$/.test(req.path)) return true;
+  return false;
+}
+// The portal's own self-service endpoints (see who am I, see my IP, and —
+// admin only — manage the allowlist/users). These require a valid login
+// but deliberately skip the IP-allowlist and module checks below them,
+// otherwise an admin logging in from a brand-new network could never
+// reach the "add my IP" screen to fix that.
+function isPortalSelfServiceRoute(req) {
+  return req.path.startsWith('/api/portal/') && req.path !== '/api/portal/login';
+}
+
+function portalAuthMiddleware(req, res, next) {
+  const header = req.headers.authorization || '';
+  const token = header.startsWith('Bearer ') ? header.slice(7) : null;
+  if (!token) return res.status(401).json({ error: 'Not signed in', portalAuthRequired: true });
+  try {
+    const payload = jwt.verify(token, JWT_SECRET);
+    if (payload.type !== 'portal') throw new Error('wrong token type');
+    req.portalUser = payload;
+    next();
+  } catch (e) {
+    return res.status(401).json({ error: 'Session expired — please sign in again', portalAuthRequired: true });
+  }
+}
+
+async function isIpAllowed(ip) {
+  const result = await withConnection(conn => conn.execute(
+    `SELECT 1 FROM PORTAL_ALLOWED_IPS WHERE IP_ADDRESS = :ip`, { ip }
+  ));
+  return result.rows.length > 0;
+}
+
+async function portalIpGate(req, res, next) {
+  try {
+    const ip = getClientIp(req);
+    const allowed = await isIpAllowed(ip);
+    if (allowed) return next();
+    if (req.portalUser && req.portalUser.role === 'admin') {
+      // Admins get told their IP so the frontend can offer "add this
+      // network" instead of just a dead end.
+      return res.status(403).json({ error: 'This network is not on the allowed list yet.', ipNotAllowed: true, yourIp: ip });
+    }
+    return res.status(403).json({ error: 'This portal cannot be used from this network. Ask an admin to add it.', ipNotAllowed: true });
+  } catch (e) {
+    console.error('portalIpGate error', e);
+    return res.status(500).json({ error: 'Could not verify network access' });
+  }
+}
+
+function portalModuleGate(req, res, next) {
+  const mod = resolvePortalModule(req);
+  if (!mod) return next(); // not tied to a specific section
+  if (req.portalUser.role === 'admin') return next();
+  const modules = req.portalUser.modules || [];
+  if (modules.includes(mod)) return next();
+  return res.status(403).json({ error: 'You do not have access to this section.' });
+}
+
+function requirePortalAdmin(req, res, next) {
+  if (!req.portalUser || req.portalUser.role !== 'admin') {
+    return res.status(403).json({ error: 'Admin access required' });
+  }
+  next();
+}
+
+// Applied to every /api/* request, in order: logged in? -> on an allowed
+// network (unless self-service or admin fixing that right now)? -> allowed
+// to see this section (unless self-service)?
+app.use((req, res, next) => {
+  if (!req.path.startsWith('/api/') || isPortalFullyExempt(req)) return next();
+  return portalAuthMiddleware(req, res, next);
+});
+app.use((req, res, next) => {
+  if (!req.path.startsWith('/api/') || isPortalFullyExempt(req) || isPortalSelfServiceRoute(req)) return next();
+  return portalIpGate(req, res, next);
+});
+app.use((req, res, next) => {
+  if (!req.path.startsWith('/api/') || isPortalFullyExempt(req) || isPortalSelfServiceRoute(req)) return next();
+  return portalModuleGate(req, res, next);
+});
+
+// ---- Login: { passcode } -> JWT. No username — the passcode alone
+// identifies the person (same pattern already used for restaurant
+// customers below), which is what lets you hand out one short code per
+// person instead of a username+password pair. ----
+app.post('/api/portal/login', async (req, res) => {
+  const { passcode } = req.body || {};
+  const entered = String(passcode || '').trim();
+  if (!entered) return res.status(400).json({ error: 'Enter your passcode' });
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT USER_ID, NAME, PASSCODE_HASH, ROLE, MODULES FROM PORTAL_USERS WHERE ACTIVE = 1`
+    ));
+    const users = lower(result.rows);
+    let matched = null;
+    for (const u of users) {
+      // eslint-disable-next-line no-await-in-loop
+      if (await bcrypt.compare(entered, u.passcode_hash)) { matched = u; break; }
+    }
+    if (!matched) return res.status(401).json({ error: 'Passcode not recognised' });
+    const modules = (matched.modules || '').split(',').map(s => s.trim()).filter(Boolean);
+    const token = jwt.sign(
+      { type: 'portal', userId: matched.user_id, name: matched.name, role: matched.role, modules },
+      JWT_SECRET,
+      { expiresIn: TOKEN_TTL }
+    );
+    const yourIp = getClientIp(req);
+    const ipAllowed = await isIpAllowed(yourIp);
+    res.json({ token, name: matched.name, role: matched.role, modules, ipAllowed, yourIp });
+  } catch (e) {
+    console.error('portal login error', e);
+    res.status(500).json({ error: 'Login failed, please try again' });
+  }
+});
+
+app.get('/api/portal/me', (req, res) => {
+  res.json({ name: req.portalUser.name, role: req.portalUser.role, modules: req.portalUser.modules || [] });
+});
+
+// Lets the frontend show "your current IP is X" without relying on an
+// external "what's my IP" site — this is the actual IP the server sees,
+// which is the one that matters for the allowlist.
+app.get('/api/portal/my-ip', (req, res) => {
+  res.json({ ip: getClientIp(req) });
+});
+
+app.get('/api/portal/modules', requirePortalAdmin, (req, res) => {
+  res.json({ modules: PORTAL_MODULES });
+});
+
+// ---- Allowed IPs: admin only ----
+app.get('/api/portal/allowed-ips', requirePortalAdmin, async (req, res) => {
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT IP_ID, IP_ADDRESS, LABEL, ADDED_BY, CREATED_AT FROM PORTAL_ALLOWED_IPS ORDER BY CREATED_AT DESC`
+    ));
+    res.json({ items: lower(result.rows) });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+app.post('/api/portal/allowed-ips', requirePortalAdmin, async (req, res) => {
+  const ip = String((req.body || {}).ip_address || '').trim();
+  const label = String((req.body || {}).label || '').trim() || null;
+  if (!ip) return res.status(400).json({ error: 'ip_address is required' });
+  try {
+    const existing = await withConnection(conn => conn.execute(
+      `SELECT 1 FROM PORTAL_ALLOWED_IPS WHERE IP_ADDRESS = :ip`, { ip }
+    ));
+    if (existing.rows.length) return res.status(409).json({ error: 'That IP is already on the list' });
+    await withConnection(conn => conn.execute(
+      `INSERT INTO PORTAL_ALLOWED_IPS (IP_ADDRESS, LABEL, ADDED_BY) VALUES (:ip, :label, :by)`,
+      { ip, label, by: req.portalUser.name },
+      { autoCommit: true }
+    ));
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+app.delete('/api/portal/allowed-ips/:id', requirePortalAdmin, async (req, res) => {
+  try {
+    await withConnection(conn => conn.execute(
+      `DELETE FROM PORTAL_ALLOWED_IPS WHERE IP_ID = :id`,
+      { id: req.params.id }, { autoCommit: true }
+    ));
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Users: admin only ----
+app.get('/api/portal/users', requirePortalAdmin, async (req, res) => {
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT USER_ID, NAME, ROLE, MODULES, ACTIVE, CREATED_AT FROM PORTAL_USERS ORDER BY NAME`
+    ));
+    res.json({ items: lower(result.rows).map(u => ({ ...u, modules: (u.modules || '').split(',').map(s => s.trim()).filter(Boolean) })) });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+app.post('/api/portal/users', requirePortalAdmin, async (req, res) => {
+  const { name, passcode, role, modules } = req.body || {};
+  const cleanName = String(name || '').trim();
+  const cleanPasscode = String(passcode || '').trim();
+  if (!cleanName || !cleanPasscode) return res.status(400).json({ error: 'name and passcode are required' });
+  if (cleanPasscode.length < 4) return res.status(400).json({ error: 'Passcode should be at least 4 characters' });
+  const cleanRole = role === 'admin' ? 'admin' : 'staff';
+  const modulesStr = Array.isArray(modules) ? modules.filter(Boolean).join(',') : '';
+  try {
+    const hash = await bcrypt.hash(cleanPasscode, 10);
+    await withConnection(conn => conn.execute(
+      `INSERT INTO PORTAL_USERS (NAME, PASSCODE_HASH, ROLE, MODULES, ACTIVE) VALUES (:name, :hash, :role, :modules, 1)`,
+      { name: cleanName, hash, role: cleanRole, modules: modulesStr },
+      { autoCommit: true }
+    ));
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+app.patch('/api/portal/users/:id', requirePortalAdmin, async (req, res) => {
+  const { name, passcode, role, modules, active } = req.body || {};
+  const sets = [];
+  const binds = { id: req.params.id };
+  if (name && String(name).trim()) { sets.push('NAME = :name'); binds.name = String(name).trim(); }
+  if (role) { sets.push('ROLE = :role'); binds.role = role === 'admin' ? 'admin' : 'staff'; }
+  if (Array.isArray(modules)) { sets.push('MODULES = :modules'); binds.modules = modules.filter(Boolean).join(','); }
+  if (typeof active === 'boolean') { sets.push('ACTIVE = :active'); binds.active = active ? 1 : 0; }
+  if (passcode && String(passcode).trim()) {
+    if (String(passcode).trim().length < 4) return res.status(400).json({ error: 'Passcode should be at least 4 characters' });
+    binds.hash = await bcrypt.hash(String(passcode).trim(), 10);
+    sets.push('PASSCODE_HASH = :hash');
+  }
+  if (sets.length === 0) return res.status(400).json({ error: 'Nothing to update' });
+  try {
+    await withConnection(conn => conn.execute(
+      `UPDATE PORTAL_USERS SET ${sets.join(', ')} WHERE USER_ID = :id`,
+      binds, { autoCommit: true }
+    ));
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+app.delete('/api/portal/users/:id', requirePortalAdmin, async (req, res) => {
+  if (String(req.params.id) === String(req.portalUser.userId)) {
+    return res.status(400).json({ error: "You can't delete your own account while signed in as it" });
+  }
+  try {
+    await withConnection(conn => conn.execute(
+      `DELETE FROM PORTAL_USERS WHERE USER_ID = :id`,
+      { id: req.params.id }, { autoCommit: true }
+    ));
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
 app.get('/health', (req, res) => res.json({ status: 'ok' }));
  
 // ---- Stock search (autocomplete) — lenient: matches words in any order, tolerates small typos ----
