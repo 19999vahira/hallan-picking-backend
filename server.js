@@ -550,8 +550,8 @@ app.post('/api/portal/allowed-ips', requirePortalAdmin, async (req, res) => {
     ));
     if (existing.rows.length) return res.status(409).json({ error: 'That IP is already on the list' });
     await withConnection(conn => conn.execute(
-      `INSERT INTO PORTAL_ALLOWED_IPS (IP_ADDRESS, LABEL, ADDED_BY) VALUES (:ip, :label, :by)`,
-      { ip, label, by: req.portalUser.name },
+      `INSERT INTO PORTAL_ALLOWED_IPS (IP_ADDRESS, LABEL, ADDED_BY) VALUES (:ip, :label, :addedBy)`,
+      { ip, label, addedBy: req.portalUser.name },
       { autoCommit: true }
     ));
     res.json({ ok: true });
