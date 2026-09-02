@@ -848,6 +848,29 @@ app.delete('/api/wholesale/schedule/:id', async (req, res) => {
     res.json({ ok: true });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
+// ---- "×" on a history entry: permanently removes it from the schedule
+//      list so old Done/Failed/Cancelled runs stop cluttering the list.
+//      Different from the cancel endpoint above, which only ever flips a
+//      still-PENDING row to CANCELLED (it doesn't remove anything) — this
+//      one actually deletes the row and works on any status, including one
+//      that's currently RUNNING (dismissing it from view doesn't affect
+//      the run already in flight, which keeps going and just won't have
+//      anywhere to write its result back to).
+app.delete('/api/wholesale/schedule/:id/dismiss', async (req, res) => {
+  const id = Number(req.params.id);
+  if (!id) return res.status(400).json({ error: 'valid schedule id is required' });
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `DELETE FROM WHOLESALE_SCHEDULES WHERE SCHEDULE_ID = :id`,
+      { id },
+      { autoCommit: true }
+    ));
+    if (result.rowsAffected === 0) {
+      return res.status(404).json({ error: 'Schedule not found' });
+    }
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
 
 /* ---- Server-side reproduction of the on-screen "Download CSV" export
    logic (see downloadWholesaleCSV / wholesaleExportRows / wholesaleCsvSellingPrice
