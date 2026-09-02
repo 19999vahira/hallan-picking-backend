@@ -549,8 +549,17 @@ app.post('/api/portal/login', async (req, res) => {
 
     const code = generateOtpCode();
     const codeHash = await bcrypt.hash(code, 10);
+    // BUG FIX: this DELETE was missing { autoCommit: true }. withConnection()
+    // closes the connection right after the query runs, and a pooled
+    // connection release implicitly rolls back any uncommitted transaction —
+    // so this delete of the user's old OTP row was never actually
+    // persisted. Old rows piled up in PORTAL_LOGIN_OTP on every login
+    // attempt instead of being cleared, and the verify step below could
+    // then match against a stale row instead of the one just emailed.
+    // That's what was producing "Incorrect code" even for a correct code.
     await withConnection(conn => conn.execute(
-      `DELETE FROM PORTAL_LOGIN_OTP WHERE USER_ID = :userId`, { userId: matched.user_id }
+      `DELETE FROM PORTAL_LOGIN_OTP WHERE USER_ID = :userId`, { userId: matched.user_id },
+      { autoCommit: true }
     ));
     await withConnection(conn => conn.execute(
       `INSERT INTO PORTAL_LOGIN_OTP (USER_ID, CODE_HASH, EXPIRES_AT)
@@ -584,13 +593,25 @@ app.post('/api/portal/login/verify', async (req, res) => {
   const enteredCode = String(code || '').trim();
   if (!userId || !enteredCode) return res.status(400).json({ error: 'Enter the code from your email' });
   try {
+    // Defensive ordering: even after the autoCommit fix above, any rows left
+    // over from before this fix shipped (or a rare concurrent-login race)
+    // should never win over the code that was actually just emailed — so
+    // always take the newest row (highest OTP_ID) and discard the rest.
     const otpResult = await withConnection(conn => conn.execute(
-      `SELECT OTP_ID, CODE_HASH, EXPIRES_AT, ATTEMPTS FROM PORTAL_LOGIN_OTP WHERE USER_ID = :userId`,
+      `SELECT OTP_ID, CODE_HASH, EXPIRES_AT, ATTEMPTS FROM PORTAL_LOGIN_OTP WHERE USER_ID = :userId ORDER BY OTP_ID DESC`,
       { userId }
     ));
     const otpRows = lower(otpResult.rows);
     const otp = otpRows[0];
     if (!otp) return res.status(401).json({ error: 'No code pending — please sign in again' });
+    if (otpRows.length > 1) {
+      // Clean up stale duplicates so they can't interfere with a future login.
+      await withConnection(conn => conn.execute(
+        `DELETE FROM PORTAL_LOGIN_OTP WHERE USER_ID = :userId AND OTP_ID != :keepId`,
+        { userId, keepId: otp.otp_id },
+        { autoCommit: true }
+      ));
+    }
     if (new Date(otp.expires_at).getTime() < Date.now()) {
       await withConnection(conn => conn.execute(`DELETE FROM PORTAL_LOGIN_OTP WHERE OTP_ID = :id`, { id: otp.otp_id }, { autoCommit: true }));
       return res.status(401).json({ error: 'Code expired — please sign in again' });
