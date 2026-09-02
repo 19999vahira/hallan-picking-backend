@@ -632,6 +632,31 @@ async function upsertWholesalePriceLock(conn, stockName, price, margin) {
       margin: margin === null || margin === undefined || margin === '' ? null : Number(margin) }
   );
 }
+// The "Block" button snapshots EVERY row currently on screen — for the full
+// Wholesale list that can be hundreds/thousands of rows. The original code
+// looped upsertWholesalePriceLock() one row at a time, i.e. one network
+// round-trip to Oracle per row — that serial round-tripping, not the
+// browser or the query itself, was the actual cause of "Block" taking a
+// long time with nothing visible happening. Rewritten to use oracledb's
+// executeMany(), which sends the whole batch as ONE round-trip instead of
+// N, the same fix in spirit as the earlier N+1 query rewrite for load speed.
+async function upsertWholesalePriceLocksBulk(conn, prices) {
+  const clean = prices.filter(p => p && p.stock_name);
+  if (clean.length === 0) return;
+  const binds = clean.map(p => ({
+    name: p.stock_name,
+    price: p.price === null || p.price === undefined || p.price === '' ? null : Number(p.price),
+    margin: p.margin === null || p.margin === undefined || p.margin === '' ? null : Number(p.margin)
+  }));
+  await conn.executeMany(
+    `MERGE INTO WHOLESALE_PRICE_LOCK t
+     USING (SELECT :name AS n FROM dual) d
+     ON (t.STOCK_NAME = d.n)
+     WHEN MATCHED THEN UPDATE SET t.LOCKED_PRICE = :price, t.LOCKED_MARGIN = :margin, t.LOCKED_AT = SYSTIMESTAMP
+     WHEN NOT MATCHED THEN INSERT (STOCK_NAME, LOCKED_PRICE, LOCKED_MARGIN) VALUES (:name, :price, :margin)`,
+    binds
+  );
+}
 
 // ---- Current lock state: whether blocked, and every locked price/margin. ----
 app.get('/api/wholesale/price-lock', async (req, res) => {
@@ -652,11 +677,8 @@ app.post('/api/wholesale/price-lock/block', async (req, res) => {
   const { prices } = req.body || {};
   try {
     await withConnection(async conn => {
-      if (Array.isArray(prices)) {
-        for (const p of prices) {
-          if (!p || !p.stock_name) continue;
-          await upsertWholesalePriceLock(conn, p.stock_name, p.price, p.margin);
-        }
+      if (Array.isArray(prices) && prices.length) {
+        await upsertWholesalePriceLocksBulk(conn, prices);
       }
       await setWholesaleBlockedFlag(conn, true);
       await conn.commit();
@@ -939,9 +961,17 @@ async function runOneWholesaleSchedule(schedule) {
     const subject = `Wholesale ${testOnly ? 'Test ' : ''}Price Update — ${finalStatus === 'DONE' ? 'Completed' : 'Failed'}`;
     const bodyText = `Scheduled Wholesale Pricing List ${testOnly ? 'test ' : ''}CSV run: ${finalStatus}\n\n${resultMessage}\n\nRun at: ${new Date().toLocaleString('en-GB', { timeZone: 'Europe/London' })} (UK time)`;
     try {
-      await sendMail({ to: emails, subject, text: bodyText, html: `<p>${bodyText.replace(/\n/g, '<br>')}</p>` });
+      const mailResult = await sendMail({ to: emails, subject, text: bodyText, html: `<p>${bodyText.replace(/\n/g, '<br>')}</p>` });
+      // Surfaced in the "Scheduled & recent runs" list in the UI, so a
+      // missing email isn't a silent mystery — if SMTP isn't configured
+      // (or nodemailer isn't installed) this makes that visible right next
+      // to the run instead of only appearing in the server console log.
+      resultMessage += mailResult.sent
+        ? ` (emailed to ${emails.join(', ')})`
+        : ` (email NOT sent — ${mailResult.reason || 'unknown reason'}; check SMTP_HOST/SMTP_USER/SMTP_PASS env vars and that nodemailer is installed)`;
     } catch (e) {
       console.error('Could not send wholesale schedule result email', e);
+      resultMessage += ` (email NOT sent — ${e.message})`;
     }
   }
 
