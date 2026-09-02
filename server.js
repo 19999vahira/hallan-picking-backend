@@ -356,8 +356,18 @@ const PORTAL_MODULES = [
 // IPv4-mapped IPv6 addresses (::ffff:203.0.113.4) show up when Node's under
 // certain proxy configs — strip the prefix so what's stored/compared/shown
 // to the admin is the plain IPv4 form they'd expect from "what's my IP".
+//
+// req.ip alone isn't reliable here: Express's "trust proxy" setting only
+// trusts a fixed number of hops, and Render's actual proxy chain can have
+// more hops than that — in which case req.ip resolves to an internal
+// Render address (e.g. 10.x.x.x) instead of the real visitor. Reading
+// X-Forwarded-For directly and taking the leftmost entry (the original
+// client, by convention — each proxy appends its own address to the
+// right as the request passes through) sidesteps that entirely.
 function getClientIp(req) {
-  return String(req.ip || '').replace(/^::ffff:/, '');
+  const forwarded = req.headers['x-forwarded-for'];
+  const raw = forwarded ? forwarded.split(',')[0].trim() : (req.ip || '');
+  return String(raw).replace(/^::ffff:/, '');
 }
 
 // Which route this request belongs to, for the per-section permission
