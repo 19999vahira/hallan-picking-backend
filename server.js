@@ -309,6 +309,7 @@ function scoreMatch(query, name) {
      CREATE TABLE PORTAL_USERS (
        USER_ID        NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
        NAME           VARCHAR2(100) NOT NULL,
+       EMAIL          VARCHAR2(200) NOT NULL,               -- used for the 2FA code on every login
        PASSCODE_HASH  VARCHAR2(200) NOT NULL,
        ROLE           VARCHAR2(20) DEFAULT 'staff' NOT NULL, -- 'admin' or 'staff'
        MODULES        VARCHAR2(500),                          -- comma-separated module keys; ignored for admin (admin = everything)
@@ -324,14 +325,35 @@ function scoreMatch(query, name) {
        CREATED_AT  TIMESTAMP DEFAULT CURRENT_TIMESTAMP
      );
 
+     -- Holds the one-time 2FA code between step 1 (username+passcode) and
+     -- step 2 (code entry) of login. A user only ever has one *live* row —
+     -- each new login attempt deletes any previous row for that user first.
+     CREATE TABLE PORTAL_LOGIN_OTP (
+       OTP_ID      NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+       USER_ID     NUMBER NOT NULL,
+       CODE_HASH   VARCHAR2(200) NOT NULL,
+       EXPIRES_AT  TIMESTAMP NOT NULL,
+       ATTEMPTS    NUMBER(2) DEFAULT 0 NOT NULL,
+       CREATED_AT  TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+     );
+
+   ALREADY HAVE PORTAL_USERS WITHOUT AN EMAIL COLUMN? Run this once instead
+   of recreating the table (fill in a real email per existing user
+   afterwards — NAME here must match exactly):
+
+     ALTER TABLE PORTAL_USERS ADD (EMAIL VARCHAR2(200));
+     UPDATE PORTAL_USERS SET EMAIL = 'shyamanth@yourdomain.com' WHERE NAME = 'Shyamanth';
+     COMMIT;
+     ALTER TABLE PORTAL_USERS MODIFY (EMAIL NOT NULL);
+
    Create your own first admin row once these tables exist, e.g.:
 
      -- passcode here is a PLACEHOLDER — you must replace :hash with a real
      -- bcrypt hash (10 rounds) of your chosen passcode; easiest is to run
      -- `node -e "console.log(require('bcryptjs').hashSync('YOUR-PASSCODE',10))"`
      -- locally and paste the output in below.
-     INSERT INTO PORTAL_USERS (NAME, PASSCODE_HASH, ROLE, MODULES, ACTIVE)
-     VALUES ('Shyamanth', '<paste bcrypt hash here>', 'admin', NULL, 1);
+     INSERT INTO PORTAL_USERS (NAME, EMAIL, PASSCODE_HASH, ROLE, MODULES, ACTIVE)
+     VALUES ('Shyamanth', 'shyamanth@yourdomain.com', '<paste bcrypt hash here>', 'admin', NULL, 1);
      COMMIT;
    =========================================================== */
 
@@ -400,6 +422,7 @@ function resolvePortalModule(req) {
 function isPortalFullyExempt(req) {
   if (req.path === '/health') return true;
   if (req.path === '/api/portal/login') return true;
+  if (req.path === '/api/portal/login/verify') return true;
   if (req.path.startsWith('/api/staff/')) return true;
   if (req.path.startsWith('/api/management/')) return true;
   if (req.path === '/api/restaurant/orders/pending-xml') return true;
@@ -492,25 +515,106 @@ app.use((req, res, next) => {
   return portalModuleGate(req, res, next);
 });
 
-// ---- Login: { passcode } -> JWT. No username — the passcode alone
-// identifies the person (same pattern already used for restaurant
-// customers below), which is what lets you hand out one short code per
-// person instead of a username+password pair. ----
+// ---- Login, step 1: { name, passcode } -> emails a 6-digit code.
+// Two-factor: knowing the passcode alone is no longer enough to get a
+// token — every login (not just new devices) also requires the code
+// just sent to that user's registered email. ----
+const OTP_TTL_MINUTES = 10;
+const OTP_MAX_ATTEMPTS = 5;
+
+function generateOtpCode() {
+  // 6 digits, zero-padded (e.g. "042613"), via crypto for unpredictability.
+  return String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+}
+
 app.post('/api/portal/login', async (req, res) => {
-  const { passcode } = req.body || {};
-  const entered = String(passcode || '').trim();
-  if (!entered) return res.status(400).json({ error: 'Enter your passcode' });
+  const { name, passcode } = req.body || {};
+  const enteredName = String(name || '').trim();
+  const enteredPasscode = String(passcode || '').trim();
+  if (!enteredName || !enteredPasscode) return res.status(400).json({ error: 'Enter your username and passcode' });
   try {
     const result = await withConnection(conn => conn.execute(
-      `SELECT USER_ID, NAME, PASSCODE_HASH, ROLE, MODULES FROM PORTAL_USERS WHERE ACTIVE = 1`
+      `SELECT USER_ID, NAME, EMAIL, PASSCODE_HASH, ROLE, MODULES FROM PORTAL_USERS
+       WHERE ACTIVE = 1 AND UPPER(NAME) = UPPER(:name)`,
+      { name: enteredName }
     ));
     const users = lower(result.rows);
-    let matched = null;
-    for (const u of users) {
-      // eslint-disable-next-line no-await-in-loop
-      if (await bcrypt.compare(entered, u.passcode_hash)) { matched = u; break; }
+    // Username is looked up first (not scanned like the old passcode-only
+    // flow), then the passcode is checked only against that one user —
+    // matches how a normal username+password login behaves.
+    const matched = users[0];
+    const passcodeOk = matched ? await bcrypt.compare(enteredPasscode, matched.passcode_hash) : false;
+    if (!matched || !passcodeOk) return res.status(401).json({ error: 'Username or passcode not recognised' });
+    if (!matched.email) return res.status(500).json({ error: 'No email on file for this account — ask an admin to add one before you can sign in' });
+
+    const code = generateOtpCode();
+    const codeHash = await bcrypt.hash(code, 10);
+    await withConnection(conn => conn.execute(
+      `DELETE FROM PORTAL_LOGIN_OTP WHERE USER_ID = :userId`, { userId: matched.user_id }
+    ));
+    await withConnection(conn => conn.execute(
+      `INSERT INTO PORTAL_LOGIN_OTP (USER_ID, CODE_HASH, EXPIRES_AT)
+       VALUES (:userId, :codeHash, CURRENT_TIMESTAMP + INTERVAL '${OTP_TTL_MINUTES}' MINUTE)`,
+      { userId: matched.user_id, codeHash },
+      { autoCommit: true }
+    ));
+    try {
+      await sendMail({
+        to: matched.email,
+        subject: 'Hallan Portal — your sign-in code',
+        text: `Your sign-in code is ${code}. It expires in ${OTP_TTL_MINUTES} minutes. If this wasn't you, ignore this email.`
+      });
+    } catch (mailErr) {
+      console.error('portal OTP email failed', mailErr);
+      return res.status(500).json({ error: "Couldn't send the code email — check BREVO_API_KEY/MAIL_FROM, or try again" });
     }
-    if (!matched) return res.status(401).json({ error: 'Passcode not recognised' });
+    // Deliberately no token yet, and the name isn't echoed back beyond
+    // what the user already typed — step 2 needs userId, which is safe
+    // to hand back since it's meaningless without the emailed code too.
+    res.json({ requiresOtp: true, userId: matched.user_id });
+  } catch (e) {
+    console.error('portal login error', e);
+    res.status(500).json({ error: 'Login failed, please try again' });
+  }
+});
+
+// ---- Login, step 2: { userId, code } -> JWT. ----
+app.post('/api/portal/login/verify', async (req, res) => {
+  const { userId, code } = req.body || {};
+  const enteredCode = String(code || '').trim();
+  if (!userId || !enteredCode) return res.status(400).json({ error: 'Enter the code from your email' });
+  try {
+    const otpResult = await withConnection(conn => conn.execute(
+      `SELECT OTP_ID, CODE_HASH, EXPIRES_AT, ATTEMPTS FROM PORTAL_LOGIN_OTP WHERE USER_ID = :userId`,
+      { userId }
+    ));
+    const otpRows = lower(otpResult.rows);
+    const otp = otpRows[0];
+    if (!otp) return res.status(401).json({ error: 'No code pending — please sign in again' });
+    if (new Date(otp.expires_at).getTime() < Date.now()) {
+      await withConnection(conn => conn.execute(`DELETE FROM PORTAL_LOGIN_OTP WHERE OTP_ID = :id`, { id: otp.otp_id }, { autoCommit: true }));
+      return res.status(401).json({ error: 'Code expired — please sign in again' });
+    }
+    if (otp.attempts >= OTP_MAX_ATTEMPTS) {
+      await withConnection(conn => conn.execute(`DELETE FROM PORTAL_LOGIN_OTP WHERE OTP_ID = :id`, { id: otp.otp_id }, { autoCommit: true }));
+      return res.status(401).json({ error: 'Too many attempts — please sign in again' });
+    }
+    const codeOk = await bcrypt.compare(enteredCode, otp.code_hash);
+    if (!codeOk) {
+      await withConnection(conn => conn.execute(
+        `UPDATE PORTAL_LOGIN_OTP SET ATTEMPTS = ATTEMPTS + 1 WHERE OTP_ID = :id`, { id: otp.otp_id }, { autoCommit: true }
+      ));
+      return res.status(401).json({ error: 'Incorrect code' });
+    }
+
+    const userResult = await withConnection(conn => conn.execute(
+      `SELECT USER_ID, NAME, ROLE, MODULES FROM PORTAL_USERS WHERE USER_ID = :userId AND ACTIVE = 1`, { userId }
+    ));
+    const matched = lower(userResult.rows)[0];
+    if (!matched) return res.status(401).json({ error: 'Account no longer active' });
+
+    await withConnection(conn => conn.execute(`DELETE FROM PORTAL_LOGIN_OTP WHERE OTP_ID = :id`, { id: otp.otp_id }, { autoCommit: true }));
+
     const modules = (matched.modules || '').split(',').map(s => s.trim()).filter(Boolean);
     const token = jwt.sign(
       { type: 'portal', userId: matched.user_id, name: matched.name, role: matched.role, modules },
@@ -521,8 +625,8 @@ app.post('/api/portal/login', async (req, res) => {
     const ipAllowed = await isIpAllowed(yourIp);
     res.json({ token, name: matched.name, role: matched.role, modules, ipAllowed, yourIp });
   } catch (e) {
-    console.error('portal login error', e);
-    res.status(500).json({ error: 'Login failed, please try again' });
+    console.error('portal login verify error', e);
+    res.status(500).json({ error: 'Verification failed, please try again' });
   }
 });
 
@@ -581,34 +685,41 @@ app.delete('/api/portal/allowed-ips/:id', requirePortalAdmin, async (req, res) =
 app.get('/api/portal/users', requirePortalAdmin, async (req, res) => {
   try {
     const result = await withConnection(conn => conn.execute(
-      `SELECT USER_ID, NAME, ROLE, MODULES, ACTIVE, CREATED_AT FROM PORTAL_USERS ORDER BY NAME`
+      `SELECT USER_ID, NAME, EMAIL, ROLE, MODULES, ACTIVE, CREATED_AT FROM PORTAL_USERS ORDER BY NAME`
     ));
     res.json({ items: lower(result.rows).map(u => ({ ...u, modules: (u.modules || '').split(',').map(s => s.trim()).filter(Boolean) })) });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 app.post('/api/portal/users', requirePortalAdmin, async (req, res) => {
-  const { name, passcode, role, modules } = req.body || {};
+  const { name, email, passcode, role, modules } = req.body || {};
   const cleanName = String(name || '').trim();
+  const cleanEmail = String(email || '').trim();
   const cleanPasscode = String(passcode || '').trim();
-  if (!cleanName || !cleanPasscode) return res.status(400).json({ error: 'name and passcode are required' });
+  if (!cleanName || !cleanEmail || !cleanPasscode) return res.status(400).json({ error: 'name, email and passcode are required' });
+  if (!isValidEmail(cleanEmail)) return res.status(400).json({ error: 'Enter a valid email address' });
   if (cleanPasscode.length < 4) return res.status(400).json({ error: 'Passcode should be at least 4 characters' });
   const cleanRole = role === 'admin' ? 'admin' : 'staff';
   const modulesStr = Array.isArray(modules) ? modules.filter(Boolean).join(',') : '';
   try {
     const hash = await bcrypt.hash(cleanPasscode, 10);
     await withConnection(conn => conn.execute(
-      `INSERT INTO PORTAL_USERS (NAME, PASSCODE_HASH, ROLE, MODULES, ACTIVE) VALUES (:name, :hash, :role, :modules, 1)`,
-      { name: cleanName, hash, role: cleanRole, modules: modulesStr },
+      `INSERT INTO PORTAL_USERS (NAME, EMAIL, PASSCODE_HASH, ROLE, MODULES, ACTIVE) VALUES (:name, :email, :hash, :role, :modules, 1)`,
+      { name: cleanName, email: cleanEmail, hash, role: cleanRole, modules: modulesStr },
       { autoCommit: true }
     ));
     res.json({ ok: true });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 app.patch('/api/portal/users/:id', requirePortalAdmin, async (req, res) => {
-  const { name, passcode, role, modules, active } = req.body || {};
+  const { name, email, passcode, role, modules, active } = req.body || {};
   const sets = [];
   const binds = { id: req.params.id };
   if (name && String(name).trim()) { sets.push('NAME = :name'); binds.name = String(name).trim(); }
+  if (email !== undefined) {
+    const cleanEmail = String(email || '').trim();
+    if (!isValidEmail(cleanEmail)) return res.status(400).json({ error: 'Enter a valid email address' });
+    sets.push('EMAIL = :email'); binds.email = cleanEmail;
+  }
   if (role) { sets.push('ROLE = :role'); binds.role = role === 'admin' ? 'admin' : 'staff'; }
   if (Array.isArray(modules)) { sets.push('MODULES = :modules'); binds.modules = modules.filter(Boolean).join(','); }
   if (typeof active === 'boolean') { sets.push('ACTIVE = :active'); binds.active = active ? 1 : 0; }
