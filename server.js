@@ -13,17 +13,9 @@ try {
   console.warn('compression package not installed — responses will not be gzipped. Run: npm install compression');
   compression = null;
 }
-// nodemailer is optional the same way compression is above: if it isn't in
-// package.json yet, the server should still start (scheduled Wholesale
-// emails just won't send until it's installed) rather than crashing.
-// Run: npm install nodemailer
-let nodemailer;
-try {
-  nodemailer = require('nodemailer');
-} catch (e) {
-  console.warn('nodemailer package not installed — scheduled Wholesale emails will not be sent. Run: npm install nodemailer');
-  nodemailer = null;
-}
+// Email is sent via Brevo's HTTPS API (see sendMail() below) rather than
+// nodemailer/SMTP, so nodemailer is no longer a dependency — removed from
+// package.json too. Node 18+'s built-in fetch() is all that's needed.
 const oracledb = require('oracledb');
 const fs = require('fs');
 const path = require('path');
@@ -199,40 +191,53 @@ function lower(rows) {
    status updates once a scheduled CSV run finishes, since a scheduled
    run has nobody watching the screen the way a manual "Download CSV"
    click does).
+
+   Sends over Brevo's HTTPS Transactional Email API (https://api.brevo.com)
+   rather than raw SMTP. This is a deliberate choice, not a style
+   preference: Render blocks ALL outbound SMTP traffic (ports 25/465/587)
+   on free-tier services as of 26 Sep 2025 — that applies to Gmail, Brevo's
+   own SMTP relay, or any other SMTP provider equally, so no SMTP
+   host/port combination can ever work there. An HTTPS API call on port
+   443 sidesteps that block entirely, since 443 is never restricted.
+   nodemailer is no longer used for this — Node 18+ (see package.json
+   "engines") has fetch() built in, so no extra dependency is needed.
+
    Configure via environment variables — nothing is hardcoded:
-     SMTP_HOST, SMTP_PORT, SMTP_SECURE ('true'/'false'), SMTP_USER,
-     SMTP_PASS, MAIL_FROM (defaults to SMTP_USER if not set)
-   If these aren't set, or nodemailer isn't installed, sendMail() logs a
-   warning and resolves without throwing — a schedule still runs and
-   updates its own status/history in the app, it just can't email out
-   until SMTP is configured.
+     BREVO_API_KEY   — from Brevo → Settings → SMTP & API → API Keys
+     MAIL_FROM       — the "from" address (must be a verified sender in
+                        Brevo — Settings → Senders, Domains & Dedicated IPs)
+     MAIL_FROM_NAME  — optional display name, e.g. "Hallan Wholesale Pricing"
+   If these aren't set, sendMail() logs a warning and resolves without
+   throwing — a schedule still runs and updates its own status/history in
+   the app, it just can't email out until Brevo is configured.
    --------------------------------------------------------- */
-let mailTransporter = null;
-function getMailTransporter() {
-  if (!nodemailer) return null;
-  if (mailTransporter) return mailTransporter;
-  if (!process.env.SMTP_HOST || !process.env.SMTP_USER || !process.env.SMTP_PASS) return null;
-  mailTransporter = nodemailer.createTransport({
-    host: process.env.SMTP_HOST,
-    port: Number(process.env.SMTP_PORT || 587),
-    secure: process.env.SMTP_SECURE === 'true',
-    auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS }
-  });
-  return mailTransporter;
-}
 async function sendMail({ to, subject, text, html }) {
-  const transporter = getMailTransporter();
-  if (!transporter) {
-    console.warn('sendMail skipped (SMTP not configured or nodemailer missing):', subject, '->', to);
-    return { sent: false, reason: 'SMTP not configured' };
+  const apiKey = process.env.BREVO_API_KEY;
+  const fromEmail = process.env.MAIL_FROM;
+  if (!apiKey || !fromEmail) {
+    console.warn('sendMail skipped (BREVO_API_KEY / MAIL_FROM not configured):', subject, '->', to);
+    return { sent: false, reason: 'BREVO_API_KEY / MAIL_FROM not configured' };
   }
-  await transporter.sendMail({
-    from: process.env.MAIL_FROM || process.env.SMTP_USER,
-    to: Array.isArray(to) ? to.join(',') : to,
-    subject,
-    text,
-    html
+  const recipients = (Array.isArray(to) ? to : [to]).map(email => ({ email }));
+  const resp = await fetch('https://api.brevo.com/v3/smtp/email', {
+    method: 'POST',
+    headers: {
+      'accept': 'application/json',
+      'content-type': 'application/json',
+      'api-key': apiKey
+    },
+    body: JSON.stringify({
+      sender: { email: fromEmail, name: process.env.MAIL_FROM_NAME || 'Hallan Wholesale Pricing' },
+      to: recipients,
+      subject,
+      textContent: text,
+      htmlContent: html || `<p>${String(text || '').replace(/\n/g, '<br>')}</p>`
+    })
   });
+  if (!resp.ok) {
+    const body = await resp.text().catch(() => '');
+    throw new Error(`Brevo API error ${resp.status}: ${body.slice(0, 500)}`);
+  }
   return { sent: true };
 }
 function sleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
@@ -991,7 +996,7 @@ async function runOneWholesaleSchedule(schedule) {
       // to the run instead of only appearing in the server console log.
       resultMessage += mailResult.sent
         ? ` (emailed to ${emails.join(', ')})`
-        : ` (email NOT sent — ${mailResult.reason || 'unknown reason'}; check SMTP_HOST/SMTP_USER/SMTP_PASS env vars and that nodemailer is installed)`;
+        : ` (email NOT sent — ${mailResult.reason || 'unknown reason'}; check BREVO_API_KEY and MAIL_FROM env vars)`;
     } catch (e) {
       console.error('Could not send wholesale schedule result email', e);
       resultMessage += ` (email NOT sent — ${e.message})`;
