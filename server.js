@@ -1054,7 +1054,17 @@ const WHOLESALE_PRICING_SQL = `
          wp.PRICENAME, wp.DEPARTMENT_NAME, wp.VATID,
          bp.BARCODE,
          sr.PACKSIZE AS PACK_SIZE,
-         sp.QUANTITY AS STOCK_QUANTITY,
+         -- Kit items are never stocked directly, so their VESTOCK.QUANTITY
+         -- (and therefore sp.QUANTITY here) always comes back 0/NULL even
+         -- when the kit's components are in stock. wp.KIT_STOCK_QTY is the
+         -- buildable-kit count computed from those components on the
+         -- Firebird side (test_oracle.py's KITSTOCK CTE) and is NULL for
+         -- non-kit items, so this only ever substitutes for a kit, never
+         -- masks a genuinely out-of-stock non-kit item.
+         CASE
+           WHEN NVL(sp.QUANTITY, 0) = 0 AND wp.KIT_STOCK_QTY IS NOT NULL THEN wp.KIT_STOCK_QTY
+           ELSE sp.QUANTITY
+         END AS STOCK_QUANTITY,
          -- Kit items have no SUPPLIER_STOCK row of their own (see the
          -- KITSUPPLIER CTE comment in test_oracle.py), so supplier_ranked
          -- above misses for them. KIT_SUPPLIER_NAME is resolved on the
