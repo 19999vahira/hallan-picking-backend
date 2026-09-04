@@ -1228,12 +1228,20 @@ app.post('/api/wholesale/price-lock/release', async (req, res) => {
        RUN_AT        TIMESTAMP NOT NULL,
        RECURRENCE    VARCHAR2(20) DEFAULT 'ONCE' NOT NULL, -- ONCE | DAILY | WEEKLY
        TEST_ONLY     NUMBER(1) DEFAULT 0 NOT NULL,
+       FLYER_MODE    VARCHAR2(10) DEFAULT 'WHOLE' NOT NULL, -- WHOLE | VEG — see isWholesaleVegRowServer
        EMAILS        VARCHAR2(1000) NOT NULL,               -- comma-separated
        STATUS        VARCHAR2(20) DEFAULT 'PENDING' NOT NULL, -- PENDING|RUNNING|DONE|FAILED|CANCELLED
        LAST_RUN_AT   TIMESTAMP,
        LAST_RESULT   VARCHAR2(4000),
        CREATED_AT    TIMESTAMP DEFAULT SYSTIMESTAMP
      );
+
+     -- FLYER_MODE was added after WHOLESALE_SCHEDULES already existed in
+     -- production. Run this once against the live table before deploying
+     -- this version — Oracle backfills existing rows with the default
+     -- ('WHOLE') even though the column is NOT NULL, so it's safe to run
+     -- against a table that already has schedules in it:
+     --   ALTER TABLE WHOLESALE_SCHEDULES ADD (FLYER_MODE VARCHAR2(10) DEFAULT 'WHOLE' NOT NULL);
    --------------------------------------------------------- */
 
 // ---- Saved email list ----
@@ -1279,7 +1287,7 @@ app.get('/api/wholesale/schedule', async (req, res) => {
   try {
     const rows = await withConnection(async conn => {
       const result = await conn.execute(
-        `SELECT SCHEDULE_ID, RUN_AT, RECURRENCE, TEST_ONLY, EMAILS, STATUS, LAST_RUN_AT, LAST_RESULT, CREATED_AT
+        `SELECT SCHEDULE_ID, RUN_AT, RECURRENCE, TEST_ONLY, FLYER_MODE, EMAILS, STATUS, LAST_RUN_AT, LAST_RESULT, CREATED_AT
          FROM WHOLESALE_SCHEDULES ORDER BY RUN_AT DESC`
       );
       return lower(result.rows);
@@ -1289,26 +1297,32 @@ app.get('/api/wholesale/schedule', async (req, res) => {
 });
 app.post('/api/wholesale/schedule', async (req, res) => {
   try {
-    const { run_at, recurrence, test_only, emails } = req.body || {};
+    const { run_at, recurrence, test_only, flyer_mode, emails } = req.body || {};
     const runAtDate = new Date(run_at);
     if (!run_at || isNaN(runAtDate.getTime())) {
       return res.status(400).json({ error: 'A valid run_at date/time is required' });
     }
     const rec = ['ONCE', 'DAILY', 'WEEKLY'].includes(String(recurrence || '').toUpperCase())
       ? String(recurrence).toUpperCase() : 'ONCE';
+    // Same Whole (every dept except Wholesale Vegetable) / Veg (Wholesale
+    // Vegetable only) choice as the on-screen toggle — see
+    // setWholesaleFlyerMode / isWholesaleVegRowServer. Defaults to WHOLE
+    // for anything unrecognised, matching the column's DB default.
+    const flyerMode = String(flyer_mode || '').toUpperCase() === 'VEG' ? 'VEG' : 'WHOLE';
     const emailList = (Array.isArray(emails) ? emails : []).map(e => String(e).trim().toLowerCase()).filter(isValidEmail);
     if (emailList.length === 0) {
       return res.status(400).json({ error: 'At least one valid recipient email is required' });
     }
     const scheduleId = await withConnection(async conn => {
       const result = await conn.execute(
-        `INSERT INTO WHOLESALE_SCHEDULES (RUN_AT, RECURRENCE, TEST_ONLY, EMAILS)
-         VALUES (:runAt, :recurrence, :testOnly, :emails)
+        `INSERT INTO WHOLESALE_SCHEDULES (RUN_AT, RECURRENCE, TEST_ONLY, FLYER_MODE, EMAILS)
+         VALUES (:runAt, :recurrence, :testOnly, :flyerMode, :emails)
          RETURNING SCHEDULE_ID INTO :scheduleId`,
         {
           runAt: runAtDate,
           recurrence: rec,
           testOnly: test_only ? 1 : 0,
+          flyerMode,
           emails: emailList.join(','),
           scheduleId: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT }
         },
@@ -1373,6 +1387,12 @@ function wholesaleIncVatPriceServer(netPrice, isVat) {
 function csvEscapeField(v) {
   return '"' + String(v === undefined || v === null ? '' : v).replace(/"/g, '""') + '"';
 }
+// Mirrors isWholesaleVegRow on the frontend, same case-insensitive match on
+// the department name so a scheduled Veg run and a manual Flyer Veg
+// download always agree on which rows count as "Wholesale Vegetable".
+function isWholesaleVegRowServer(r) {
+  return /vegetable/i.test(r.department_name || '');
+}
 function buildWholesaleCsvText(pricingRows, locks, testOnly) {
   const headers = ['Description as per Vector', 'Qty per Box', 'Cost / Unit', 'Selling Price', 'Barcode', 'Department', 'Supplier'];
   const dataRows = pricingRows.map(r => {
@@ -1419,15 +1439,20 @@ function nextRecurrenceRunAt(fromDate, recurrence) {
 async function runOneWholesaleSchedule(schedule) {
   const emails = (schedule.emails || '').split(',').map(e => e.trim()).filter(Boolean);
   const testOnly = !!schedule.test_only;
+  const flyerMode = String(schedule.flyer_mode || 'WHOLE').toUpperCase() === 'VEG' ? 'VEG' : 'WHOLE';
+  const flyerModeLabel = flyerMode === 'VEG' ? 'Flyer Veg' : 'Flyer Whole';
   let finalStatus = 'DONE';
   let resultMessage = '';
   try {
-    const pricingRows = await getWholesalePricingRows(true); // always fresh for a scheduled run
+    const allPricingRows = await getWholesalePricingRows(true); // always fresh for a scheduled run
+    // Same Whole/Veg split as the on-screen toggle: Whole = every department
+    // except Wholesale Vegetable, Veg = Wholesale Vegetable only.
+    const pricingRows = allPricingRows.filter(r => flyerMode === 'VEG' ? isWholesaleVegRowServer(r) : !isWholesaleVegRowServer(r));
     const locks = await withConnection(conn => getWholesalePriceLocks(conn));
     const { rows, csvText } = buildWholesaleCsvText(pricingRows, locks, testOnly);
     if (rows.length === 0) {
       finalStatus = 'FAILED';
-      resultMessage = 'Nothing to export — the Wholesale Pricing List was empty at run time.';
+      resultMessage = `Nothing to export — the ${flyerModeLabel} list was empty at run time.`;
     } else {
       const fileName = testOnly ? 'wholesale-price-update-test.csv' : 'wholesale-price-update.csv';
       const queueId = await withConnection(conn => queueVectorImport(conn, { file_name: fileName, csv_content: csvText, type: 'WHOLESALE' }));
@@ -1451,13 +1476,13 @@ async function runOneWholesaleSchedule(schedule) {
       }
       if (last.status === 'COMPLETED') {
         finalStatus = 'DONE';
-        resultMessage = `Queued ${rows.length} row(s) as ${fileName} and Vector confirmed the import completed. ` + (last.status_message || '');
+        resultMessage = `Queued ${rows.length} row(s) (${flyerModeLabel}) as ${fileName} and Vector confirmed the import completed. ` + (last.status_message || '');
       } else if (last.status === 'FAILED') {
         finalStatus = 'FAILED';
         resultMessage = `Vector import failed: ${last.error_message || last.status_message || 'no further detail given'}`;
       } else {
         finalStatus = 'FAILED';
-        resultMessage = `Queued ${rows.length} row(s) as ${fileName}, but the till had not picked it up/finished within ${Math.round(WHOLESALE_IMPORT_TIMEOUT_MS / 60000)} minutes (last status: ${last.status}). Check that the till's poller and vector_price_import.ps1 are running.`;
+        resultMessage = `Queued ${rows.length} row(s) (${flyerModeLabel}) as ${fileName}, but the till had not picked it up/finished within ${Math.round(WHOLESALE_IMPORT_TIMEOUT_MS / 60000)} minutes (last status: ${last.status}). Check that the till's poller and vector_price_import.ps1 are running.`;
       }
     }
   } catch (e) {
@@ -1467,7 +1492,7 @@ async function runOneWholesaleSchedule(schedule) {
   }
 
   if (emails.length) {
-    const subject = `Wholesale ${testOnly ? 'Test ' : ''}Price Update — ${finalStatus === 'DONE' ? 'Completed' : 'Failed'}`;
+    const subject = `Wholesale ${testOnly ? 'Test ' : ''}Price Update (${flyerModeLabel}) — ${finalStatus === 'DONE' ? 'Completed' : 'Failed'}`;
     const bodyText = `Scheduled Wholesale Pricing List ${testOnly ? 'test ' : ''}CSV run: ${finalStatus}\n\n${resultMessage}\n\nRun at: ${new Date().toLocaleString('en-GB', { timeZone: 'Europe/London' })} (UK time)`;
     try {
       const mailResult = await sendMail({ to: emails, subject, text: bodyText, html: `<p>${bodyText.replace(/\n/g, '<br>')}</p>` });
