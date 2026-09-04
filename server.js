@@ -459,11 +459,36 @@ function portalAuthMiddleware(req, res, next) {
   }
 }
 
+// portalIpGate runs on almost every /api/* request (see app.use below), and
+// until now it ran a fresh PORTAL_ALLOWED_IPS query — a full pool checkout —
+// on every single one of them, on top of whatever query the actual route
+// handler needed. Under real concurrent staff usage that doubles DB
+// connection pressure across the whole portal, which is exactly the kind
+// of thing that tips a busy pool into NJS-040 (connection request timeout)
+// even though poolMax (15) would otherwise be enough for the handlers
+// alone. The allowed-IP list only ever changes when an admin adds/removes
+// one via the endpoints below, so it's cached in memory and only re-read
+// from Oracle every ALLOWED_IPS_CACHE_MS, or immediately after an admin
+// change (see invalidateAllowedIpsCache calls below) — same access rules,
+// far fewer round trips.
+const ALLOWED_IPS_CACHE_MS = 30 * 1000;
+let allowedIpsCache = { set: null, at: 0 };
+function invalidateAllowedIpsCache() {
+  allowedIpsCache = { set: null, at: 0 };
+}
+async function getAllowedIpsSet() {
+  const now = Date.now();
+  if (allowedIpsCache.set && (now - allowedIpsCache.at) < ALLOWED_IPS_CACHE_MS) {
+    return allowedIpsCache.set;
+  }
+  const result = await withConnection(conn => conn.execute(`SELECT IP_ADDRESS FROM PORTAL_ALLOWED_IPS`));
+  const set = new Set(lower(result.rows).map(r => r.ip_address));
+  allowedIpsCache = { set, at: now };
+  return set;
+}
 async function isIpAllowed(ip) {
-  const result = await withConnection(conn => conn.execute(
-    `SELECT 1 FROM PORTAL_ALLOWED_IPS WHERE IP_ADDRESS = :ip`, { ip }
-  ));
-  return result.rows.length > 0;
+  const set = await getAllowedIpsSet();
+  return set.has(ip);
 }
 
 async function portalIpGate(req, res, next) {
@@ -689,6 +714,7 @@ app.post('/api/portal/allowed-ips', requirePortalAdmin, async (req, res) => {
       { ip, label, addedBy: req.portalUser.name },
       { autoCommit: true }
     ));
+    invalidateAllowedIpsCache();
     res.json({ ok: true });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
@@ -698,6 +724,7 @@ app.delete('/api/portal/allowed-ips/:id', requirePortalAdmin, async (req, res) =
       `DELETE FROM PORTAL_ALLOWED_IPS WHERE IP_ID = :id`,
       { id: req.params.id }, { autoCommit: true }
     ));
+    invalidateAllowedIpsCache();
     res.json({ ok: true });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
@@ -993,13 +1020,23 @@ app.get('/api/stock/info', async (req, res) => {
    --------------------------------------------------------- */
 const WHOLESALE_PRICING_SQL = `
   WITH name_norm AS (
-    SELECT STOCKID, UPPER(TRIM(NAME)) AS NKEY FROM VESTOCK
+    SELECT STOCKID, UPPER(TRIM(NAME)) AS NKEY, QUANTITY FROM VESTOCK
   ),
   barcode_pick AS (
     SELECT nn.NKEY, MIN(b.BARCODE) AS BARCODE
     FROM name_norm nn
     JOIN VEBARCODES b ON b.STOCKID = nn.STOCKID
     GROUP BY nn.NKEY
+  ),
+  -- Feature 4 (Stock button): live on-hand quantity, matched the same way
+  -- as everything else on this page — by normalised STOCK_NAME, not
+  -- STOCKID (WHOLESALE_PRICING has no STOCKID of its own). SUM covers the
+  -- rare case of more than one VESTOCK row sharing a normalised name, same
+  -- as barcode_pick above aggregates per NKEY instead of assuming 1:1.
+  stock_pick AS (
+    SELECT NKEY, SUM(QUANTITY) AS QUANTITY
+    FROM name_norm
+    GROUP BY NKEY
   ),
   supplier_ranked AS (
     SELECT wp.STOCK_NAME AS SNAME, ss.PACKSIZE, sup.NAME AS SUPPLIER_NAME,
@@ -1017,6 +1054,7 @@ const WHOLESALE_PRICING_SQL = `
          wp.PRICENAME, wp.DEPARTMENT_NAME, wp.VATID,
          bp.BARCODE,
          sr.PACKSIZE AS PACK_SIZE,
+         sp.QUANTITY AS STOCK_QUANTITY,
          -- Kit items have no SUPPLIER_STOCK row of their own (see the
          -- KITSUPPLIER CTE comment in test_oracle.py), so supplier_ranked
          -- above misses for them. KIT_SUPPLIER_NAME is resolved on the
@@ -1025,6 +1063,7 @@ const WHOLESALE_PRICING_SQL = `
          COALESCE(sr.SUPPLIER_NAME, wp.KIT_SUPPLIER_NAME) AS SUPPLIER_NAME
   FROM WHOLESALE_PRICING wp
   LEFT JOIN barcode_pick bp ON bp.NKEY = UPPER(TRIM(wp.STOCK_NAME))
+  LEFT JOIN stock_pick sp ON sp.NKEY = UPPER(TRIM(wp.STOCK_NAME))
   LEFT JOIN supplier_ranked sr ON sr.SNAME = wp.STOCK_NAME AND sr.RN = 1
   ORDER BY wp.DEPARTMENT_NAME, wp.STOCK_NAME`;
 
