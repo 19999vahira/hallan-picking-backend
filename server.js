@@ -1128,8 +1128,21 @@ app.get('/api/wholesale/pricing', async (req, res) => {
        STOCK_NAME     VARCHAR2(500) PRIMARY KEY,
        LOCKED_PRICE   NUMBER,
        LOCKED_MARGIN  NUMBER,
+       CHANGED_FLAG   NUMBER(1) DEFAULT 0 NOT NULL,
        LOCKED_AT      TIMESTAMP DEFAULT SYSTIMESTAMP
      );
+   If this table already exists from before CHANGED_FLAG was added, run:
+     ALTER TABLE WHOLESALE_PRICE_LOCK ADD (CHANGED_FLAG NUMBER(1) DEFAULT 0 NOT NULL);
+   CHANGED_FLAG distinguishes "this row was actually edited after Block"
+   from "this row simply has a snapshot because Block saves every row that
+   was on screen at the time" — without it, every locked row looked
+   identical to a genuinely-edited one on the next reload, which made the
+   on-screen "price changed" indicator meaningless. It's only ever set to 1
+   from /price-lock/update (fired by a real price/margin edit while
+   blocked) or when the initial Block snapshot already carried a change
+   made earlier in the same session; it's never implied purely by a row
+   having a lock record. Release wipes it along with everything else in
+   this table.
    Reuses the existing APP_SETTINGS table (see the Wholesale Pricing
    Password section above) for the WHOLESALE_PRICES_BLOCKED flag — no
    extra table needed for that part.
@@ -1149,22 +1162,23 @@ async function setWholesaleBlockedFlag(conn, blocked) {
   );
 }
 async function getWholesalePriceLocks(conn) {
-  const result = await conn.execute(`SELECT STOCK_NAME, LOCKED_PRICE, LOCKED_MARGIN FROM WHOLESALE_PRICE_LOCK`);
+  const result = await conn.execute(`SELECT STOCK_NAME, LOCKED_PRICE, LOCKED_MARGIN, CHANGED_FLAG FROM WHOLESALE_PRICE_LOCK`);
   const map = {};
   for (const r of lower(result.rows)) {
-    map[r.stock_name] = { price: r.locked_price, margin: r.locked_margin };
+    map[r.stock_name] = { price: r.locked_price, margin: r.locked_margin, changed: r.changed_flag === 1 };
   }
   return map;
 }
-async function upsertWholesalePriceLock(conn, stockName, price, margin) {
+async function upsertWholesalePriceLock(conn, stockName, price, margin, changed) {
   await conn.execute(
     `MERGE INTO WHOLESALE_PRICE_LOCK t
      USING (SELECT :name AS n FROM dual) d
      ON (t.STOCK_NAME = d.n)
-     WHEN MATCHED THEN UPDATE SET t.LOCKED_PRICE = :price, t.LOCKED_MARGIN = :margin, t.LOCKED_AT = SYSTIMESTAMP
-     WHEN NOT MATCHED THEN INSERT (STOCK_NAME, LOCKED_PRICE, LOCKED_MARGIN) VALUES (:name, :price, :margin)`,
+     WHEN MATCHED THEN UPDATE SET t.LOCKED_PRICE = :price, t.LOCKED_MARGIN = :margin, t.CHANGED_FLAG = :changed, t.LOCKED_AT = SYSTIMESTAMP
+     WHEN NOT MATCHED THEN INSERT (STOCK_NAME, LOCKED_PRICE, LOCKED_MARGIN, CHANGED_FLAG) VALUES (:name, :price, :margin, :changed)`,
     { name: stockName, price: price === null || price === undefined || price === '' ? null : Number(price),
-      margin: margin === null || margin === undefined || margin === '' ? null : Number(margin) }
+      margin: margin === null || margin === undefined || margin === '' ? null : Number(margin),
+      changed: changed ? 1 : 0 }
   );
 }
 // The "Block" button snapshots EVERY row currently on screen — for the full
@@ -1181,14 +1195,18 @@ async function upsertWholesalePriceLocksBulk(conn, prices) {
   const binds = clean.map(p => ({
     name: p.stock_name,
     price: p.price === null || p.price === undefined || p.price === '' ? null : Number(p.price),
-    margin: p.margin === null || p.margin === undefined || p.margin === '' ? null : Number(p.margin)
+    margin: p.margin === null || p.margin === undefined || p.margin === '' ? null : Number(p.margin),
+    // Carries over whatever the browser already knew about this row at the
+    // moment Block was clicked (true only if it was edited earlier in the
+    // same session) — Block itself never manufactures a "changed" row.
+    changed: p.changed ? 1 : 0
   }));
   await conn.executeMany(
     `MERGE INTO WHOLESALE_PRICE_LOCK t
      USING (SELECT :name AS n FROM dual) d
      ON (t.STOCK_NAME = d.n)
-     WHEN MATCHED THEN UPDATE SET t.LOCKED_PRICE = :price, t.LOCKED_MARGIN = :margin, t.LOCKED_AT = SYSTIMESTAMP
-     WHEN NOT MATCHED THEN INSERT (STOCK_NAME, LOCKED_PRICE, LOCKED_MARGIN) VALUES (:name, :price, :margin)`,
+     WHEN MATCHED THEN UPDATE SET t.LOCKED_PRICE = :price, t.LOCKED_MARGIN = :margin, t.CHANGED_FLAG = :changed, t.LOCKED_AT = SYSTIMESTAMP
+     WHEN NOT MATCHED THEN INSERT (STOCK_NAME, LOCKED_PRICE, LOCKED_MARGIN, CHANGED_FLAG) VALUES (:name, :price, :margin, :changed)`,
     binds
   );
 }
@@ -1231,7 +1249,11 @@ app.post('/api/wholesale/price-lock/update', async (req, res) => {
   if (!stock_name) return res.status(400).json({ error: 'stock_name is required' });
   try {
     await withConnection(async conn => {
-      await upsertWholesalePriceLock(conn, stock_name, price, margin);
+      // This endpoint only ever fires from an actual price/margin edit while
+      // blocked (see persistWholesaleLockIfBlocked in the frontend), so it's
+      // always a genuine change — unlike the initial Block snapshot, which
+      // isn't.
+      await upsertWholesalePriceLock(conn, stock_name, price, margin, true);
       await conn.commit();
     });
     res.json({ ok: true });
