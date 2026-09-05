@@ -2687,10 +2687,19 @@ app.delete('/api/items/:id', async (req, res) => {
        NAME   VARCHAR2(200)
      );
      CREATE TABLE SUPPLIER_STOCK (
-       STOCKID NUMBER NOT NULL,
-       SUPPID  NUMBER NOT NULL,
+       STOCKID   NUMBER NOT NULL,
+       SUPPID    NUMBER NOT NULL,
+       COST_NET  NUMBER,
+       PACKSIZE  NUMBER,
+       CATNO     VARCHAR2(100),   -- catalogue number, from VESUPPSTOCK.CATNO
+       PREFERRED NUMBER(1),       -- 1 = preferred supplier for this item, else not
+       STOCKNO   VARCHAR2(100),   -- product code, from VESTOCKNOS.STOCKNO
        PRIMARY KEY (STOCKID, SUPPID)
      );
+     -- If SUPPLIER_STOCK already exists from before, run:
+     --   ALTER TABLE SUPPLIER_STOCK ADD (CATNO VARCHAR2(100));
+     --   ALTER TABLE SUPPLIER_STOCK ADD (PREFERRED NUMBER(1));
+     --   ALTER TABLE SUPPLIER_STOCK ADD (STOCKNO VARCHAR2(100));
      CREATE TABLE SUPPLIER_LAST_DELIVERY (
        SUPPID           NUMBER PRIMARY KEY REFERENCES SUPPLIERS(SUPPID),
        LAST_DELIVERY_AT TIMESTAMP
@@ -3275,6 +3284,45 @@ app.get('/api/suppliers/:suppId/basic-list', async (req, res) => {
       { suppId, since }
     ));
     res.json({ items: lower(result.rows), weeks });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Place Order: name, sold, in stock, pack size, product code, catalogue
+//      number, preferred flag per item — feeds the tick/cross "add to order"
+//      screen. preferred query param: 'yes' | 'no' | omitted (both). ----
+app.get('/api/suppliers/:suppId/place-order-list', async (req, res) => {
+  const { suppId } = req.params;
+  const weeks = Number(req.query.weeks) || 4;
+  const preferred = (req.query.preferred || '').trim().toLowerCase(); // 'yes' | 'no' | ''
+  try {
+    const since = new Date(Date.now() - weeks * 7 * 86400000);
+    let preferredClause = '';
+    if (preferred === 'yes') preferredClause = 'AND ss.PREFERRED = 1';
+    else if (preferred === 'no') preferredClause = 'AND NVL(ss.PREFERRED, 0) != 1';
+    const result = await withConnection(conn => conn.execute(
+      `SELECT s.STOCKID, s.NAME, s.QUANTITY AS IN_STOCK,
+              ss.PACKSIZE, ss.CATNO, ss.STOCKNO,
+              NVL(ss.PREFERRED, 0) AS PREFERRED,
+              NVL(SUM(v.SELL_QTY), 0) AS SOLD
+       FROM SUPPLIER_STOCK ss
+       JOIN VESTOCK s ON s.STOCKID = ss.STOCKID
+       LEFT JOIN VESALES v ON v.STOCKID = ss.STOCKID AND v.TRANS_DATE >= :since
+       WHERE ss.SUPPID = :suppId ${preferredClause}
+       GROUP BY s.STOCKID, s.NAME, s.QUANTITY, ss.PACKSIZE, ss.CATNO, ss.STOCKNO, ss.PREFERRED
+       ORDER BY s.NAME`,
+      { suppId, since }
+    ));
+    const items = lower(result.rows).map(r => ({
+      stockid: r.stockid,
+      name: r.name,
+      in_stock: r.in_stock,
+      pack_size: r.packsize,
+      product_code: r.stockno,
+      catalogue_number: r.catno,
+      preferred: r.preferred === 1,
+      sold: r.sold
+    }));
+    res.json({ items, weeks });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
