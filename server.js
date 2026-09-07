@@ -5581,6 +5581,25 @@ app.delete('/api/whatsapp/contacts/:id', async (req, res) => {
     res.json({ ok: true });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
+// ---- Webhook verification (Meta calls this once, when you click "Verify and save") ----
+app.get('/api/whatsapp/webhook', (req, res) => {
+  const mode = req.query['hub.mode'];
+  const token = req.query['hub.verify_token'];
+  const challenge = req.query['hub.challenge'];
+
+  if (mode === 'subscribe' && token === process.env.WHATSAPP_VERIFY_TOKEN) {
+    return res.status(200).send(challenge);
+  }
+  res.sendStatus(403);
+});
+
+// ---- Webhook events (delivery statuses, incoming replies, template approval updates) ----
+app.post('/api/whatsapp/webhook', (req, res) => {
+  console.log('WhatsApp webhook event:', JSON.stringify(req.body));
+  // You don't have to do anything with this yet — just must respond 200
+  // fast, or Meta will retry and eventually disable the subscription.
+  res.sendStatus(200);
+});
 // ---- Send: uploads the attachment (if any) to Meta once, then fires one
 // approved-template message per saved contact and reports back a per-contact
 // result so the sender can see exactly who it reached and who it didn't. ----
