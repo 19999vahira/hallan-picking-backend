@@ -429,11 +429,11 @@ function isPortalFullyExempt(req) {
   if (/^\/api\/restaurant\/orders\/[^/]+\/mark-exported$/.test(req.path)) return true;
   if (req.path === '/api/vector-import/next') return true;
   if (req.method === 'POST' && /^\/api\/vector-import\/[^/]+\/status$/.test(req.path)) return true;
-  // Fired via navigator.sendBeacon() when a tab backgrounds/closes, to save
-  // the last few seconds of active time — the Beacon API cannot attach an
-  // Authorization header at all, so this one endpoint has to stay open.
-  // It only ever writes a small elapsed-seconds number, never reads data.
   if (req.method === 'POST' && /^\/api\/retail\/lists\/[^/]+\/track-time$/.test(req.path)) return true;
+  // Meta calls this directly (GET to verify, POST for webhook events) — it
+  // can't carry a portal login token, so it must bypass auth/IP/module
+  // checks entirely, same as the other machine-to-machine endpoints above.
+  if (req.path === '/api/whatsapp/webhook') return true;
   return false;
 }
 // The portal's own self-service endpoints (see who am I, see my IP, and —
