@@ -2706,6 +2706,22 @@ app.delete('/api/items/:id', async (req, res) => {
      );
    Password reuses the same APP_SETTINGS table as Wholesale Pricing, under
    a different key ('SUPPLIER_ORDERS_PASSWORD') — no extra table needed.
+
+   Place Order — reorder level / max stock level overrides:
+   VESTOCK.REORDERLEVEL / VESTOCK.MAXSTOCKLEVEL come from Vector and get
+   overwritten by the CSV sync every ~5 minutes (and are frequently blank
+   in Vector to begin with), so they can't be edited in place. Edits made
+   on the Place Order screen are instead stored in this separate table,
+   which the sync job never touches, and are joined back on top of the
+   VESTOCK values (override wins when present, otherwise fall back to
+   whatever VESTOCK currently has):
+     CREATE TABLE STOCK_LEVEL_OVERRIDES (
+       STOCKID         NUMBER PRIMARY KEY,
+       REORDER_LEVEL   NUMBER,
+       MAX_STOCK_LEVEL NUMBER,
+       UPDATED_AT      TIMESTAMP DEFAULT SYSTIMESTAMP,
+       UPDATED_BY      VARCHAR2(200)
+     );
    --------------------------------------------------------- */
 const DEFAULT_SUPPLIER_ORDERS_PASSWORD = 'hallan2026';
 async function getStoredSupplierOrdersPassword(conn) {
@@ -3288,14 +3304,32 @@ app.get('/api/suppliers/:suppId/basic-list', async (req, res) => {
 });
 
 // ---- Place Order: name, sold, in stock, pack size, product code, catalogue
-//      number, preferred flag per item — feeds the tick/cross "add to order"
-//      screen. preferred query param: 'yes' | 'no' | omitted (both). ----
+//      number, preferred flag, reorder/max stock levels, and a set of
+//      order-quantity suggestions (one per forecasting method) per item —
+//      feeds the tick/cross "add to order" screen.
+//      Query params:
+//        weeks         - sales history window used to work out demand (default 4)
+//        predict_weeks - how many weeks ahead we're ordering cover for
+//                        (default = weeks, so behaviour is unchanged unless
+//                        the "Predicted for" dropdown is set differently)
+//        preferred     - 'yes' | 'no' | omitted (both)
+//      All four methods are computed server-side and returned together
+//      (in `suggestions`) so the client can switch the method dropdown
+//      instantly without an extra round trip; weeks / predict_weeks
+//      changes still require a refetch since they change the underlying
+//      sales data window. ----
 app.get('/api/suppliers/:suppId/place-order-list', async (req, res) => {
   const { suppId } = req.params;
   const weeks = Number(req.query.weeks) || 4;
+  const predictWeeks = Number(req.query.predict_weeks) || weeks;
   const preferred = (req.query.preferred || '').trim().toLowerCase(); // 'yes' | 'no' | ''
   try {
-    const since = new Date(Date.now() - weeks * 7 * 86400000);
+    const now = Date.now();
+    const since = new Date(now - weeks * 7 * 86400000);
+    // Split the lookback window in half so the "Trend Weighted" method can
+    // tell whether sales are speeding up or slowing down within it — same
+    // 60/40 recent/older weighting used by the Advanced List.
+    const midSince = new Date(now - (weeks / 2) * 7 * 86400000);
     let preferredClause = '';
     if (preferred === 'yes') preferredClause = 'AND ss.PREFERRED = 1';
     else if (preferred === 'no') preferredClause = 'AND NVL(ss.PREFERRED, 0) != 1';
@@ -3303,26 +3337,154 @@ app.get('/api/suppliers/:suppId/place-order-list', async (req, res) => {
       `SELECT s.STOCKID, s.NAME, s.QUANTITY AS IN_STOCK,
               ss.PACKSIZE, ss.CATNO, ss.STOCKNO,
               NVL(ss.PREFERRED, 0) AS PREFERRED,
+              s.REORDERLEVEL AS VESTOCK_REORDER_LEVEL,
+              s.MAXSTOCKLEVEL AS VESTOCK_MAX_STOCK_LEVEL,
+              ov.REORDER_LEVEL AS OVERRIDE_REORDER_LEVEL,
+              ov.MAX_STOCK_LEVEL AS OVERRIDE_MAX_STOCK_LEVEL,
+              NVL(SUM(CASE WHEN v.TRANS_DATE >= :midSince THEN v.SELL_QTY ELSE 0 END), 0) AS RECENT_QTY,
+              NVL(SUM(CASE WHEN v.TRANS_DATE >= :since AND v.TRANS_DATE < :midSince THEN v.SELL_QTY ELSE 0 END), 0) AS OLDER_QTY,
               NVL(SUM(v.SELL_QTY), 0) AS SOLD
        FROM SUPPLIER_STOCK ss
        JOIN VESTOCK s ON s.STOCKID = ss.STOCKID
        LEFT JOIN VESALES v ON v.STOCKID = ss.STOCKID AND v.TRANS_DATE >= :since
+       LEFT JOIN STOCK_LEVEL_OVERRIDES ov ON ov.STOCKID = s.STOCKID
        WHERE ss.SUPPID = :suppId ${preferredClause}
-       GROUP BY s.STOCKID, s.NAME, s.QUANTITY, ss.PACKSIZE, ss.CATNO, ss.STOCKNO, ss.PREFERRED
+       GROUP BY s.STOCKID, s.NAME, s.QUANTITY, ss.PACKSIZE, ss.CATNO, ss.STOCKNO, ss.PREFERRED,
+                s.REORDERLEVEL, s.MAXSTOCKLEVEL, ov.REORDER_LEVEL, ov.MAX_STOCK_LEVEL
        ORDER BY s.NAME`,
-      { suppId, since }
+      { suppId, since, midSince }
     ));
-    const items = lower(result.rows).map(r => ({
-      stockid: r.stockid,
-      name: r.name,
-      in_stock: r.in_stock,
-      pack_size: r.packsize,
-      product_code: r.stockno,
-      catalogue_number: r.catno,
-      preferred: r.preferred === 1,
-      sold: r.sold
-    }));
-    res.json({ items, weeks });
+
+    const halfWeeks = weeks / 2;
+    const packsFor = (packSize, units) => {
+      if (!packSize || packSize <= 0) return 0;
+      return Math.max(0, Math.ceil(units / packSize));
+    };
+
+    const items = lower(result.rows).map(r => {
+      const packSize = r.packsize;
+      const inStock = Number(r.in_stock) || 0;
+      const sold = Number(r.sold) || 0;
+
+      const hasReorderOverride = r.override_reorder_level !== null && r.override_reorder_level !== undefined;
+      const hasMaxOverride = r.override_max_stock_level !== null && r.override_max_stock_level !== undefined;
+      const reorderLevel = hasReorderOverride ? r.override_reorder_level : r.vestock_reorder_level;
+      const maxStockLevel = hasMaxOverride ? r.override_max_stock_level : r.vestock_max_stock_level;
+
+      const flatRatePerWeek = weeks > 0 ? sold / weeks : 0;
+      const recentRatePerWeek = halfWeeks > 0 ? (Number(r.recent_qty) || 0) / halfWeeks : 0;
+      const olderRatePerWeek = halfWeeks > 0 ? (Number(r.older_qty) || 0) / halfWeeks : 0;
+      const trendRatePerWeek = 0.6 * recentRatePerWeek + 0.4 * olderRatePerWeek;
+
+      // Method 1 — Simple: flat sales rate over the lookback window,
+      // scaled up (or down) to the number of weeks being predicted for.
+      // This replaces the old "just divide sold by pack size" behaviour,
+      // which silently assumed predict_weeks === weeks.
+      const simplePacks = packsFor(packSize, flatRatePerWeek * predictWeeks);
+
+      // Method 2 — Min / Max: the classic reorder-point method. Only
+      // triggers an order once stock is at/below REORDERLEVEL, and then
+      // tops back up to MAXSTOCKLEVEL. Needs both levels to be set
+      // (via VESTOCK or the edited override) — otherwise there's nothing
+      // sensible to suggest, so it's left null rather than guessing.
+      let minmaxPacks = 0, minmaxUnits = 0, minmaxTriggered = null;
+      const levelsAvailable = reorderLevel !== null && reorderLevel !== undefined
+        && maxStockLevel !== null && maxStockLevel !== undefined;
+      if (levelsAvailable) {
+        minmaxTriggered = inStock <= reorderLevel;
+        minmaxUnits = minmaxTriggered ? Math.max(0, maxStockLevel - inStock) : 0;
+        minmaxPacks = packsFor(packSize, minmaxUnits);
+      }
+
+      // Method 3 — Trend Weighted: 60% weight on the more recent half of
+      // the lookback window, 40% on the older half (same weighting as the
+      // Advanced List), projected across the predicted window.
+      const trendPacks = packsFor(packSize, trendRatePerWeek * predictWeeks);
+
+      // Method 4 — Stock-Aware Velocity: like Simple, but nets off what's
+      // already sitting in stock so it doesn't over-order.
+      const velocityUnits = Math.max(0, (flatRatePerWeek * predictWeeks) - inStock);
+      const velocityPacks = packsFor(packSize, velocityUnits);
+
+      return {
+        stockid: r.stockid,
+        name: r.name,
+        in_stock: r.in_stock,
+        pack_size: packSize,
+        product_code: r.stockno,
+        catalogue_number: r.catno,
+        preferred: r.preferred === 1,
+        sold,
+        reorder_level: reorderLevel === null || reorderLevel === undefined ? null : reorderLevel,
+        max_stock_level: maxStockLevel === null || maxStockLevel === undefined ? null : maxStockLevel,
+        reorder_level_override: hasReorderOverride,
+        max_stock_level_override: hasMaxOverride,
+        reorder_level_vestock: r.vestock_reorder_level === null || r.vestock_reorder_level === undefined ? null : r.vestock_reorder_level,
+        max_stock_level_vestock: r.vestock_max_stock_level === null || r.vestock_max_stock_level === undefined ? null : r.vestock_max_stock_level,
+        minmax_triggered: minmaxTriggered,
+        suggestions: {
+          simple: simplePacks,
+          minmax: minmaxPacks,
+          trend: trendPacks,
+          velocity: velocityPacks
+        }
+      };
+    });
+    res.json({ items, weeks, predict_weeks: predictWeeks });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Reorder level / max stock level overrides (Place Order screen) ----
+// GET is not strictly needed since place-order-list already returns the
+// effective values, but is provided for completeness / other callers.
+app.get('/api/stock/:stockid/level-override', async (req, res) => {
+  const { stockid } = req.params;
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT STOCKID, REORDER_LEVEL, MAX_STOCK_LEVEL, UPDATED_AT, UPDATED_BY
+       FROM STOCK_LEVEL_OVERRIDES WHERE STOCKID = :stockid`,
+      { stockid }
+    ));
+    const rows = lower(result.rows);
+    res.json({ override: rows.length ? rows[0] : null });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.put('/api/stock/:stockid/level-override', async (req, res) => {
+  const { stockid } = req.params;
+  let { reorder_level, max_stock_level, updated_by } = req.body || {};
+  reorder_level = reorder_level === '' || reorder_level === undefined ? null : Number(reorder_level);
+  max_stock_level = max_stock_level === '' || max_stock_level === undefined ? null : Number(max_stock_level);
+  if ((reorder_level !== null && Number.isNaN(reorder_level)) || (max_stock_level !== null && Number.isNaN(max_stock_level))) {
+    return res.status(400).json({ error: 'reorder_level and max_stock_level must be numbers' });
+  }
+  try {
+    await withConnection(conn => conn.execute(
+      `MERGE INTO STOCK_LEVEL_OVERRIDES t
+       USING (SELECT :stockid AS k FROM dual) d
+       ON (t.STOCKID = d.k)
+       WHEN MATCHED THEN UPDATE SET t.REORDER_LEVEL = :reorder_level, t.MAX_STOCK_LEVEL = :max_stock_level,
+              t.UPDATED_AT = SYSTIMESTAMP, t.UPDATED_BY = :updated_by
+       WHEN NOT MATCHED THEN INSERT (STOCKID, REORDER_LEVEL, MAX_STOCK_LEVEL, UPDATED_AT, UPDATED_BY)
+              VALUES (d.k, :reorder_level, :max_stock_level, SYSTIMESTAMP, :updated_by)`,
+      { stockid, reorder_level, max_stock_level, updated_by: updated_by || null },
+      { autoCommit: true }
+    ));
+    res.json({ ok: true, stockid: Number(stockid), reorder_level, max_stock_level });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// Revert an item back to whatever VESTOCK (Vector) currently has, by
+// dropping its override row.
+app.delete('/api/stock/:stockid/level-override', async (req, res) => {
+  const { stockid } = req.params;
+  try {
+    await withConnection(conn => conn.execute(
+      `DELETE FROM STOCK_LEVEL_OVERRIDES WHERE STOCKID = :stockid`,
+      { stockid },
+      { autoCommit: true }
+    ));
+    res.json({ ok: true });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
