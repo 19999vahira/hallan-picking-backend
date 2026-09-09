@@ -281,15 +281,26 @@ function wordFuzzyMatches(queryWord, nameWords) {
 function scoreMatch(query, name) {
   const queryWords = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const nameWords = name.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  let matchedCount = 0;
   let totalDistance = 0;
   for (const qw of queryWords) {
-    if (!wordFuzzyMatches(qw, nameWords)) return null; // every query word must match something
-    // accumulate best-case distance for ranking purposes
+    // Previously: `if (!wordFuzzyMatches(...)) return null` — every single
+    // query word had to fuzzy-match something in the name, or the product
+    // was dropped from results entirely. That meant one extra/misphrased
+    // word (a size, a brand qualifier, plural vs singular) hid the exact
+    // product staff were looking for. Now: count how many words matched
+    // instead of requiring all of them, and only drop items where NOTHING
+    // in the query matched anything in the name.
+    if (!wordFuzzyMatches(qw, nameWords)) continue;
+    matchedCount++;
     let best = Infinity;
     for (const nw of nameWords) best = Math.min(best, levenshtein(qw, nw));
     totalDistance += best;
   }
-  return totalDistance;
+  if (matchedCount === 0) return null; // nothing in the query matched anything in this name
+  // Rank fully-matching names above partial ones, then by tightness of match.
+  const unmatchedPenalty = (queryWords.length - matchedCount) * 5;
+  return { matchedCount, distance: totalDistance + unmatchedPenalty };
 }
  
  
@@ -826,7 +837,7 @@ app.get('/api/stock/search', async (req, res) => {
          WHERE ${orClauses}
        )
        ORDER BY MATCH_COUNT DESC
-       FETCH FIRST 500 ROWS ONLY`,
+       FETCH FIRST 800 ROWS ONLY`,
       binds
     ));
  
@@ -834,8 +845,8 @@ app.get('/api/stock/search', async (req, res) => {
     const scored = candidates
       .map(row => ({ row, score: scoreMatch(q, row.name) }))
       .filter(x => x.score !== null)
-      .sort((a, b) => a.score - b.score)
-      .slice(0, 25)
+      .sort((a, b) => b.score.matchedCount - a.score.matchedCount || a.score.distance - b.score.distance)
+      .slice(0, 40)
       .map(x => x.row);
  
     res.json({ items: scored });
@@ -3474,6 +3485,39 @@ app.put('/api/stock/:stockid/level-override', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
+// Bulk version of the above, for the "Edit Reorder & Max Levels" list on
+// the Place Order screen, where staff can edit many items in one sitting —
+// sent as a single request/transaction rather than one PUT per row.
+app.put('/api/stock/level-overrides/bulk', async (req, res) => {
+  const { updates, updated_by } = req.body || {};
+  if (!Array.isArray(updates) || updates.length === 0) {
+    return res.status(400).json({ error: 'updates must be a non-empty array' });
+  }
+  try {
+    await withConnection(async conn => {
+      for (const u of updates) {
+        const stockid = Number(u.stockid);
+        if (!stockid) continue;
+        let reorder_level = u.reorder_level === '' || u.reorder_level === undefined || u.reorder_level === null ? null : Number(u.reorder_level);
+        let max_stock_level = u.max_stock_level === '' || u.max_stock_level === undefined || u.max_stock_level === null ? null : Number(u.max_stock_level);
+        if ((reorder_level !== null && Number.isNaN(reorder_level)) || (max_stock_level !== null && Number.isNaN(max_stock_level))) continue;
+        await conn.execute(
+          `MERGE INTO STOCK_LEVEL_OVERRIDES t
+           USING (SELECT :stockid AS k FROM dual) d
+           ON (t.STOCKID = d.k)
+           WHEN MATCHED THEN UPDATE SET t.REORDER_LEVEL = :reorder_level, t.MAX_STOCK_LEVEL = :max_stock_level,
+                  t.UPDATED_AT = SYSTIMESTAMP, t.UPDATED_BY = :updated_by
+           WHEN NOT MATCHED THEN INSERT (STOCKID, REORDER_LEVEL, MAX_STOCK_LEVEL, UPDATED_AT, UPDATED_BY)
+                  VALUES (d.k, :reorder_level, :max_stock_level, SYSTIMESTAMP, :updated_by)`,
+          { stockid, reorder_level, max_stock_level, updated_by: updated_by || null }
+        );
+      }
+      await conn.commit();
+    });
+    res.json({ ok: true, count: updates.length });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
 // Revert an item back to whatever VESTOCK (Vector) currently has, by
 // dropping its override row.
 app.delete('/api/stock/:stockid/level-override', async (req, res) => {
@@ -5321,7 +5365,7 @@ app.get('/api/restaurant/order/substitutes', restaurantAuthMiddleware, async (re
     const scored = candidates
       .map(row => ({ row, score: scoreMatch(q, row.name) }))
       .filter(x => x.score !== null)
-      .sort((a, b) => a.score - b.score)
+      .sort((a, b) => b.score.matchedCount - a.score.matchedCount || a.score.distance - b.score.distance)
       .slice(0, 4)
       .map(x => ({ stockid: x.row.stockid, item_name: x.row.name }));
     const items = await withConnection(conn => enrichWithWholesaleMeta(conn, scored.map(s => ({ stockid: s.stockid, item_name: s.item_name, qty: null }))));
@@ -5361,7 +5405,7 @@ app.get('/api/restaurant/order/search', restaurantAuthMiddleware, async (req, re
     const scored = candidates
       .map(row => ({ row, score: scoreMatch(q, row.name) }))
       .filter(x => x.score !== null)
-      .sort((a, b) => a.score - b.score)
+      .sort((a, b) => b.score.matchedCount - a.score.matchedCount || a.score.distance - b.score.distance)
       .slice(0, 30)
       .map(x => ({ stockid: x.row.stockid, item_name: x.row.name, qty: null }));
     const items = await withConnection(conn => enrichWithWholesaleMeta(conn, scored));
