@@ -5800,11 +5800,48 @@ app.get('/api/whatsapp/webhook', (req, res) => {
 });
 
 // ---- Webhook events (delivery statuses, incoming replies, template approval updates) ----
+// Nobody actively monitors this inbox, so every genuine incoming message gets
+// an instant auto-reply pointing the customer to a number that IS watched.
+// This is a plain free-text send, not a template — WhatsApp allows any
+// business-initiated free text within 24h of the customer's own message, no
+// Meta approval needed, so it goes out immediately with zero review delay.
+const WHATSAPP_AUTOREPLY_TEXT = 'Thanks for your message! This number isn\'t regularly monitored — for queries please contact us on WhatsApp: https://wa.me/447398511060';
+
 app.post('/api/whatsapp/webhook', (req, res) => {
   console.log('WhatsApp webhook event:', JSON.stringify(req.body));
-  // You don't have to do anything with this yet — just must respond 200
-  // fast, or Meta will retry and eventually disable the subscription.
+  // Respond 200 immediately — Meta retries (and eventually disables the
+  // subscription) if this doesn't return fast. The auto-reply send below
+  // happens after, fire-and-forget, so it never delays this response.
   res.sendStatus(200);
+
+  try {
+    const entry = (req.body.entry || [])[0];
+    const change = (entry && entry.changes || [])[0];
+    const value = change && change.value;
+    const messages = (value && value.messages) || [];
+    // `messages` is only present on genuine incoming customer messages —
+    // delivery/read status updates and template approval events use a
+    // different payload shape (`statuses`, not `messages`), so this
+    // condition alone keeps the auto-reply from firing on those.
+    for (const msg of messages) {
+      const from = msg.from;
+      if (!from) continue;
+      whatsappApi('/messages', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          messaging_product: 'whatsapp',
+          to: from,
+          type: 'text',
+          text: { body: WHATSAPP_AUTOREPLY_TEXT }
+        })
+      }).catch(e => console.error('Auto-reply send failed for', from, e.message));
+    }
+  } catch (e) {
+    // Never let a malformed/unexpected webhook payload crash the process —
+    // this whole block is best-effort on top of the 200 already sent above.
+    console.error('Auto-reply handling error:', e.message);
+  }
 });
 // ---- Send: uploads the attachment (if any) to Meta once, then fires one
 // approved-template message per saved contact and reports back a per-contact
