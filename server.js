@@ -5805,7 +5805,7 @@ app.get('/api/whatsapp/webhook', (req, res) => {
 // This is a plain free-text send, not a template — WhatsApp allows any
 // business-initiated free text within 24h of the customer's own message, no
 // Meta approval needed, so it goes out immediately with zero review delay.
-const WHATSAPP_AUTOREPLY_TEXT = 'Thanks for your message! This number isn\'t regularly monitored — for queries please contact us on WhatsApp: https://wa.me/447398511060';
+const WHATSAPP_AUTOREPLY_TEXT = 'Thanks for your message! This number isn\'t regularly monitored — for queries please contact us on WhatsApp: https://wa.me/447718041859';
 
 app.post('/api/whatsapp/webhook', (req, res) => {
   console.log('WhatsApp webhook event:', JSON.stringify(req.body));
