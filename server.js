@@ -24,6 +24,16 @@ const AdmZip = require('adm-zip');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 
+// Used to build full public URLs (e.g. the PDF library's shareable links)
+// that need to work when fetched by something outside the browser — Meta's
+// servers loading a WhatsApp button link, for instance — which can't
+// resolve a relative path the way a browser tab on the portal can.
+// Render sets RENDER_EXTERNAL_URL automatically to this service's own
+// https://xxx.onrender.com address, so this needs no manual setup in the
+// normal case; WHATSAPP_PUBLIC_BASE_URL is only there as a manual override
+// (e.g. if this ever sits behind a custom domain instead of *.onrender.com).
+const PORTAL_PUBLIC_BASE_URL = (process.env.WHATSAPP_PUBLIC_BASE_URL || process.env.RENDER_EXTERNAL_URL || 'https://hallan-picking-backend.onrender.com').replace(/\/$/, '');
+
 // ---- Restaurant order XML export (pull-based) ----
 // Render can't reach the shop's local network directly (no port forwarding
 // set up, and we deliberately avoided it for security). So instead of
@@ -445,6 +455,14 @@ function isPortalFullyExempt(req) {
   // can't carry a portal login token, so it must bypass auth/IP/module
   // checks entirely, same as the other machine-to-machine endpoints above.
   if (req.path === '/api/whatsapp/webhook') return true;
+  // Public PDF library links (used as WhatsApp template "Visit Website"
+  // button URLs) — Meta's servers and customers' phones fetch these
+  // directly with no portal login of any kind, so this must bypass
+  // auth/IP/module checks the same way the webhook does above. Note this
+  // ONLY matches the '/file/<name>' serve path (GET) — the sibling
+  // upload/list/delete routes under '/api/wholesale/flyer/pdfs' deliberately
+  // do NOT match this and stay behind the normal staff login below.
+  if (req.method === 'GET' && /^\/api\/wholesale\/flyer\/pdfs\/file\/[^/]+$/.test(req.path)) return true;
   return false;
 }
 // The portal's own self-service endpoints (see who am I, see my IP, and —
@@ -1819,6 +1837,175 @@ app.post('/api/wholesale/flyer/images/delete', async (req, res) => {
   } catch (e) {
     console.error(e);
     res.status(500).json({ error: e.message });
+  }
+});
+
+/* ---------------------------------------------------------
+   PDF LIBRARY — uploadable flyers/documents with a public link
+   Lets staff upload any number of named PDFs (e.g. the wholesale colour
+   flyer, weekly offers) and get back a permanent public URL for each —
+   used as the "Visit Website" button link on WhatsApp templates, which
+   Meta must be able to fetch with no login/session at all.
+
+   Stored as a BLOB in Oracle rather than on Render's filesystem, because
+   Render's disk is ephemeral — anything written directly to disk is wiped
+   on every redeploy/restart. This follows the exact same "row per slot,
+   re-upload overwrites" pattern as WHOLESALE_FLYER_IMAGES above, just
+   with a BLOB instead of a CLOB since a PDF is binary, not a data-URL
+   string.
+
+   FILENAME doubles as both the primary key AND the public URL segment
+   (see the serve route below), so it's sanitised on upload to only ever
+   contain characters that are safe in a URL and in most filesystems —
+   this also blocks path-traversal attempts like "../../something".
+
+   Requires this table:
+     CREATE TABLE WHOLESALE_FLYER_PDFS (
+       FILENAME     VARCHAR2(300) PRIMARY KEY,
+       PDF_DATA     BLOB NOT NULL,
+       UPDATED_AT   TIMESTAMP DEFAULT SYSTIMESTAMP
+     );
+   --------------------------------------------------------- */
+function sanitisePdfFilename(raw) {
+  const base = String(raw || '').trim()
+    .replace(/\.pdf$/i, '')              // strip a trailing .pdf if they typed one — added back below
+    .replace(/[^a-zA-Z0-9._-]+/g, '-')   // anything not alphanumeric/dot/dash/underscore becomes a dash
+    .replace(/^-+|-+$/g, '');            // trim leading/trailing dashes left over from the replace above
+  return base ? `${base}.pdf` : '';
+}
+
+// ---- Upload (or overwrite) a PDF. Staff-only — sits behind the normal
+// portal login + 'wholesale' module permission, same as everything else
+// under /api/wholesale/. ----
+// Body: { filename: 'wholesale-colour-flyer', pdf_base64: '<base64, no data: prefix>' }
+app.post('/api/wholesale/flyer/pdfs', async (req, res) => {
+  const { filename, pdf_base64 } = req.body || {};
+  const safeName = sanitisePdfFilename(filename);
+  if (!safeName) return res.status(400).json({ error: 'A valid filename is required' });
+  if (!pdf_base64) return res.status(400).json({ error: 'pdf_base64 is required' });
+  let buffer;
+  try {
+    buffer = Buffer.from(pdf_base64, 'base64');
+    if (buffer.length === 0) throw new Error('empty file');
+    // %PDF is the first 4 bytes of every real PDF — cheap sanity check so
+    // an accidental non-PDF upload fails loudly here instead of silently
+    // serving a broken file to customers later.
+    if (buffer.slice(0, 4).toString('ascii') !== '%PDF') {
+      return res.status(400).json({ error: 'That file does not look like a valid PDF' });
+    }
+  } catch (e) {
+    return res.status(400).json({ error: 'pdf_base64 could not be decoded' });
+  }
+  try {
+    await withConnection(async conn => {
+      const existing = await conn.execute(
+        `SELECT FILENAME FROM WHOLESALE_FLYER_PDFS WHERE FILENAME = :filename`,
+        { filename: safeName }
+      );
+      if (existing.rows.length === 0) {
+        await conn.execute(
+          `INSERT INTO WHOLESALE_FLYER_PDFS (FILENAME, PDF_DATA, UPDATED_AT) VALUES (:filename, :pdf_data, SYSTIMESTAMP)`,
+          { filename: safeName, pdf_data: { val: buffer, type: oracledb.BLOB } },
+          { autoCommit: true }
+        );
+      } else {
+        await conn.execute(
+          `UPDATE WHOLESALE_FLYER_PDFS SET PDF_DATA = :pdf_data, UPDATED_AT = SYSTIMESTAMP WHERE FILENAME = :filename`,
+          { pdf_data: { val: buffer, type: oracledb.BLOB }, filename: safeName },
+          { autoCommit: true }
+        );
+      }
+    });
+    const publicUrl = `${PORTAL_PUBLIC_BASE_URL}/api/wholesale/flyer/pdfs/file/${encodeURIComponent(safeName)}`;
+    res.json({ ok: true, filename: safeName, url: publicUrl });
+  } catch (e) {
+    console.error('PDF upload error', e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ---- List all uploaded PDFs (for the admin management screen). Staff-only. ----
+app.get('/api/wholesale/flyer/pdfs', async (req, res) => {
+  try {
+    const files = await withConnection(async conn => {
+      const result = await conn.execute(
+        `SELECT FILENAME, UPDATED_AT FROM WHOLESALE_FLYER_PDFS ORDER BY UPDATED_AT DESC`
+      );
+      return lower(result.rows).map(r => ({
+        filename: r.filename,
+        updated_at: r.updated_at,
+        url: `${PORTAL_PUBLIC_BASE_URL}/api/wholesale/flyer/pdfs/file/${encodeURIComponent(r.filename)}`
+      }));
+    });
+    res.json({ files });
+  } catch (e) {
+    console.error('PDF list error', e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ---- Delete a PDF. Staff-only. POST + body rather than a DELETE verb on
+// the filename path, for the same reason as the flyer-images delete route
+// above (keeps this one consistently behind normal auth, unlike the public
+// serve route below which deliberately lives at a different path). ----
+app.post('/api/wholesale/flyer/pdfs/delete', async (req, res) => {
+  const { filename } = req.body || {};
+  const safeName = sanitisePdfFilename(filename);
+  if (!safeName) return res.status(400).json({ error: 'A valid filename is required' });
+  try {
+    await withConnection(conn => conn.execute(
+      `DELETE FROM WHOLESALE_FLYER_PDFS WHERE FILENAME = :filename`,
+      { filename: safeName },
+      { autoCommit: true }
+    ));
+    res.json({ ok: true });
+  } catch (e) {
+    console.error('PDF delete error', e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ---- Public serve route — NO auth, NO login, NO IP allowlist. ----
+// This is the one customers'/Meta's requests actually hit (via the
+// WhatsApp template's "Visit Website" button, or any other shared link).
+// It lives under its own '/file/' segment specifically so it can be
+// exempted by an exact path-shape check in isPortalFullyExempt() below
+// without accidentally also exempting the staff-only list/upload/delete
+// routes above, which all share the '/api/wholesale/flyer/pdfs' prefix.
+app.get('/api/wholesale/flyer/pdfs/file/:filename', async (req, res) => {
+  const safeName = sanitisePdfFilename(req.params.filename);
+  if (!safeName) return res.status(400).send('Invalid filename');
+  try {
+    const buffer = await withConnection(async conn => {
+      const result = await conn.execute(
+        `SELECT PDF_DATA FROM WHOLESALE_FLYER_PDFS WHERE FILENAME = :filename`,
+        { filename: safeName }
+      );
+      if (result.rows.length === 0) return null;
+      const lob = result.rows[0][0];
+      // oracledb gives BLOBs back as a Lob stream by default — read it fully
+      // into a Buffer before sending, same idea as the CLOB .getData() calls
+      // used for the flyer images above, just for binary data instead.
+      const chunks = [];
+      return await new Promise((resolve, reject) => {
+        lob.on('data', chunk => chunks.push(chunk));
+        lob.on('end', () => resolve(Buffer.concat(chunks)));
+        lob.on('error', reject);
+      });
+    });
+    if (!buffer) return res.status(404).send('Not found');
+    res.set('Content-Type', 'application/pdf');
+    // 'inline' so it opens in-browser/in-WhatsApp's own PDF viewer rather
+    // than forcing a download prompt — better fit for a "Visit Website"
+    // button someone taps expecting to just see the flyer.
+    res.set('Content-Disposition', `inline; filename="${safeName}"`);
+    // These are public marketing PDFs, safe to let browsers/CDNs cache —
+    // cuts repeat load time for a flyer that gets tapped by many customers.
+    res.set('Cache-Control', 'public, max-age=3600');
+    res.send(buffer);
+  } catch (e) {
+    console.error('PDF serve error', e);
+    res.status(500).send('Server error');
   }
 });
 
