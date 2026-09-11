@@ -121,6 +121,16 @@ app.use('/staff-portal', express.static(path.join(__dirname, 'staff-portal-front
     if (filePath.endsWith('.html')) res.setHeader('Cache-Control', 'no-cache');
   }
 }));
+
+// Serves the standalone WhatsApp Embedded Signup / coexistence connect page
+// at /whatsapp-connect/ — a one-off setup page, not part of the main portal,
+// used once to link a phone number for coexistence with the Cloud API.
+app.use('/whatsapp-connect', express.static(path.join(__dirname, 'whatsapp-connect-frontend'), {
+  maxAge: '1d',
+  setHeaders: (res, filePath) => {
+    if (filePath.endsWith('.html')) res.setHeader('Cache-Control', 'no-cache');
+  }
+}));
  
 const PORT = process.env.PORT || 3000;
 const JWT_SECRET = process.env.JWT_SECRET || 'change-me-in-render-env-vars';
@@ -6030,6 +6040,50 @@ app.post('/api/whatsapp/webhook', (req, res) => {
     console.error('Auto-reply handling error:', e.message);
   }
 });
+
+// ---- Embedded Signup code exchange — used once per number, from the
+// /whatsapp-connect page, to link coexistence for a new number. Exchanges
+// the short-lived code (30 second TTL) for a permanent business token via
+// Meta's own oauth endpoint. Doesn't touch Oracle or the existing broadcast
+// feature at all — it only logs the result so you can copy the token and
+// phone_number_id into WHATSAPP_ACCESS_TOKEN / WHATSAPP_PHONE_NUMBER_ID
+// yourself. Requires WHATSAPP_APP_SECRET as an env var (App Dashboard >
+// App settings > Basic > App secret — different from WHATSAPP_ACCESS_TOKEN).
+app.post('/api/whatsapp/embedded-signup/exchange', async (req, res) => {
+  const { code, phone_number_id, waba_id } = req.body || {};
+  if (!code) return res.status(400).json({ error: 'Missing code' });
+  if (!process.env.WHATSAPP_APP_SECRET) {
+    return res.status(500).json({ error: 'WHATSAPP_APP_SECRET is not set as an environment variable yet.' });
+  }
+
+  try {
+    const params = new URLSearchParams({
+      client_id: '1834320277742646',
+      client_secret: process.env.WHATSAPP_APP_SECRET,
+      code
+    });
+    const r = await fetch(`https://graph.facebook.com/v26.0/oauth/access_token?${params.toString()}`);
+    const data = await r.json().catch(() => ({}));
+
+    if (!r.ok) {
+      const msg = (data && data.error && data.error.message) || `Token exchange failed (${r.status})`;
+      console.error('WhatsApp embedded signup exchange error:', data);
+      return res.status(400).json({ error: msg });
+    }
+
+    console.log('=== WhatsApp Embedded Signup — coexistence connected ===');
+    console.log('phone_number_id:', phone_number_id || '(not sent)');
+    console.log('waba_id:', waba_id || '(not sent)');
+    console.log('access_token:', data.access_token);
+    console.log('=========================================================');
+
+    res.json({ ok: true });
+  } catch (e) {
+    console.error('WhatsApp embedded signup exchange error:', e.message);
+    res.status(500).json({ error: e.message });
+  }
+});
+
 // ---- Send: uploads the attachment (if any) to Meta once, then fires one
 // approved-template message per saved contact and reports back a per-contact
 // result so the sender can see exactly who it reached and who it didn't. ----
