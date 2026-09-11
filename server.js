@@ -6032,8 +6032,10 @@ app.post('/api/management/locations/:id/check', managementAuthMiddleware, async 
                                     (body has one {{1}} variable for the message)
      WHATSAPP_TEMPLATE_IMAGE     — approved template name with an IMAGE header
                                     plus the same {{1}} body variable
-     WHATSAPP_TEMPLATE_DOCUMENT  — approved template name with a DOCUMENT header
-                                    plus the same {{1}} body variable
+                                    (document attachments are no longer supported —
+                                    the approved template's document header was
+                                    removed in Meta Business Manager, so only
+                                    plain-text and image sends are wired up now)
      WHATSAPP_TEMPLATE_LANGUAGE  — language code the templates were submitted
                                     in, e.g. "en_GB" (defaults to en_GB below)
    WHY TEMPLATES, NOT FREE-TEXT: WhatsApp only allows free-form (non-template)
@@ -6216,10 +6218,15 @@ app.post('/api/whatsapp/send', async (req, res) => {
     // an attachment (a short caption line works fine).
     return res.status(400).json({ error: 'Write a message — it fills the template, so it\'s required even when attaching a file' });
   }
-  const mediaKind = attachment && attachment.data ? ((attachment.mimeType || '').startsWith('image/') ? 'image' : 'document') : null;
-  const templateEnvKey = mediaKind === 'image' ? 'WHATSAPP_TEMPLATE_IMAGE'
-    : mediaKind === 'document' ? 'WHATSAPP_TEMPLATE_DOCUMENT'
-    : 'WHATSAPP_TEMPLATE_TEXT';
+  // Document attachments are no longer supported — the approved template's
+  // document header was removed in Meta Business Manager, so an attachment
+  // is only accepted here if it's an image. Anything else is rejected up
+  // front rather than sent through and failing at Meta's end.
+  if (attachment && attachment.data && !((attachment.mimeType || '').startsWith('image/'))) {
+    return res.status(400).json({ error: 'Only image attachments are supported — the document template was removed. Please attach an image or send text only.' });
+  }
+  const mediaKind = attachment && attachment.data ? 'image' : null;
+  const templateEnvKey = mediaKind === 'image' ? 'WHATSAPP_TEMPLATE_IMAGE' : 'WHATSAPP_TEMPLATE_TEXT';
   const templateName = process.env[templateEnvKey];
   if (!templateName) {
     return res.status(500).json({ error: `No approved template configured for this send — set the ${templateEnvKey} environment variable to your approved template name.` });
@@ -6253,8 +6260,6 @@ app.post('/api/whatsapp/send', async (req, res) => {
     const components = [];
     if (mediaId && mediaKind === 'image') {
       components.push({ type: 'header', parameters: [{ type: 'image', image: { id: mediaId } }] });
-    } else if (mediaId && mediaKind === 'document') {
-      components.push({ type: 'header', parameters: [{ type: 'document', document: { id: mediaId, filename: attachment.filename || 'attachment' } }] });
     }
     components.push({ type: 'body', parameters: [{ type: 'text', text }] });
 
