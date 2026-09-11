@@ -6176,7 +6176,7 @@ app.post('/api/whatsapp/embedded-signup/exchange', async (req, res) => {
     const params = new URLSearchParams({
       client_id: '1834320277742646',
       client_secret: process.env.WHATSAPP_APP_SECRET,
-      redirect_uri: 'https://portal.hallans.co.uk/',
+      redirect_uri: 'https://portal.hallans.co.uk/picking-sheets/',
       code
     });
     const r = await fetch(`https://graph.facebook.com/v26.0/oauth/access_token?${params.toString()}`);
