@@ -4613,9 +4613,103 @@ app.get('/api/staff/departments', async (req, res) => {
 
 app.get('/api/staff/health', (req, res) => res.json({ status: 'ok', area: 'staff-portal' }));
 
-// ---- Login: { employeeId, password } ----
+/* ---------------------------------------------------------
+   STAFF LOGIN 2FA (email code) — same two-step pattern as the Portal
+   login above (PORTAL_USERS / PORTAL_LOGIN_OTP): step 1 checks the
+   password and, if correct, emails a 6-digit code instead of handing
+   back a token straight away; step 2 (/api/staff/login/verify) checks
+   that code and only then issues the JWT. This applies uniformly to
+   /api/staff/login, /api/staff/signup and /api/staff/forgot-password —
+   all three now end by calling beginStaffOtp() instead of signing a
+   token directly, so there is exactly one place (verify, below) that
+   ever hands out a Rota session.
+
+   staff_employees already has an EMAIL column (used elsewhere in the
+   Staff Portal), so no schema change is needed there — this reuses
+   whatever email HR already has on file for that Employee ID. If it's
+   ever blank, login is refused with a clear message rather than
+   silently skipping 2FA.
+
+   Requires one new Oracle table — run this once (e.g. via DBeaver):
+
+     CREATE TABLE STAFF_LOGIN_OTP (
+       OTP_ID      NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+       EMPLOYEE_ID VARCHAR2(50) NOT NULL,
+       CODE_HASH   VARCHAR2(200) NOT NULL,
+       EXPIRES_AT  TIMESTAMP NOT NULL,
+       ATTEMPTS    NUMBER(2) DEFAULT 0 NOT NULL,
+       CREATED_AT  TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+     );
+   --------------------------------------------------------- */
+const STAFF_OTP_TTL_MINUTES = 10;
+const STAFF_OTP_MAX_ATTEMPTS = 5;
+
+// Sends the 6-digit code for `emp` (a lower-cased staff_employees row) and
+// returns the { ok:true, requiresOtp:true, employeeId } shape every one of
+// login/signup/forgot-password now responds with. Throws (caller should
+// wrap in try/catch) if the email fails to send, since a code that never
+// arrives would otherwise strand the person mid-login.
+async function beginStaffOtp(conn, emp) {
+  if (!emp.email) {
+    return { ok: false, error: 'No email on file for this account — ask HR to add one to your Employee record before you can sign in.' };
+  }
+  const code = generateOtpCode();
+  const codeHash = await bcrypt.hash(code, 10);
+  await conn.execute(
+    `DELETE FROM STAFF_LOGIN_OTP WHERE EMPLOYEE_ID = :id`, { id: emp.employee_id },
+    { autoCommit: true }
+  );
+  await conn.execute(
+    `INSERT INTO STAFF_LOGIN_OTP (EMPLOYEE_ID, CODE_HASH, EXPIRES_AT)
+     VALUES (:id, :codeHash, CURRENT_TIMESTAMP + INTERVAL '${STAFF_OTP_TTL_MINUTES}' MINUTE)`,
+    { id: emp.employee_id, codeHash },
+    { autoCommit: true }
+  );
+  try {
+    await sendMail({
+      to: emp.email,
+      subject: 'Hallan Rota — your sign-in code',
+      text: `Your sign-in code is ${code}. It expires in ${STAFF_OTP_TTL_MINUTES} minutes. If this wasn't you, ignore this email.`
+    });
+  } catch (mailErr) {
+    console.error('staff OTP email failed', mailErr);
+    return { ok: false, error: "Couldn't send the code email — check BREVO_API_KEY/MAIL_FROM, or try again" };
+  }
+  return { ok: true, requiresOtp: true, employeeId: emp.employee_id };
+}
+
+// Shared by login/signup/forgot-password/verify — the token + emp payload
+// shape the front end has always expected.
+function issueStaffToken(emp) {
+  const role = deriveRoleFromDepartment(emp.department);
+  const token = jwt.sign(
+    { employeeId: emp.employee_id, role, name: emp.full_name },
+    JWT_SECRET,
+    { expiresIn: TOKEN_TTL }
+  );
+  return {
+    ok: true,
+    token,
+    emp: {
+      id: emp.employee_id,
+      name: emp.full_name,
+      email: emp.email,
+      department: emp.department,
+      position: emp.position,
+      phone: emp.phone,
+      holidayAllocation: emp.holiday_allocation,
+      holidayTaken: emp.holiday_taken,
+      holidayBalance: emp.holiday_balance
+    },
+    role,
+    isAdmin: role === 'hr',
+    isManager: role === 'manager'
+  };
+}
+
+// ---- Login, step 1: { employeeId, password } -> emails a 6-digit code.
 // Role comes entirely from the employee's real department on file —
-// nothing about role or department is ever asked at login.
+// nothing about role or department is ever asked at login. ----
 app.post('/api/staff/login', async (req, res) => {
   const { employeeId, password } = req.body || {};
   if (!employeeId || !password) {
@@ -4657,32 +4751,7 @@ app.post('/api/staff/login', async (req, res) => {
       }
       if (!passwordOk) return { ok: false, error: 'Incorrect password' };
 
-      const role = deriveRoleFromDepartment(emp.department);
-
-      const token = jwt.sign(
-        { employeeId: emp.employee_id, role, name: emp.full_name },
-        JWT_SECRET,
-        { expiresIn: TOKEN_TTL }
-      );
-
-      return {
-        ok: true,
-        token,
-        emp: {
-          id: emp.employee_id,
-          name: emp.full_name,
-          email: emp.email,
-          department: emp.department,
-          position: emp.position,
-          phone: emp.phone,
-          holidayAllocation: emp.holiday_allocation,
-          holidayTaken: emp.holiday_taken,
-          holidayBalance: emp.holiday_balance
-        },
-        role,
-        isAdmin: role === 'hr',
-        isManager: role === 'manager'
-      };
+      return beginStaffOtp(conn, emp);
     });
 
     if (!result.ok) return res.status(401).json(result);
@@ -4690,6 +4759,94 @@ app.post('/api/staff/login', async (req, res) => {
   } catch (err) {
     console.error('staff login error', err);
     res.status(500).json({ ok: false, error: 'Login failed, please try again' });
+  }
+});
+
+// ---- Login, step 2: { employeeId, code } -> JWT. Completes login, signup
+// AND forgot-password alike, since all three now funnel through
+// beginStaffOtp() above and land here to actually get a session. ----
+app.post('/api/staff/login/verify', async (req, res) => {
+  const { employeeId, code } = req.body || {};
+  const enteredCode = String(code || '').trim();
+  if (!employeeId || !enteredCode) return res.status(400).json({ ok: false, error: 'Enter the code from your email' });
+  try {
+    const result = await withConnection(async (conn) => {
+      const otpResult = await conn.execute(
+        `SELECT OTP_ID, CODE_HASH, EXPIRES_AT, ATTEMPTS FROM STAFF_LOGIN_OTP WHERE EMPLOYEE_ID = :id ORDER BY OTP_ID DESC`,
+        { id: employeeId }
+      );
+      const otpRows = lower(otpResult.rows);
+      const otp = otpRows[0];
+      if (!otp) return { ok: false, error: 'No code pending — please sign in again' };
+      if (otpRows.length > 1) {
+        await conn.execute(
+          `DELETE FROM STAFF_LOGIN_OTP WHERE EMPLOYEE_ID = :id AND OTP_ID != :keepId`,
+          { id: employeeId, keepId: otp.otp_id },
+          { autoCommit: true }
+        );
+      }
+      if (new Date(otp.expires_at).getTime() < Date.now()) {
+        await conn.execute(`DELETE FROM STAFF_LOGIN_OTP WHERE OTP_ID = :id`, { id: otp.otp_id }, { autoCommit: true });
+        return { ok: false, error: 'Code expired — please sign in again' };
+      }
+      if (otp.attempts >= STAFF_OTP_MAX_ATTEMPTS) {
+        await conn.execute(`DELETE FROM STAFF_LOGIN_OTP WHERE OTP_ID = :id`, { id: otp.otp_id }, { autoCommit: true });
+        return { ok: false, error: 'Too many attempts — please sign in again' };
+      }
+      const codeOk = await bcrypt.compare(enteredCode, otp.code_hash);
+      if (!codeOk) {
+        await conn.execute(
+          `UPDATE STAFF_LOGIN_OTP SET ATTEMPTS = ATTEMPTS + 1 WHERE OTP_ID = :id`, { id: otp.otp_id }, { autoCommit: true }
+        );
+        return { ok: false, error: 'Incorrect code' };
+      }
+
+      const empRs = await conn.execute(
+        `SELECT employee_id, full_name, email, department, position, phone,
+                holiday_allocation, holiday_taken, holiday_balance
+           FROM staff_employees WHERE employee_id = :id AND active = 1`,
+        { id: employeeId }
+      );
+      if (empRs.rows.length === 0) return { ok: false, error: 'Employee not found' };
+      const emp = lower(empRs.rows)[0];
+
+      await conn.execute(`DELETE FROM STAFF_LOGIN_OTP WHERE OTP_ID = :id`, { id: otp.otp_id }, { autoCommit: true });
+
+      return issueStaffToken(emp);
+    });
+
+    if (!result.ok) return res.status(401).json(result);
+    res.json(result);
+  } catch (err) {
+    console.error('staff login verify error', err);
+    res.status(500).json({ ok: false, error: 'Verification failed, please try again' });
+  }
+});
+
+// ---- Resend code: { employeeId } -> re-sends a fresh code for a login
+// already in progress (e.g. the first email got lost/delayed). Deliberately
+// does NOT re-check the password — step 1 already proved that — only that
+// this employee is still a real, active account. ----
+app.post('/api/staff/login/resend-code', async (req, res) => {
+  const { employeeId } = req.body || {};
+  if (!employeeId) return res.status(400).json({ ok: false, error: 'Missing employee ID' });
+  try {
+    const result = await withConnection(async (conn) => {
+      const empRs = await conn.execute(
+        `SELECT employee_id, full_name, email, department, position, phone,
+                holiday_allocation, holiday_taken, holiday_balance
+           FROM staff_employees WHERE employee_id = :id AND active = 1`,
+        { id: employeeId }
+      );
+      if (empRs.rows.length === 0) return { ok: false, error: 'Employee not found' };
+      const emp = lower(empRs.rows)[0];
+      return beginStaffOtp(conn, emp);
+    });
+    if (!result.ok) return res.status(400).json(result);
+    res.json(result);
+  } catch (err) {
+    console.error('staff resend-code error', err);
+    res.status(500).json({ ok: false, error: 'Could not resend the code, please try again' });
   }
 });
 
@@ -4738,8 +4895,6 @@ app.post('/api/staff/signup', async (req, res) => {
         return { ok: false, error: 'An account already exists for this Employee ID. Log in instead, or ask HR to reset your password.' };
       }
 
-      const role = deriveRoleFromDepartment(emp.department);
-
       const hash = await bcrypt.hash(password, 10);
       await conn.execute(
         `INSERT INTO staff_auth (employee_id, password_hash) VALUES (:id, :hash)`,
@@ -4747,30 +4902,10 @@ app.post('/api/staff/signup', async (req, res) => {
         { autoCommit: true }
       );
 
-      const token = jwt.sign(
-        { employeeId: emp.employee_id, role, name: emp.full_name },
-        JWT_SECRET,
-        { expiresIn: TOKEN_TTL }
-      );
-
-      return {
-        ok: true,
-        token,
-        emp: {
-          id: emp.employee_id,
-          name: emp.full_name,
-          email: emp.email,
-          department: emp.department,
-          position: emp.position,
-          phone: emp.phone,
-          holidayAllocation: emp.holiday_allocation,
-          holidayTaken: emp.holiday_taken,
-          holidayBalance: emp.holiday_balance
-        },
-        role,
-        isAdmin: role === 'hr',
-        isManager: role === 'manager'
-      };
+      // Account created — same 2FA step as a normal login rather than an
+      // immediate token, so a brand-new account is protected by the email
+      // code from the very first sign-in.
+      return beginStaffOtp(conn, emp);
     });
 
     if (!result.ok) return res.status(400).json(result);
@@ -4840,32 +4975,11 @@ app.post('/api/staff/forgot-password', async (req, res) => {
         );
       }
 
-      const role = deriveRoleFromDepartment(emp.department);
-
-      const token = jwt.sign(
-        { employeeId: emp.employee_id, role, name: emp.full_name },
-        JWT_SECRET,
-        { expiresIn: TOKEN_TTL }
-      );
-
-      return {
-        ok: true,
-        token,
-        emp: {
-          id: emp.employee_id,
-          name: emp.full_name,
-          email: emp.email,
-          department: emp.department,
-          position: emp.position,
-          phone: emp.phone,
-          holidayAllocation: emp.holiday_allocation,
-          holidayTaken: emp.holiday_taken,
-          holidayBalance: emp.holiday_balance
-        },
-        role,
-        isAdmin: role === 'hr',
-        isManager: role === 'manager'
-      };
+      // Password reset — same 2FA step as a normal login rather than an
+      // immediate token, since knowing the department (this endpoint's
+      // whole trust model) is weaker proof of identity than a real
+      // password, and shouldn't skip the code check a real login gets.
+      return beginStaffOtp(conn, emp);
     });
 
     if (!result.ok) return res.status(400).json(result);
