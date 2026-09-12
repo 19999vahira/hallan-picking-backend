@@ -1326,6 +1326,232 @@ app.post('/api/wholesale/price-lock/release', async (req, res) => {
 });
 
 /* ---------------------------------------------------------
+   WHOLESALE PRICE CHANGES SHEET
+   Backs the "Price Changes Sheet" button on the Wholesale Pricing List.
+   Logs every price/margin edit the moment it happens, regardless of
+   Block/Release above (WHOLESALE_PRICE_LOCK only ever saves while
+   Blocked) — always against ORIGINAL_PRICE/ORIGINAL_MARGIN, the value
+   actually synced from Vector the first time a given item was edited —
+   so the sheet keeps reading "was £X, now £Y" for whoever updates Vector
+   by hand, however many times a price gets tweaked in between. One row
+   per item (STOCK_NAME is the primary key): a repeat edit just updates
+   NEW_PRICE/NEW_MARGIN/LAST_CHANGED_AT via the MERGE below, rather than
+   piling up duplicate history rows. Cleared out entirely once someone
+   confirms the new prices are actually live in Vector (see
+   /price-changes/clear) — this is a working sheet, not a permanent log.
+   Requires:
+     CREATE TABLE WHOLESALE_PRICE_CHANGE_LOG (
+       STOCK_NAME        VARCHAR2(500) PRIMARY KEY,
+       BARCODE           VARCHAR2(100),
+       DEPARTMENT_NAME   VARCHAR2(300),
+       ORIGINAL_PRICE    NUMBER,
+       ORIGINAL_MARGIN   NUMBER,
+       NEW_PRICE         NUMBER,
+       NEW_MARGIN        NUMBER,
+       IS_VAT            NUMBER(1) DEFAULT 0,
+       FIRST_CHANGED_AT  TIMESTAMP DEFAULT SYSTIMESTAMP,
+       LAST_CHANGED_AT   TIMESTAMP DEFAULT SYSTIMESTAMP
+     );
+   --------------------------------------------------------- */
+app.get('/api/wholesale/price-changes', async (req, res) => {
+  try {
+    const items = await withConnection(async conn => {
+      const result = await conn.execute(
+        `SELECT STOCK_NAME, BARCODE, DEPARTMENT_NAME, ORIGINAL_PRICE, ORIGINAL_MARGIN,
+                NEW_PRICE, NEW_MARGIN, IS_VAT, FIRST_CHANGED_AT, LAST_CHANGED_AT
+         FROM WHOLESALE_PRICE_CHANGE_LOG ORDER BY DEPARTMENT_NAME, STOCK_NAME`
+      );
+      return lower(result.rows).map(r => ({
+        stock_name: r.stock_name,
+        barcode: r.barcode,
+        department: r.department_name,
+        original_price: r.original_price,
+        original_margin: r.original_margin,
+        new_price: r.new_price,
+        new_margin: r.new_margin,
+        is_vat: r.is_vat === 1
+      }));
+    });
+    res.json({ items });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+app.post('/api/wholesale/price-changes/log', async (req, res) => {
+  const { stock_name, barcode, department, original_price, original_margin, new_price, new_margin, is_vat } = req.body || {};
+  if (!stock_name) return res.status(400).json({ error: 'stock_name is required' });
+  try {
+    await withConnection(async conn => {
+      await conn.execute(
+        `MERGE INTO WHOLESALE_PRICE_CHANGE_LOG t
+         USING (SELECT :name AS n FROM dual) d
+         ON (t.STOCK_NAME = d.n)
+         WHEN MATCHED THEN UPDATE SET t.NEW_PRICE = :new_price, t.NEW_MARGIN = :new_margin, t.LAST_CHANGED_AT = SYSTIMESTAMP
+         WHEN NOT MATCHED THEN INSERT (STOCK_NAME, BARCODE, DEPARTMENT_NAME, ORIGINAL_PRICE, ORIGINAL_MARGIN, NEW_PRICE, NEW_MARGIN, IS_VAT)
+           VALUES (:name, :barcode, :department, :original_price, :original_margin, :new_price, :new_margin, :is_vat)`,
+        {
+          name: stock_name,
+          barcode: barcode || null,
+          department: department || null,
+          original_price: (original_price === null || original_price === undefined) ? null : Number(original_price),
+          original_margin: (original_margin === null || original_margin === undefined) ? null : Number(original_margin),
+          new_price: (new_price === null || new_price === undefined) ? null : Number(new_price),
+          new_margin: (new_margin === null || new_margin === undefined) ? null : Number(new_margin),
+          is_vat: is_vat ? 1 : 0
+        },
+        { autoCommit: true }
+      );
+    });
+    res.json({ ok: true });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+app.post('/api/wholesale/price-changes/clear', async (req, res) => {
+  try {
+    await withConnection(conn => conn.execute(`DELETE FROM WHOLESALE_PRICE_CHANGE_LOG`, {}, { autoCommit: true }));
+    res.json({ ok: true });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+/* ---------------------------------------------------------
+   WHOLESALE FLYER — PUBLISH AS A GITHUB PAGES WEBSITE
+   Backs "Update Wholesale Flyer Webpage" / "Update Veg Flyer Website" on
+   the Wholesale Pricing List. The browser already builds the full,
+   self-contained flyer HTML (same images/prices as Download Colour
+   Flyer — see buildFlyerWebpageHTML in index.html) and POSTs it here;
+   this endpoint just commits it straight to a GitHub Pages repo.
+
+   Deliberately NOT served from this portal: portal.hallans.co.uk sits
+   behind the IP allowlist (PORTAL_ALLOWED_IPS) and isn't reachable from a
+   customer tapping a WhatsApp link, and a PDF doesn't get a link preview
+   or open cleanly inside WhatsApp the way a normal webpage does. GitHub
+   Pages is public with no login wall, and is what's already used to host
+   pages like this one.
+
+   Needs three environment variables set on this server (Render → your
+   service → Environment):
+     GITHUB_TOKEN   a GitHub personal access token with Contents
+                    read/write on the Pages repo (classic token: "repo"
+                    scope; fine-grained token: Contents permission)
+     GITHUB_OWNER   the GitHub username/org that owns the Pages repo
+     GITHUB_REPO    the repo name
+   Optional:
+     GITHUB_BRANCH          defaults to "main"
+     GITHUB_PAGES_BASE_URL  set this if the repo's Pages site is on a
+                            custom domain instead of the default
+                            https://<owner>.github.io/<repo>
+
+   Until those are set, this doesn't fail the request — it reports
+   configured:false so the button falls back to downloading the HTML file
+   for you to add to the repo by hand (drag-and-drop on github.com, or
+   `git add` + `git commit` + `git push`) in the meantime.
+
+   Each publish writes up to two files: the flyer page itself, and — only
+   if a cover image was supplied — a plain JPEG/PNG file for it. WhatsApp's
+   link-preview crawler fetches og:image over plain HTTP and can't read a
+   data: URI, so the cover needs its own real file/URL for a WhatsApp
+   preview to show a picture at all; every other image on the page
+   (layout, department photos) stays embedded as a data: URI, which is
+   fine since those are only ever viewed inside the page itself.
+   No new database table needed — nothing here is stored in Oracle at all.
+   --------------------------------------------------------- */
+const GITHUB_TOKEN = process.env.GITHUB_TOKEN || '';
+const GITHUB_OWNER = process.env.GITHUB_OWNER || '';
+const GITHUB_REPO = process.env.GITHUB_REPO || '';
+const GITHUB_BRANCH = process.env.GITHUB_BRANCH || 'main';
+const GITHUB_PAGES_BASE_URL = (process.env.GITHUB_PAGES_BASE_URL ||
+  (GITHUB_OWNER && GITHUB_REPO ? `https://${GITHUB_OWNER}.github.io/${GITHUB_REPO}` : '')
+).replace(/\/$/, '');
+
+function githubPagesConfigured() {
+  return !!(GITHUB_TOKEN && GITHUB_OWNER && GITHUB_REPO);
+}
+
+// Creates or updates one file in the Pages repo via GitHub's Contents API.
+// GitHub rejects an update with no SHA (it reads as "you're overwriting
+// something you haven't seen"), so the current SHA is fetched first —
+// a 404 there just means the file doesn't exist yet, which is fine.
+async function githubPutFile(filePath, contentBase64, commitMessage) {
+  const url = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/contents/${encodeURIComponent(filePath)}`;
+  const headers = {
+    'Authorization': `Bearer ${GITHUB_TOKEN}`,
+    'Accept': 'application/vnd.github+json',
+    'User-Agent': 'hallan-picking-backend'
+  };
+  let sha;
+  const existing = await fetch(`${url}?ref=${encodeURIComponent(GITHUB_BRANCH)}`, { headers });
+  if (existing.ok) {
+    sha = (await existing.json()).sha;
+  } else if (existing.status !== 404) {
+    throw new Error(`GitHub GET ${filePath} failed: ${existing.status} ${await existing.text()}`);
+  }
+  const put = await fetch(url, {
+    method: 'PUT',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      message: commitMessage,
+      content: contentBase64,
+      branch: GITHUB_BRANCH,
+      ...(sha ? { sha } : {})
+    })
+  });
+  if (!put.ok) {
+    throw new Error(`GitHub PUT ${filePath} failed: ${put.status} ${await put.text()}`);
+  }
+  return put.json();
+}
+// Swaps the content="" of one <meta property="..."> tag for a new value —
+// used to drop the real, publicly-reachable GitHub Pages URL into
+// og:url/og:image after upload, since only this server knows the final
+// URL (the browser doesn't know GITHUB_PAGES_BASE_URL). Leaves the HTML
+// untouched if that meta tag isn't present for some reason.
+function replaceMetaContent(html, property, newContent) {
+  const re = new RegExp(`(<meta[^>]*property=["']${property}["'][^>]*content=)["'][^"']*["']`, 'i');
+  return re.test(html) ? html.replace(re, `$1"${newContent.replace(/"/g, '&quot;')}"`) : html;
+}
+app.post('/api/wholesale/flyer/publish-webpage', async (req, res) => {
+  const { mode, html, cover_image_base64 } = req.body || {};
+  if (mode !== 'whole' && mode !== 'veg') {
+    return res.status(400).json({ error: "mode must be 'whole' or 'veg'" });
+  }
+  if (!html) return res.status(400).json({ error: 'html is required' });
+  if (!githubPagesConfigured()) {
+    return res.json({
+      ok: false,
+      configured: false,
+      message: 'GitHub Pages publishing isn\'t set up on the server yet (set GITHUB_TOKEN / GITHUB_OWNER / GITHUB_REPO in Render\'s Environment tab). Downloaded the file instead so you can add it to the repo by hand for now.'
+    });
+  }
+  const pageFile = mode === 'whole' ? 'wholesale-flyer.html' : 'veg-flyer.html';
+  const pageUrl = `${GITHUB_PAGES_BASE_URL}/${pageFile}`;
+  try {
+    let coverUrl = null;
+    if (cover_image_base64) {
+      const m = /^data:image\/(png|jpe?g);base64,(.+)$/i.exec(cover_image_base64);
+      if (m) {
+        const ext = /png/i.test(m[1]) ? 'png' : 'jpg';
+        const coverFile = (mode === 'whole' ? 'wholesale-flyer-cover' : 'veg-flyer-cover') + '.' + ext;
+        await githubPutFile(coverFile, m[2], `Update ${coverFile}`);
+        coverUrl = `${GITHUB_PAGES_BASE_URL}/${coverFile}`;
+      }
+    }
+    let finalHtml = replaceMetaContent(html, 'og:url', pageUrl);
+    if (coverUrl) finalHtml = replaceMetaContent(finalHtml, 'og:image', coverUrl);
+    await githubPutFile(pageFile, Buffer.from(finalHtml, 'utf8').toString('base64'), `Update ${pageFile}`);
+    res.json({ ok: true, configured: true, url: pageUrl, coverUrl });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+/* ---------------------------------------------------------
    WHOLESALE PRICING — SCHEDULED CSV DOWNLOAD + EMAIL NOTIFICATIONS
    Lets "Download CSV" / "Test Download CSV" be scheduled for a future
    date/time (once, daily, or weekly) instead of only ever running from a
