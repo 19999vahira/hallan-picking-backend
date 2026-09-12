@@ -108,7 +108,16 @@ app.use(cors());
 // JSON list (stock search, print data, HR records...) benefits. This is a
 // pure network-transfer-time win and costs nothing on the DB side.
 if (compression) app.use(compression());
-app.use(express.json({ limit: '25mb' }));
+// The WhatsApp broadcast attachment travels as base64 inside this JSON body,
+// which inflates the raw file size by roughly a third — so the limit here
+// has to clear the *encoded* size, not the file size shown to the user.
+// 140mb comfortably covers a 100MB document (WhatsApp's own document cap,
+// used as the max in the broadcast UI) once base64 + JSON overhead is
+// added. NOTE: Express buffers the whole request in memory before parsing,
+// so a near-100MB send briefly holds ~150-250MB in RAM on top of normal
+// usage — fine on Render's standard plans, but worth knowing if you're on
+// a small/free instance and see it crash or restart on a big document send.
+app.use(express.json({ limit: '140mb' }));
 
 // Serves the staff portal's static frontend (rewired index.html) at /staff-portal/
 // maxAge caches genuinely static files (images, fonts, etc.) in the browser so
@@ -6055,7 +6064,19 @@ app.post('/api/management/locations/:id/check', managementAuthMiddleware, async 
      WHATSAPP_TEMPLATE_DOCUMENT  — approved template name with a DOCUMENT header
                                     plus the same {{1}} body variable
      WHATSAPP_TEMPLATE_LANGUAGE  — language code the templates were submitted
-                                    in, e.g. "en_GB" (defaults to en_GB below)
+                                    in, e.g. "en_GB" (defaults to en_GB below).
+                                    Used for all three template types unless
+                                    overridden per-type below.
+     WHATSAPP_TEMPLATE_LANGUAGE_TEXT / _IMAGE / _DOCUMENT — optional
+                                    per-type overrides for the line above.
+                                    Set one of these only if that particular
+                                    template was approved under a different
+                                    language than the others (Meta requires
+                                    an exact language match per template —
+                                    a mismatch fails with error #132001
+                                    "Template name does not exist in the
+                                    translation", even though the template
+                                    itself exists).
    WHY TEMPLATES, NOT FREE-TEXT: WhatsApp only allows free-form (non-template)
    messages to a contact who has messaged your business number within the last
    24 hours — that rule applies no matter how much you're willing to pay, it's
@@ -6305,7 +6326,19 @@ app.post('/api/whatsapp/send', async (req, res) => {
   if (!templateName) {
     return res.status(500).json({ error: `No approved template configured for this send — set the ${templateEnvKey} environment variable to your approved template name.` });
   }
-  const languageCode = process.env.WHATSAPP_TEMPLATE_LANGUAGE || 'en_GB';
+  // Each template can be approved under its own language in WhatsApp Manager
+  // (e.g. one submitted as "English (UK)", another as plain "English") — a
+  // single shared language code would silently mismatch whichever template
+  // wasn't submitted in that exact language and fail with Meta error
+  // #132001 "Template name does not exist in the translation". So each
+  // template type gets its own optional override, falling back to the
+  // shared WHATSAPP_TEMPLATE_LANGUAGE (itself defaulting to en_GB) when a
+  // per-type one isn't set.
+  const languageEnvKey =
+    mediaKind === 'image' ? 'WHATSAPP_TEMPLATE_LANGUAGE_IMAGE' :
+    mediaKind === 'document' ? 'WHATSAPP_TEMPLATE_LANGUAGE_DOCUMENT' :
+    'WHATSAPP_TEMPLATE_LANGUAGE_TEXT';
+  const languageCode = process.env[languageEnvKey] || process.env.WHATSAPP_TEMPLATE_LANGUAGE || 'en_GB';
   try {
     const placeholders = listIds.map((_, i) => `:id${i}`).join(',');
     const binds = {};
