@@ -6311,16 +6311,20 @@ app.post('/api/whatsapp/send', async (req, res) => {
     const binds = {};
     listIds.forEach((id, i) => { binds[`id${i}`] = id; });
     const contactsResult = await withConnection(conn => conn.execute(
-      // DISTINCT on phone so a number saved in two selected lists is only
-      // messaged (and billed) once.
-      `SELECT MIN(CONTACT_ID) AS CONTACT_ID, MIN(NAME) AS NAME, PHONE
+      `SELECT CONTACT_ID, NAME, PHONE
          FROM WHATSAPP_CONTACTS
         WHERE LIST_ID IN (${placeholders})
-        GROUP BY PHONE
-        ORDER BY MIN(NAME)`,
+        ORDER BY NAME`,
       binds
     ));
-    const contacts = lower(contactsResult.rows);
+    // De-duplicate by phone in JS (not in SQL) so the same number saved in
+    // two selected lists is only messaged, and billed, once.
+    const seenPhones = new Set();
+    const contacts = lower(contactsResult.rows).filter(c => {
+      if (seenPhones.has(c.phone)) return false;
+      seenPhones.add(c.phone);
+      return true;
+    });
     if (contacts.length === 0) {
       return res.status(400).json({ error: 'No saved contacts in the selected list(s) to send to' });
     }
