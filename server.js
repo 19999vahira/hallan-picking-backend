@@ -6275,6 +6275,15 @@ app.post('/api/management/locations/:id/check', managementAuthMiddleware, async 
      ALTER TABLE WHATSAPP_CONTACTS MODIFY LIST_ID NOT NULL;
      ALTER TABLE WHATSAPP_CONTACTS ADD CONSTRAINT FK_WA_CONTACTS_LIST FOREIGN KEY (LIST_ID) REFERENCES WHATSAPP_LISTS(LIST_ID) ON DELETE CASCADE;
      COMMIT;
+   Also requires this table, one row per flyer, holding the saved default
+   image (as a full data URL, e.g. "data:image/jpeg;base64,...") the Image
+   message type falls back to when nothing is attached for that send:
+     CREATE TABLE WHATSAPP_FLYER_IMAGES (
+       FLYER_KEY   VARCHAR2(50) PRIMARY KEY,   -- 'colour' or 'veg'
+       IMAGE_DATA  CLOB NOT NULL,
+       FILENAME    VARCHAR2(300),
+       UPDATED_AT  TIMESTAMP DEFAULT SYSTIMESTAMP
+     );
    Requires these env vars — see developers.facebook.com/docs/whatsapp/cloud-api
    for how to get them (Meta Business Manager > WhatsApp > API Setup):
      WHATSAPP_ACCESS_TOKEN       — a permanent access token for a Meta System
@@ -6285,24 +6294,33 @@ app.post('/api/management/locations/:id/check', managementAuthMiddleware, async 
      WHATSAPP_PHONE_NUMBER_ID    — the "Phone number ID" of your sending number
      WHATSAPP_TEMPLATE_TEXT      — approved template name for a text-only send
                                     (body has one {{1}} variable for the message)
-     WHATSAPP_TEMPLATE_IMAGE     — approved template name with an IMAGE header
-                                    plus the same {{1}} body variable
      WHATSAPP_TEMPLATE_DOCUMENT  — approved template name with a DOCUMENT header
                                     plus the same {{1}} body variable
+     WHATSAPP_TEMPLATE_IMAGE_COLOUR — approved template name for the Wholesale
+                                    Colour Flyer image send. Falls back to the
+                                    older WHATSAPP_TEMPLATE_IMAGE if this isn't
+                                    set, so an existing setup keeps working.
+     WHATSAPP_TEMPLATE_IMAGE_VEG — approved template name for the Wholesale
+                                    Veg Flyer image send (e.g. "veg_flyer").
+     WHATSAPP_TEMPLATE_IMAGE     — legacy/back-compat name for the colour
+                                    flyer template — only read when
+                                    WHATSAPP_TEMPLATE_IMAGE_COLOUR isn't set.
      WHATSAPP_TEMPLATE_LANGUAGE  — language code the templates were submitted
                                     in, e.g. "en_GB" (defaults to en_GB below).
-                                    Used for all three template types unless
+                                    Used for every template type unless
                                     overridden per-type below.
-     WHATSAPP_TEMPLATE_LANGUAGE_TEXT / _IMAGE / _DOCUMENT — optional
-                                    per-type overrides for the line above.
-                                    Set one of these only if that particular
-                                    template was approved under a different
-                                    language than the others (Meta requires
-                                    an exact language match per template —
-                                    a mismatch fails with error #132001
-                                    "Template name does not exist in the
-                                    translation", even though the template
-                                    itself exists).
+     WHATSAPP_TEMPLATE_LANGUAGE_TEXT / _DOCUMENT / _IMAGE_COLOUR / _IMAGE_VEG
+                                  — optional per-type overrides for the line
+                                    above (WHATSAPP_TEMPLATE_LANGUAGE_IMAGE is
+                                    still read as a fallback for the colour
+                                    flyer). Set one of these only if that
+                                    particular template was approved under a
+                                    different language than the others (Meta
+                                    requires an exact language match per
+                                    template — a mismatch fails with error
+                                    #132001 "Template name does not exist in
+                                    the translation", even though the
+                                    template itself exists).
    WHY TEMPLATES, NOT FREE-TEXT: WhatsApp only allows free-form (non-template)
    messages to a contact who has messaged your business number within the last
    24 hours — that rule applies no matter how much you're willing to pay, it's
@@ -6395,6 +6413,47 @@ app.post('/api/whatsapp/contacts', async (req, res) => {
       { autoCommit: true }
     ));
     res.json({ new_id: result.outBinds.new_id[0] });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+// ---- Contacts: bulk import (CSV upload on the frontend, parsed there into
+// [{name, phone}, ...]) — inserted one row at a time so a handful of bad
+// or duplicate rows don't sink the whole file; the response reports back
+// exactly what happened to each row. ----
+app.post('/api/whatsapp/contacts/bulk', async (req, res) => {
+  const { list_id, contacts } = req.body || {};
+  if (!list_id || !Array.isArray(contacts) || contacts.length === 0) {
+    return res.status(400).json({ error: 'list_id and a non-empty contacts array are required' });
+  }
+  try {
+    const existingResult = await withConnection(conn => conn.execute(
+      `SELECT PHONE FROM WHATSAPP_CONTACTS WHERE LIST_ID = :list_id`,
+      { list_id }
+    ));
+    const existingPhones = new Set(lower(existingResult.rows).map(r => r.phone));
+    let inserted = 0;
+    const skipped = [];
+    await withConnection(async conn => {
+      for (const raw of contacts) {
+        const name = ((raw && raw.name) || '').toString().trim();
+        const phone = ((raw && raw.phone) || '').toString().replace(/[^\d]/g, '');
+        if (!name || !phone || phone.length < 8) {
+          skipped.push({ name: (raw && raw.name) || '', phone: (raw && raw.phone) || '', reason: 'invalid name or phone' });
+          continue;
+        }
+        if (existingPhones.has(phone)) {
+          skipped.push({ name, phone, reason: 'already in this list' });
+          continue;
+        }
+        await conn.execute(
+          `INSERT INTO WHATSAPP_CONTACTS (LIST_ID, NAME, PHONE) VALUES (:list_id, :name, :phone)`,
+          { list_id, name, phone },
+          { autoCommit: true }
+        );
+        existingPhones.add(phone);
+        inserted++;
+      }
+    });
+    res.json({ inserted, skipped });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 // ---- Contacts: remove ----
@@ -6509,6 +6568,57 @@ app.post('/api/whatsapp/embedded-signup/exchange', async (req, res) => {
   }
 });
 
+// ---- Flyer images: the saved default image per flyer ('colour' / 'veg')
+// that the Image message type sends when nothing new is attached that
+// time. Stored as a data URL (mirrors the WHOLESALE_FLYER_IMAGES pattern
+// above) so the frontend can drop it straight into an <img src="..."> or
+// reuse it as the outgoing attachment without a round trip. ----
+app.get('/api/whatsapp/flyer-images', async (req, res) => {
+  try {
+    const images = await withConnection(async conn => {
+      const result = await conn.execute(`SELECT FLYER_KEY, IMAGE_DATA, FILENAME FROM WHATSAPP_FLYER_IMAGES`);
+      const rows = lower(result.rows);
+      const out = {};
+      for (const r of rows) {
+        out[r.flyer_key] = {
+          data: typeof r.image_data === 'string' ? r.image_data : await r.image_data.getData(),
+          filename: r.filename || null
+        };
+      }
+      return out;
+    });
+    res.json({ images });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+app.post('/api/whatsapp/flyer-images', async (req, res) => {
+  const { flyer_key, image_data, filename } = req.body || {};
+  if (!flyer_key || !image_data) {
+    return res.status(400).json({ error: 'flyer_key and image_data are required' });
+  }
+  try {
+    await withConnection(async conn => {
+      const existing = await conn.execute(
+        `SELECT FLYER_KEY FROM WHATSAPP_FLYER_IMAGES WHERE FLYER_KEY = :flyer_key`,
+        { flyer_key }
+      );
+      if (existing.rows.length === 0) {
+        await conn.execute(
+          `INSERT INTO WHATSAPP_FLYER_IMAGES (FLYER_KEY, IMAGE_DATA, FILENAME, UPDATED_AT) VALUES (:flyer_key, :image_data, :filename, SYSTIMESTAMP)`,
+          { flyer_key, image_data: { val: image_data, type: oracledb.CLOB }, filename: filename || null },
+          { autoCommit: true }
+        );
+      } else {
+        await conn.execute(
+          `UPDATE WHATSAPP_FLYER_IMAGES SET IMAGE_DATA = :image_data, FILENAME = :filename, UPDATED_AT = SYSTIMESTAMP WHERE FLYER_KEY = :flyer_key`,
+          { image_data: { val: image_data, type: oracledb.CLOB }, filename: filename || null, flyer_key },
+          { autoCommit: true }
+        );
+      }
+    });
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
 // ---- Send: uploads the attachment (if any) to Meta once, then fires one
 // approved-template message per contact across every selected list, and
 // reports back a per-contact result so the sender can see exactly who it
@@ -6519,7 +6629,7 @@ app.post('/api/whatsapp/send', async (req, res) => {
       error: 'WhatsApp is not configured on the server yet — add WHATSAPP_ACCESS_TOKEN and WHATSAPP_PHONE_NUMBER_ID as environment variables.'
     });
   }
-  const { message, attachment, list_ids, messageType } = req.body || {};
+  const { message, attachment, list_ids, messageType, flyer } = req.body || {};
   const text = (message || '').trim();
   if (!text) {
     // The approved templates below all have a {{1}} body variable that the
@@ -6543,12 +6653,25 @@ app.post('/api/whatsapp/send', async (req, res) => {
   if (kind === 'image' && attachment && !((attachment.mimeType || '').startsWith('image/'))) {
     return res.status(400).json({ error: 'The attached file is not an image — attach an image or switch message type' });
   }
+  // An image send is always one of two approved flyers — 'colour'
+  // (wholesale_colour_flyer) or 'veg' (veg_flyer) — each its own Meta
+  // template, so the image and the template it's declared under can
+  // never end up mismatched.
+  const flyerKind = kind === 'image' ? (['colour', 'veg'].includes(flyer) ? flyer : null) : null;
+  if (kind === 'image' && !flyerKind) {
+    return res.status(400).json({ error: 'Choose which flyer to send — Wholesale Colour Flyer or Wholesale Veg Flyer' });
+  }
   const mediaKind = kind === 'text' ? null : kind;
   const templateEnvKey =
-    mediaKind === 'image' ? 'WHATSAPP_TEMPLATE_IMAGE' :
+    flyerKind === 'colour' ? 'WHATSAPP_TEMPLATE_IMAGE_COLOUR' :
+    flyerKind === 'veg' ? 'WHATSAPP_TEMPLATE_IMAGE_VEG' :
     mediaKind === 'document' ? 'WHATSAPP_TEMPLATE_DOCUMENT' :
     'WHATSAPP_TEMPLATE_TEXT';
-  const templateName = process.env[templateEnvKey];
+  // The colour flyer's template env var predates the colour/veg split — an
+  // existing setup that only ever set WHATSAPP_TEMPLATE_IMAGE keeps working
+  // without needing a new env var added for that flyer.
+  const templateName = process.env[templateEnvKey]
+    || (flyerKind === 'colour' ? process.env.WHATSAPP_TEMPLATE_IMAGE : undefined);
   if (!templateName) {
     return res.status(500).json({ error: `No approved template configured for this send — set the ${templateEnvKey} environment variable to your approved template name.` });
   }
@@ -6561,10 +6684,14 @@ app.post('/api/whatsapp/send', async (req, res) => {
   // shared WHATSAPP_TEMPLATE_LANGUAGE (itself defaulting to en_GB) when a
   // per-type one isn't set.
   const languageEnvKey =
-    mediaKind === 'image' ? 'WHATSAPP_TEMPLATE_LANGUAGE_IMAGE' :
+    flyerKind === 'colour' ? 'WHATSAPP_TEMPLATE_LANGUAGE_IMAGE_COLOUR' :
+    flyerKind === 'veg' ? 'WHATSAPP_TEMPLATE_LANGUAGE_IMAGE_VEG' :
     mediaKind === 'document' ? 'WHATSAPP_TEMPLATE_LANGUAGE_DOCUMENT' :
     'WHATSAPP_TEMPLATE_LANGUAGE_TEXT';
-  const languageCode = process.env[languageEnvKey] || process.env.WHATSAPP_TEMPLATE_LANGUAGE || 'en_GB';
+  const languageCode = process.env[languageEnvKey]
+    || (flyerKind === 'colour' ? process.env.WHATSAPP_TEMPLATE_LANGUAGE_IMAGE : undefined)
+    || process.env.WHATSAPP_TEMPLATE_LANGUAGE
+    || 'en_GB';
   try {
     const placeholders = listIds.map((_, i) => `:id${i}`).join(',');
     const binds = {};
