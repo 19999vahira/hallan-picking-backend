@@ -144,6 +144,16 @@ app.use('/whatsapp-connect', express.static(path.join(__dirname, 'whatsapp-conne
 const PORT = process.env.PORT || 3000;
 const JWT_SECRET = process.env.JWT_SECRET || 'change-me-in-render-env-vars';
 const TOKEN_TTL = '12h';
+// The Time Clock kiosk (clockin.html) runs on a shared Android device that
+// is never meant to be signed out of except deliberately — asking whoever
+// is clocking in that moment to re-enter a 6-digit email code every 12h
+// isn't workable on a device nobody "owns". Employee IDs listed here get a
+// far longer-lived token instead of the normal 12h one; every other
+// account (including HR/manager logins used on the same device) is
+// unaffected. Add more IDs here (comma-separated) if a second kiosk device
+// is set up later.
+const KIOSK_EMPLOYEE_IDS = new Set(['2']);
+const KIOSK_TOKEN_TTL = '3650d'; // ~10 years — effectively "until manually logged out"
  
 /* ---------------------------------------------------------
    STEP 1: Unpack the wallet (sent as base64 env var) to disk
@@ -4917,10 +4927,11 @@ async function beginStaffOtp(conn, emp) {
 // shape the front end has always expected.
 function issueStaffToken(emp) {
   const role = deriveRoleFromDepartment(emp.department);
+  const isKiosk = KIOSK_EMPLOYEE_IDS.has(String(emp.employee_id));
   const token = jwt.sign(
     { employeeId: emp.employee_id, role, name: emp.full_name },
     JWT_SECRET,
-    { expiresIn: TOKEN_TTL }
+    { expiresIn: isKiosk ? KIOSK_TOKEN_TTL : TOKEN_TTL }
   );
   return {
     ok: true,
