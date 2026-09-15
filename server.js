@@ -6909,6 +6909,242 @@ app.post('/api/whatsapp/send', async (req, res) => {
 });
 
 /* ---------------------------------------------------------
+   RETURNS (supplier returns — scan a product in, pick which
+   supplier it's going back to, track it through Pending for
+   Return -> Awaiting Credit Note -> Returned Goods).
+
+   One RETURNS_LISTS row is the "batch" that's returned to a
+   supplier together. Only ever one PENDING batch per supplier
+   at a time — scanning always adds into that same batch until
+   "Items Returned" is tapped, which locks it and moves it to
+   AWAITING_CREDIT. The next scan for that supplier then opens
+   a brand new PENDING batch. "Credit Notes Received" moves an
+   AWAITING_CREDIT batch on to RETURNED. Nothing is ever deleted
+   automatically — items only leave via the explicit delete
+   endpoint below (correcting a mis-scan).
+
+   Requires these tables:
+     CREATE TABLE RETURNS_LISTS (
+       RETURN_ID      NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+       SUPPID         NUMBER,
+       SUPPLIER_NAME  VARCHAR2(200) NOT NULL,
+       STATUS         VARCHAR2(30) DEFAULT 'PENDING' NOT NULL, -- PENDING | AWAITING_CREDIT | RETURNED
+       CREATED_BY     VARCHAR2(200),
+       CREATED_AT     TIMESTAMP DEFAULT SYSTIMESTAMP,
+       RETURNED_AT    TIMESTAMP,     -- set when it moves to AWAITING_CREDIT
+       CREDIT_NOTE_AT TIMESTAMP      -- set when it moves to RETURNED
+     );
+     CREATE TABLE RETURNS_ITEMS (
+       ITEM_ID     NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+       RETURN_ID   NUMBER NOT NULL REFERENCES RETURNS_LISTS(RETURN_ID),
+       STOCKID     NUMBER,
+       ITEM_NAME   VARCHAR2(300) NOT NULL,
+       BARCODE     VARCHAR2(100),
+       COST_PRICE  NUMBER,
+       QUANTITY    NUMBER DEFAULT 1,
+       LOCATION    VARCHAR2(300),
+       ADDED_AT    TIMESTAMP DEFAULT SYSTIMESTAMP
+     );
+   --------------------------------------------------------- */
+
+// ---- Scan a barcode: returns the product plus every supplier it's linked
+//      to (from SUPPLIER_STOCK), preferred supplier first, so the scanner
+//      screen can offer "this supplier, or one of these others". ----
+app.get('/api/returns/scan-lookup/:code', async (req, res) => {
+  const code = (req.params.code || '').trim();
+  if (!code) return res.json({ item: null });
+  try {
+    const item = await withConnection(async conn => {
+      const stockResult = await conn.execute(
+        `SELECT s.STOCKID, s.NAME, b.BARCODE
+         FROM VEBARCODES b JOIN VESTOCK s ON s.STOCKID = b.STOCKID
+         WHERE b.BARCODE = :code`,
+        { code }
+      );
+      const stockRows = lower(stockResult.rows);
+      if (!stockRows.length) return null;
+      const stock = stockRows[0];
+      const suppResult = await conn.execute(
+        `SELECT sup.SUPPID, sup.NAME AS SUPPLIER_NAME, ss.COST_NET, NVL(ss.PREFERRED,0) AS PREFERRED
+         FROM SUPPLIER_STOCK ss JOIN SUPPLIERS sup ON sup.SUPPID = ss.SUPPID
+         WHERE ss.STOCKID = :stockid
+         ORDER BY NVL(ss.PREFERRED,0) DESC, sup.NAME`,
+        { stockid: stock.stockid }
+      );
+      stock.suppliers = lower(suppResult.rows);
+      return stock;
+    });
+    res.json({ item });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Add a scanned item straight onto a supplier's return list. Finds the
+//      supplier's current PENDING batch (creating one if this is the first
+//      item scanned for them since the last "Items Returned") and inserts
+//      the item into it in the same call — the scanner screen never has to
+//      juggle a separate "create list" step. ----
+app.post('/api/returns/scan-add', async (req, res) => {
+  const { suppid, supplier_name, stockid, item_name, barcode, cost_price, created_by } = req.body || {};
+  if (!supplier_name || !item_name) {
+    return res.status(400).json({ error: 'supplier_name and item_name are required' });
+  }
+  try {
+    const out = await withConnection(async conn => {
+      const existing = await conn.execute(
+        `SELECT RETURN_ID FROM RETURNS_LISTS
+         WHERE STATUS = 'PENDING' AND (
+           (:suppid IS NOT NULL AND SUPPID = :suppid) OR
+           (:suppid IS NULL AND SUPPID IS NULL AND SUPPLIER_NAME = :supplier_name)
+         )
+         FETCH FIRST 1 ROWS ONLY`,
+        { suppid: suppid || null, supplier_name }
+      );
+      const existingRows = lower(existing.rows);
+      let returnId;
+      if (existingRows.length) {
+        returnId = existingRows[0].return_id;
+      } else {
+        const created = await conn.execute(
+          `INSERT INTO RETURNS_LISTS (SUPPID, SUPPLIER_NAME, STATUS, CREATED_BY)
+           VALUES (:suppid, :supplier_name, 'PENDING', :created_by)
+           RETURNING RETURN_ID INTO :out_id`,
+          {
+            suppid: suppid || null, supplier_name, created_by: created_by || null,
+            out_id: { dir: oracledb.BIND_OUT, type: oracledb.NUMBER }
+          },
+          { autoCommit: true }
+        );
+        returnId = created.outBinds.out_id[0];
+      }
+      const itemResult = await conn.execute(
+        `INSERT INTO RETURNS_ITEMS (RETURN_ID, STOCKID, ITEM_NAME, BARCODE, COST_PRICE, QUANTITY)
+         VALUES (:return_id, :stockid, :item_name, :barcode, :cost_price, 1)
+         RETURNING ITEM_ID INTO :out_id`,
+        {
+          return_id: returnId, stockid: stockid || null, item_name,
+          barcode: barcode || null, cost_price: (cost_price === undefined ? null : cost_price),
+          out_id: { dir: oracledb.BIND_OUT, type: oracledb.NUMBER }
+        },
+        { autoCommit: true }
+      );
+      return { return_id: returnId, item_id: itemResult.outBinds.out_id[0] };
+    });
+    res.json(out);
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Suppliers that have any return activity at all, with a count of
+//      batches in each stage — used to populate the Lists screen before
+//      the person has typed a search. ----
+app.get('/api/returns/suppliers', async (req, res) => {
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT SUPPID, SUPPLIER_NAME,
+              SUM(CASE WHEN STATUS = 'PENDING' THEN 1 ELSE 0 END) AS PENDING_LISTS,
+              SUM(CASE WHEN STATUS = 'AWAITING_CREDIT' THEN 1 ELSE 0 END) AS AWAITING_LISTS,
+              SUM(CASE WHEN STATUS = 'RETURNED' THEN 1 ELSE 0 END) AS RETURNED_LISTS
+       FROM RETURNS_LISTS
+       GROUP BY SUPPID, SUPPLIER_NAME
+       ORDER BY SUPPLIER_NAME`
+    ));
+    res.json({ suppliers: lower(result.rows) });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Every return batch for one supplier (any status) — the client groups
+//      these into the three Pending / Awaiting / Returned blocks. ----
+app.get('/api/returns/lists', async (req, res) => {
+  const suppid = req.query.suppid || null;
+  const supplierName = (req.query.supplier_name || '').trim() || null;
+  if (!suppid && !supplierName) return res.json({ lists: [] });
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT l.RETURN_ID, l.SUPPID, l.SUPPLIER_NAME, l.STATUS, l.CREATED_BY,
+              l.CREATED_AT, l.RETURNED_AT, l.CREDIT_NOTE_AT,
+              (SELECT COUNT(*) FROM RETURNS_ITEMS i WHERE i.RETURN_ID = l.RETURN_ID) AS ITEM_COUNT
+       FROM RETURNS_LISTS l
+       WHERE (:suppid IS NOT NULL AND l.SUPPID = :suppid) OR (:suppid IS NULL AND l.SUPPLIER_NAME = :supplier_name)
+       ORDER BY l.CREATED_AT DESC`,
+      { suppid, supplier_name: supplierName }
+    ));
+    res.json({ lists: lower(result.rows) });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- One batch, with its items ----
+app.get('/api/returns/lists/:id', async (req, res) => {
+  try {
+    const data = await withConnection(async conn => {
+      const listResult = await conn.execute(
+        `SELECT RETURN_ID, SUPPID, SUPPLIER_NAME, STATUS, CREATED_BY, CREATED_AT, RETURNED_AT, CREDIT_NOTE_AT
+         FROM RETURNS_LISTS WHERE RETURN_ID = :id`,
+        { id: req.params.id }
+      );
+      const list = lower(listResult.rows)[0] || null;
+      const itemsResult = await conn.execute(
+        `SELECT ITEM_ID, RETURN_ID, STOCKID, ITEM_NAME, BARCODE, COST_PRICE, QUANTITY, LOCATION, ADDED_AT
+         FROM RETURNS_ITEMS WHERE RETURN_ID = :id ORDER BY ADDED_AT`,
+        { id: req.params.id }
+      );
+      return { list, items: lower(itemsResult.rows) };
+    });
+    res.json(data);
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Edit one item: quantity, cost price, or its location (scanned or
+//      typed in by hand — both just land in the same LOCATION column). ----
+app.put('/api/returns/items/:id', async (req, res) => {
+  const { quantity, cost_price, location } = req.body || {};
+  try {
+    await withConnection(conn => conn.execute(
+      `UPDATE RETURNS_ITEMS SET
+         QUANTITY = COALESCE(:quantity, QUANTITY),
+         COST_PRICE = :cost_price,
+         LOCATION = :location
+       WHERE ITEM_ID = :id`,
+      { quantity: quantity || null, cost_price: (cost_price === undefined ? null : cost_price), location: location || null, id: req.params.id },
+      { autoCommit: true }
+    ));
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Remove a mis-scanned item from a batch ----
+app.delete('/api/returns/items/:id', async (req, res) => {
+  try {
+    await withConnection(conn => conn.execute(
+      `DELETE FROM RETURNS_ITEMS WHERE ITEM_ID = :id`, { id: req.params.id }, { autoCommit: true }
+    ));
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- "Items Returned": locks the batch and moves it to Awaiting Credit Note ----
+app.post('/api/returns/lists/:id/items-returned', async (req, res) => {
+  try {
+    await withConnection(conn => conn.execute(
+      `UPDATE RETURNS_LISTS SET STATUS = 'AWAITING_CREDIT', RETURNED_AT = SYSTIMESTAMP WHERE RETURN_ID = :id AND STATUS = 'PENDING'`,
+      { id: req.params.id },
+      { autoCommit: true }
+    ));
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- "Credit Notes Received": moves the batch on to Returned Goods ----
+app.post('/api/returns/lists/:id/credit-note-received', async (req, res) => {
+  try {
+    await withConnection(conn => conn.execute(
+      `UPDATE RETURNS_LISTS SET STATUS = 'RETURNED', CREDIT_NOTE_AT = SYSTIMESTAMP WHERE RETURN_ID = :id AND STATUS = 'AWAITING_CREDIT'`,
+      { id: req.params.id },
+      { autoCommit: true }
+    ));
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+/* ---------------------------------------------------------
    STARTUP
    --------------------------------------------------------- */
 initPool()
