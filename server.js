@@ -6507,7 +6507,47 @@ app.get('/api/whatsapp/webhook', (req, res) => {
 // This is a plain free-text send, not a template — WhatsApp allows any
 // business-initiated free text within 24h of the customer's own message, no
 // Meta approval needed, so it goes out immediately with zero review delay.
-const WHATSAPP_AUTOREPLY_TEXT = 'Thanks for your message! This number isn\'t regularly monitored — for queries please contact us on WhatsApp: https://wa.me/447718041859';
+//
+// The text itself lives in APP_SETTINGS (key WHATSAPP_AUTOREPLY_TEXT) instead
+// of being hardcoded here, so it can be edited from the portal's Replies tab
+// without a redeploy. If the row is missing (fresh install, or nobody has
+// edited it yet), this default is used and is also what the portal shows as
+// the starting point.
+const DEFAULT_WHATSAPP_AUTOREPLY_TEXT = 'Thanks for your message! This number isn\'t regularly monitored — for queries please contact us on WhatsApp: https://wa.me/447718041859';
+
+async function getWhatsappAutoreplyText(conn) {
+  const stored = await getStoredSetting(conn, 'WHATSAPP_AUTOREPLY_TEXT');
+  return stored || DEFAULT_WHATSAPP_AUTOREPLY_TEXT;
+}
+
+// GET returns the current text (or the default, if never customized) so the
+// portal can show it in an editable box.
+app.get('/api/whatsapp/autoreply-text', async (req, res) => {
+  try {
+    const text = await withConnection(conn => getWhatsappAutoreplyText(conn));
+    res.json({ text });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// POST saves a new auto-reply text. Reuses the same APP_SETTINGS MERGE
+// pattern as the wholesale/restaurant passwords above.
+app.post('/api/whatsapp/autoreply-text', async (req, res) => {
+  const text = (req.body && req.body.text || '').trim();
+  if (!text) return res.status(400).json({ error: 'text is required' });
+  if (text.length > 900) return res.status(400).json({ error: 'Message is too long (max 900 characters)' });
+  try {
+    await withConnection(conn => conn.execute(
+      `MERGE INTO APP_SETTINGS s
+       USING (SELECT 'WHATSAPP_AUTOREPLY_TEXT' AS k, :text AS v FROM dual) d
+       ON (s.SETTING_KEY = d.k)
+       WHEN MATCHED THEN UPDATE SET s.SETTING_VALUE = d.v
+       WHEN NOT MATCHED THEN INSERT (SETTING_KEY, SETTING_VALUE) VALUES (d.k, d.v)`,
+      { text },
+      { autoCommit: true }
+    ));
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
 
 // Pulls a human-readable line out of whatever shape a given WhatsApp message
 // type happens to use — most customer replies are plain 'text', but button
@@ -6563,16 +6603,19 @@ app.post('/api/whatsapp/webhook', (req, res) => {
       const from = msg.from;
       if (!from) continue;
       saveInboundMessage(from, msg).catch(e => console.error('saveInboundMessage error:', e.message));
-      whatsappApi('/messages', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          messaging_product: 'whatsapp',
-          to: from,
-          type: 'text',
-          text: { body: WHATSAPP_AUTOREPLY_TEXT }
-        })
-      }).catch(e => console.error('Auto-reply send failed for', from, e.message));
+      withConnection(conn => getWhatsappAutoreplyText(conn))
+        .catch(e => { console.error('Failed to load autoreply text, using default:', e.message); return DEFAULT_WHATSAPP_AUTOREPLY_TEXT; })
+        .then(autoreplyText => whatsappApi('/messages', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            messaging_product: 'whatsapp',
+            to: from,
+            type: 'text',
+            text: { body: autoreplyText }
+          })
+        }))
+        .catch(e => console.error('Auto-reply send failed for', from, e.message));
     }
   } catch (e) {
     // Never let a malformed/unexpected webhook payload crash the process —
