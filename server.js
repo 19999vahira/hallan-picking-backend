@@ -422,7 +422,8 @@ const PORTAL_MODULES = [
   { key: 'supplier',      label: 'Supplier Orders' },
   { key: 'invoices',      label: 'Invoices' },
   { key: 'restaurant',    label: 'Restaurant Orders' },
-  { key: 'whatsapp',      label: 'WhatsApp Broadcast' }
+  { key: 'whatsapp',      label: 'WhatsApp Broadcast' },
+  { key: 'returns',       label: 'Returns' }
 ];
 
 // IPv4-mapped IPv6 addresses (::ffff:203.0.113.4) show up when Node's under
@@ -455,6 +456,7 @@ function resolvePortalModule(req) {
   if (p.startsWith('/api/invoices/')) return 'invoices';
   if (p.startsWith('/api/restaurant/')) return 'restaurant';
   if (p.startsWith('/api/whatsapp/')) return 'whatsapp';
+  if (p.startsWith('/api/returns/')) return 'returns';
   if (p.startsWith('/api/retail/') || p.startsWith('/api/categories') || p.startsWith('/api/items')
     || p.startsWith('/api/goods-in/') || p.startsWith('/api/departments/margins')
     || p.startsWith('/api/vector-import/')) return 'picking';
