@@ -6990,17 +6990,18 @@ app.post('/api/returns/scan-add', async (req, res) => {
   if (!supplier_name || !item_name) {
     return res.status(400).json({ error: 'supplier_name and item_name are required' });
   }
+  const supplierName = String(supplier_name).slice(0, 200);
   try {
     const out = await withConnection(async conn => {
-      const existing = await conn.execute(
-        `SELECT RETURN_ID FROM RETURNS_LISTS
-         WHERE STATUS = 'PENDING' AND (
-           (:suppid IS NOT NULL AND SUPPID = :suppid) OR
-           (:suppid IS NULL AND SUPPID IS NULL AND SUPPLIER_NAME = :supplier_name)
-         )
-         FETCH FIRST 1 ROWS ONLY`,
-        { suppid: suppid || null, supplier_name }
-      );
+      const existing = suppid
+        ? await conn.execute(
+            `SELECT RETURN_ID FROM RETURNS_LISTS WHERE STATUS = 'PENDING' AND SUPPID = :suppid FETCH FIRST 1 ROWS ONLY`,
+            { suppid: Number(suppid) }
+          )
+        : await conn.execute(
+            `SELECT RETURN_ID FROM RETURNS_LISTS WHERE STATUS = 'PENDING' AND SUPPID IS NULL AND SUPPLIER_NAME = :supplier_name FETCH FIRST 1 ROWS ONLY`,
+            { supplier_name: supplierName }
+          );
       const existingRows = lower(existing.rows);
       let returnId;
       if (existingRows.length) {
@@ -7011,7 +7012,9 @@ app.post('/api/returns/scan-add', async (req, res) => {
            VALUES (:suppid, :supplier_name, 'PENDING', :created_by)
            RETURNING RETURN_ID INTO :out_id`,
           {
-            suppid: suppid || null, supplier_name, created_by: created_by || null,
+            suppid: { val: suppid ? Number(suppid) : null, type: oracledb.NUMBER },
+            supplier_name: supplierName,
+            created_by: { val: created_by || null, type: oracledb.STRING },
             out_id: { dir: oracledb.BIND_OUT, type: oracledb.NUMBER }
           },
           { autoCommit: true }
@@ -7023,8 +7026,11 @@ app.post('/api/returns/scan-add', async (req, res) => {
          VALUES (:return_id, :stockid, :item_name, :barcode, :cost_price, 1)
          RETURNING ITEM_ID INTO :out_id`,
         {
-          return_id: returnId, stockid: stockid || null, item_name,
-          barcode: barcode || null, cost_price: (cost_price === undefined ? null : cost_price),
+          return_id: returnId,
+          stockid: { val: stockid === undefined || stockid === null ? null : Number(stockid), type: oracledb.NUMBER },
+          item_name: String(item_name).slice(0, 300),
+          barcode: { val: barcode ? String(barcode).slice(0, 100) : null, type: oracledb.STRING },
+          cost_price: { val: (cost_price === undefined || cost_price === null || cost_price === '') ? null : Number(cost_price), type: oracledb.NUMBER },
           out_id: { dir: oracledb.BIND_OUT, type: oracledb.NUMBER }
         },
         { autoCommit: true }
@@ -7065,9 +7071,9 @@ app.get('/api/returns/lists', async (req, res) => {
               l.CREATED_AT, l.RETURNED_AT, l.CREDIT_NOTE_AT,
               (SELECT COUNT(*) FROM RETURNS_ITEMS i WHERE i.RETURN_ID = l.RETURN_ID) AS ITEM_COUNT
        FROM RETURNS_LISTS l
-       WHERE (:suppid IS NOT NULL AND l.SUPPID = :suppid) OR (:suppid IS NULL AND l.SUPPLIER_NAME = :supplier_name)
+       WHERE ${suppid ? 'l.SUPPID = :key' : 'l.SUPPLIER_NAME = :key'}
        ORDER BY l.CREATED_AT DESC`,
-      { suppid, supplier_name: supplierName }
+      { key: suppid ? Number(suppid) : supplierName }
     ));
     res.json({ lists: lower(result.rows) });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
@@ -7146,11 +7152,72 @@ app.post('/api/returns/lists/:id/credit-note-received', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
+// ---- "Close": archives a finished RETURNED batch so it drops off the
+//      Returned Goods screen. Deliberately a status change rather than a
+//      DELETE — the return record and its items stay in the database for
+//      auditing, they just stop cluttering the list. ----
+app.post('/api/returns/lists/:id/close', async (req, res) => {
+  try {
+    await withConnection(conn => conn.execute(
+      `UPDATE RETURNS_LISTS SET STATUS = 'CLOSED' WHERE RETURN_ID = :id AND STATUS = 'RETURNED'`,
+      { id: req.params.id },
+      { autoCommit: true }
+    ));
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
 /* ---------------------------------------------------------
    STARTUP
    --------------------------------------------------------- */
+
+// Creates the two RETURNS tables if they're not there yet. Runs on every
+// boot: ORA-00955 ("name is already used") just means a previous boot
+// already made it, so that one error is swallowed and anything else is
+// logged loudly. This is why you don't have to run any SQL by hand —
+// deploy the server once and the tables appear.
+async function ensureReturnsTables() {
+  const statements = [
+    `CREATE TABLE RETURNS_LISTS (
+       RETURN_ID      NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+       SUPPID         NUMBER,
+       SUPPLIER_NAME  VARCHAR2(200) NOT NULL,
+       STATUS         VARCHAR2(30) DEFAULT 'PENDING' NOT NULL,
+       CREATED_BY     VARCHAR2(200),
+       CREATED_AT     TIMESTAMP DEFAULT SYSTIMESTAMP,
+       RETURNED_AT    TIMESTAMP,
+       CREDIT_NOTE_AT TIMESTAMP
+     )`,
+    `CREATE TABLE RETURNS_ITEMS (
+       ITEM_ID     NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+       RETURN_ID   NUMBER NOT NULL REFERENCES RETURNS_LISTS(RETURN_ID),
+       STOCKID     NUMBER,
+       ITEM_NAME   VARCHAR2(300) NOT NULL,
+       BARCODE     VARCHAR2(100),
+       COST_PRICE  NUMBER,
+       QUANTITY    NUMBER DEFAULT 1,
+       LOCATION    VARCHAR2(300),
+       ADDED_AT    TIMESTAMP DEFAULT SYSTIMESTAMP
+     )`,
+    `CREATE INDEX RETURNS_LISTS_SUPP_IX ON RETURNS_LISTS (SUPPID, STATUS)`,
+    `CREATE INDEX RETURNS_ITEMS_LIST_IX ON RETURNS_ITEMS (RETURN_ID)`
+  ];
+  await withConnection(async conn => {
+    for (const sql of statements) {
+      try {
+        await conn.execute(sql, {}, { autoCommit: true });
+        console.log('[returns] created:', sql.trim().split(/\s+/).slice(0, 3).join(' '));
+      } catch (e) {
+        // ORA-00955: object already exists — expected on every boot after the first.
+        if (e.errorNum !== 955) console.error('[returns] schema error:', e.message);
+      }
+    }
+  });
+}
+
 initPool()
-  .then(() => {
+  .then(async () => {
+    await ensureReturnsTables();
     app.listen(PORT, () => console.log('Hallan picking backend listening on port ' + PORT));
     // Wholesale Pricing schedule runner — only starts once the pool exists,
     // so it never fires against an undefined pool during startup.
