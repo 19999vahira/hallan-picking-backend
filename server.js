@@ -144,6 +144,14 @@ app.use('/whatsapp-connect', express.static(path.join(__dirname, 'whatsapp-conne
 const PORT = process.env.PORT || 3000;
 const JWT_SECRET = process.env.JWT_SECRET || 'change-me-in-render-env-vars';
 const TOKEN_TTL = '12h';
+// Portal (picking app) logins are meant to stay signed in on a device until
+// someone actually taps Log Out — closing the tab, rebooting, or coming back
+// days later shouldn't put a sign-in screen in the way of the shop floor.
+// The token itself is what expires, so a 12h TTL was forcing a fresh email
+// code twice a day no matter what the browser had stored. Portal tokens now
+// last effectively forever; signing out still clears the token on the device,
+// which is the real logout path.
+const PORTAL_TOKEN_TTL = '3650d'; // ~10 years — "until they log out"
 // The Time Clock kiosk (clockin.html) runs on a shared Android device that
 // is never meant to be signed out of except deliberately — asking whoever
 // is clocking in that moment to re-enter a 6-digit email code every 12h
@@ -725,7 +733,7 @@ app.post('/api/portal/login/verify', async (req, res) => {
     const token = jwt.sign(
       { type: 'portal', userId: matched.user_id, name: matched.name, role: matched.role, modules },
       JWT_SECRET,
-      { expiresIn: TOKEN_TTL }
+      { expiresIn: PORTAL_TOKEN_TTL }
     );
     const yourIp = getClientIp(req);
     const ipAllowed = await isIpAllowed(yourIp);
@@ -6986,7 +6994,7 @@ app.get('/api/returns/scan-lookup/:code', async (req, res) => {
 //      the item into it in the same call — the scanner screen never has to
 //      juggle a separate "create list" step. ----
 app.post('/api/returns/scan-add', async (req, res) => {
-  const { suppid, supplier_name, stockid, item_name, barcode, cost_price, created_by } = req.body || {};
+  const { suppid, supplier_name, stockid, item_name, barcode, cost_price, quantity, return_reason, created_by } = req.body || {};
   if (!supplier_name || !item_name) {
     return res.status(400).json({ error: 'supplier_name and item_name are required' });
   }
@@ -7022,8 +7030,8 @@ app.post('/api/returns/scan-add', async (req, res) => {
         returnId = created.outBinds.out_id[0];
       }
       const itemResult = await conn.execute(
-        `INSERT INTO RETURNS_ITEMS (RETURN_ID, STOCKID, ITEM_NAME, BARCODE, COST_PRICE, QUANTITY)
-         VALUES (:return_id, :stockid, :item_name, :barcode, :cost_price, 1)
+        `INSERT INTO RETURNS_ITEMS (RETURN_ID, STOCKID, ITEM_NAME, BARCODE, COST_PRICE, QUANTITY, RETURN_REASON)
+         VALUES (:return_id, :stockid, :item_name, :barcode, :cost_price, :quantity, :return_reason)
          RETURNING ITEM_ID INTO :out_id`,
         {
           return_id: returnId,
@@ -7031,6 +7039,8 @@ app.post('/api/returns/scan-add', async (req, res) => {
           item_name: String(item_name).slice(0, 300),
           barcode: { val: barcode ? String(barcode).slice(0, 100) : null, type: oracledb.STRING },
           cost_price: { val: (cost_price === undefined || cost_price === null || cost_price === '') ? null : Number(cost_price), type: oracledb.NUMBER },
+          quantity: { val: Number(quantity) > 0 ? Number(quantity) : 1, type: oracledb.NUMBER },
+          return_reason: { val: return_reason ? String(return_reason).slice(0, 200) : null, type: oracledb.STRING },
           out_id: { dir: oracledb.BIND_OUT, type: oracledb.NUMBER }
         },
         { autoCommit: true }
@@ -7090,7 +7100,7 @@ app.get('/api/returns/lists/:id', async (req, res) => {
       );
       const list = lower(listResult.rows)[0] || null;
       const itemsResult = await conn.execute(
-        `SELECT ITEM_ID, RETURN_ID, STOCKID, ITEM_NAME, BARCODE, COST_PRICE, QUANTITY, LOCATION, ADDED_AT
+        `SELECT ITEM_ID, RETURN_ID, STOCKID, ITEM_NAME, BARCODE, COST_PRICE, QUANTITY, LOCATION, RETURN_REASON, ADDED_AT
          FROM RETURNS_ITEMS WHERE RETURN_ID = :id ORDER BY ADDED_AT`,
         { id: req.params.id }
       );
@@ -7103,15 +7113,22 @@ app.get('/api/returns/lists/:id', async (req, res) => {
 // ---- Edit one item: quantity, cost price, or its location (scanned or
 //      typed in by hand — both just land in the same LOCATION column). ----
 app.put('/api/returns/items/:id', async (req, res) => {
-  const { quantity, cost_price, location } = req.body || {};
+  const { quantity, cost_price, location, return_reason } = req.body || {};
   try {
     await withConnection(conn => conn.execute(
       `UPDATE RETURNS_ITEMS SET
          QUANTITY = COALESCE(:quantity, QUANTITY),
          COST_PRICE = :cost_price,
-         LOCATION = :location
+         LOCATION = :location,
+         RETURN_REASON = COALESCE(:return_reason, RETURN_REASON)
        WHERE ITEM_ID = :id`,
-      { quantity: quantity || null, cost_price: (cost_price === undefined ? null : cost_price), location: location || null, id: req.params.id },
+      {
+        quantity: { val: Number(quantity) > 0 ? Number(quantity) : null, type: oracledb.NUMBER },
+        cost_price: { val: (cost_price === undefined || cost_price === null || cost_price === '') ? null : Number(cost_price), type: oracledb.NUMBER },
+        location: { val: location || null, type: oracledb.STRING },
+        return_reason: { val: return_reason ? String(return_reason).slice(0, 200) : null, type: oracledb.STRING },
+        id: req.params.id
+      },
       { autoCommit: true }
     ));
     res.json({ ok: true });
@@ -7197,19 +7214,25 @@ async function ensureReturnsTables() {
        COST_PRICE  NUMBER,
        QUANTITY    NUMBER DEFAULT 1,
        LOCATION    VARCHAR2(300),
+       RETURN_REASON VARCHAR2(200),
        ADDED_AT    TIMESTAMP DEFAULT SYSTIMESTAMP
      )`,
     `CREATE INDEX RETURNS_LISTS_SUPP_IX ON RETURNS_LISTS (SUPPID, STATUS)`,
-    `CREATE INDEX RETURNS_ITEMS_LIST_IX ON RETURNS_ITEMS (RETURN_ID)`
+    `CREATE INDEX RETURNS_ITEMS_LIST_IX ON RETURNS_ITEMS (RETURN_ID)`,
+    // Added after the first release — existing installs already have the
+    // table, so this runs as an ALTER. ORA-01430 ("column already exists")
+    // is swallowed below in the same way ORA-00955 is.
+    `ALTER TABLE RETURNS_ITEMS ADD (RETURN_REASON VARCHAR2(200))`
   ];
   await withConnection(async conn => {
     for (const sql of statements) {
       try {
         await conn.execute(sql, {}, { autoCommit: true });
-        console.log('[returns] created:', sql.trim().split(/\s+/).slice(0, 3).join(' '));
+        console.log('[returns] applied:', sql.trim().split(/\s+/).slice(0, 3).join(' '));
       } catch (e) {
-        // ORA-00955: object already exists — expected on every boot after the first.
-        if (e.errorNum !== 955) console.error('[returns] schema error:', e.message);
+        // 955  = object already exists   (table/index made on an earlier boot)
+        // 1430 = column already exists   (ALTER already applied)
+        if (e.errorNum !== 955 && e.errorNum !== 1430) console.error('[returns] schema error:', e.message);
       }
     }
   });
