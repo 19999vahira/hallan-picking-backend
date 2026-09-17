@@ -7054,16 +7054,24 @@ app.post('/api/returns/scan-add', async (req, res) => {
 // ---- Suppliers that have any return activity at all, with a count of
 //      batches in each stage — used to populate the Lists screen before
 //      the person has typed a search. ----
+// ---- Suppliers that have any return activity at all, with a count of
+//      batches in each stage — used to populate the Lists screen before
+//      the person has typed a search. PENDING is counted in *items*, not
+//      batches — a batch can exist with 0 items in it once its last item
+//      is moved to Bin/Charity, and that shouldn't still read as "pending"
+//      here when the supplier's own detail screen already says nothing is. ----
 app.get('/api/returns/suppliers', async (req, res) => {
   try {
     const result = await withConnection(conn => conn.execute(
-      `SELECT SUPPID, SUPPLIER_NAME,
-              SUM(CASE WHEN STATUS = 'PENDING' THEN 1 ELSE 0 END) AS PENDING_LISTS,
-              SUM(CASE WHEN STATUS = 'AWAITING_CREDIT' THEN 1 ELSE 0 END) AS AWAITING_LISTS,
-              SUM(CASE WHEN STATUS = 'RETURNED' THEN 1 ELSE 0 END) AS RETURNED_LISTS
-       FROM RETURNS_LISTS
-       GROUP BY SUPPID, SUPPLIER_NAME
-       ORDER BY SUPPLIER_NAME`
+      `SELECT l.SUPPID, l.SUPPLIER_NAME,
+              SUM(CASE WHEN l.STATUS = 'PENDING' THEN
+                (SELECT COUNT(*) FROM RETURNS_ITEMS i WHERE i.RETURN_ID = l.RETURN_ID AND i.DESTINATION IS NULL)
+                ELSE 0 END) AS PENDING_ITEMS,
+              SUM(CASE WHEN l.STATUS = 'AWAITING_CREDIT' THEN 1 ELSE 0 END) AS AWAITING_LISTS,
+              SUM(CASE WHEN l.STATUS = 'RETURNED' THEN 1 ELSE 0 END) AS RETURNED_LISTS
+       FROM RETURNS_LISTS l
+       GROUP BY l.SUPPID, l.SUPPLIER_NAME
+       ORDER BY l.SUPPLIER_NAME`
     ));
     res.json({ suppliers: lower(result.rows) });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
