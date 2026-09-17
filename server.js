@@ -143,7 +143,13 @@ app.use('/whatsapp-connect', express.static(path.join(__dirname, 'whatsapp-conne
  
 const PORT = process.env.PORT || 3000;
 const JWT_SECRET = process.env.JWT_SECRET || 'change-me-in-render-env-vars';
-const TOKEN_TTL = '12h';
+// Staff Portal (Holiday Portal) logins are meant to stay signed in on a
+// device until someone actually taps Sign Out — same reasoning as
+// PORTAL_TOKEN_TTL below. The JWT itself is what would otherwise force a
+// re-login every 12h no matter what the browser had stored, so it's now
+// long-lived; signing out still clears the token client-side, which is the
+// real logout path.
+const TOKEN_TTL = '3650d'; // ~10 years — "until they log out"
 // Portal (picking app) logins are meant to stay signed in on a device until
 // someone actually taps Log Out — closing the tab, rebooting, or coming back
 // days later shouldn't put a sign-in screen in the way of the shop floor.
