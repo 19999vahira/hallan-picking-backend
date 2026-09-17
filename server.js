@@ -7079,7 +7079,7 @@ app.get('/api/returns/lists', async (req, res) => {
     const result = await withConnection(conn => conn.execute(
       `SELECT l.RETURN_ID, l.SUPPID, l.SUPPLIER_NAME, l.STATUS, l.CREATED_BY,
               l.CREATED_AT, l.RETURNED_AT, l.CREDIT_NOTE_AT,
-              (SELECT COUNT(*) FROM RETURNS_ITEMS i WHERE i.RETURN_ID = l.RETURN_ID) AS ITEM_COUNT
+              (SELECT COUNT(*) FROM RETURNS_ITEMS i WHERE i.RETURN_ID = l.RETURN_ID AND i.DESTINATION IS NULL) AS ITEM_COUNT
        FROM RETURNS_LISTS l
        WHERE ${suppid ? 'l.SUPPID = :key' : 'l.SUPPLIER_NAME = :key'}
        ORDER BY l.CREATED_AT DESC`,
@@ -7089,7 +7089,9 @@ app.get('/api/returns/lists', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
-// ---- One batch, with its items ----
+// ---- One batch, with its items. Items already moved to Bin or Charity
+//      (DESTINATION set) are left out — once moved they belong to the
+//      Bin/Charity lists instead, not to the batch they started in. ----
 app.get('/api/returns/lists/:id', async (req, res) => {
   try {
     const data = await withConnection(async conn => {
@@ -7101,7 +7103,7 @@ app.get('/api/returns/lists/:id', async (req, res) => {
       const list = lower(listResult.rows)[0] || null;
       const itemsResult = await conn.execute(
         `SELECT ITEM_ID, RETURN_ID, STOCKID, ITEM_NAME, BARCODE, COST_PRICE, QUANTITY, LOCATION, RETURN_REASON, ADDED_AT
-         FROM RETURNS_ITEMS WHERE RETURN_ID = :id ORDER BY ADDED_AT`,
+         FROM RETURNS_ITEMS WHERE RETURN_ID = :id AND DESTINATION IS NULL ORDER BY ADDED_AT`,
         { id: req.params.id }
       );
       return { list, items: lower(itemsResult.rows) };
@@ -7140,6 +7142,58 @@ app.delete('/api/returns/items/:id', async (req, res) => {
   try {
     await withConnection(conn => conn.execute(
       `DELETE FROM RETURNS_ITEMS WHERE ITEM_ID = :id`, { id: req.params.id }, { autoCommit: true }
+    ));
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Move an item off a supplier return onto the Bin List or Charity
+//      List. The item stays in RETURNS_ITEMS (so it's still linked back to
+//      the supplier batch it came from for reference) but DESTINATION being
+//      set is what excludes it from that batch's item list and item count
+//      from here on — it now belongs to /api/returns/bin-charity instead. ----
+app.post('/api/returns/items/:id/move', async (req, res) => {
+  const destination = (req.body && req.body.destination || '').toUpperCase();
+  if (destination !== 'BIN' && destination !== 'CHARITY') {
+    return res.status(400).json({ error: 'destination must be BIN or CHARITY' });
+  }
+  try {
+    await withConnection(conn => conn.execute(
+      `UPDATE RETURNS_ITEMS SET DESTINATION = :destination, MOVED_AT = SYSTIMESTAMP WHERE ITEM_ID = :id`,
+      { destination, id: req.params.id },
+      { autoCommit: true }
+    ));
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Everything currently sitting in the Bin List or Charity List, newest
+//      first, with the supplier it originally came from for context. ----
+app.get('/api/returns/bin-charity/:destination', async (req, res) => {
+  const destination = (req.params.destination || '').toUpperCase();
+  if (destination !== 'BIN' && destination !== 'CHARITY') {
+    return res.status(400).json({ error: 'destination must be BIN or CHARITY' });
+  }
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT i.ITEM_ID, i.RETURN_ID, i.STOCKID, i.ITEM_NAME, i.BARCODE, i.COST_PRICE, i.QUANTITY,
+              i.LOCATION, i.RETURN_REASON, i.MOVED_AT, l.SUPPLIER_NAME
+       FROM RETURNS_ITEMS i JOIN RETURNS_LISTS l ON l.RETURN_ID = i.RETURN_ID
+       WHERE i.DESTINATION = :destination
+       ORDER BY i.MOVED_AT DESC`,
+      { destination }
+    ));
+    res.json({ items: lower(result.rows) });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Move an item back out of Bin/Charity (undo a mis-tap) ----
+app.post('/api/returns/items/:id/unmove', async (req, res) => {
+  try {
+    await withConnection(conn => conn.execute(
+      `UPDATE RETURNS_ITEMS SET DESTINATION = NULL, MOVED_AT = NULL WHERE ITEM_ID = :id`,
+      { id: req.params.id },
+      { autoCommit: true }
     ));
     res.json({ ok: true });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
