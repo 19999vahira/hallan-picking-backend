@@ -4242,8 +4242,9 @@ app.post('/api/invoices/ocr-extract', async (req, res) => {
           '(multiple photos = multiple pages of one document). It may be a formal printed invoice ' +
           'with a QTY column and a pack notation like "Cs1x6" in the product description, OR a ' +
           'handwritten/printed pick list where the case size is embedded directly in the product ' +
-          'name (e.g. "Haribo x30 Happy Cherries" means 30 units per case) and the quantity ordered ' +
-          'is a handwritten number/tally mark to the left of each line. Handle both formats. ' +
+          'name (e.g. "Haribo x30 Happy Cherries" means 30 units per case, or "Coriander 20\'s" means ' +
+          '20 units per case) and the quantity ordered is a handwritten number/tally mark to the left ' +
+          'of each line. Handle both formats. ' +
           'Extract every product line item across all the images and return ONLY a JSON array (no ' +
           'markdown, no code fences, no commentary) where each item is: {"product_name": string, ' +
           '"case_qty": number, "units_per_case": number, "qty": number, "case_price": number|null, ' +
@@ -4251,10 +4252,10 @@ app.post('/api/invoices/ocr-extract', async (req, res) => {
           '"case_qty" is the number of cases/cartons ordered — the printed QTY column value on a ' +
           'formal invoice, or the handwritten count to the left of the line on a pick list. ' +
           '"units_per_case" is the case/pack multiplier for that product — from notation like ' +
-          '"Cs1x6", "1x6", "Case of 6", "Cs 12" in the description, OR from an "x<number>" prefix ' +
-          'directly in the product name on a pick list (e.g. "x30" means 30); if truly no multiplier ' +
-          'is shown anywhere, use 1. Read this multiplier carefully and independently for each line — ' +
-          "do not reuse the previous line's value. " +
+          '"Cs1x6", "1x6", "Case of 6", "Cs 12" in the description, an "x<number>" prefix directly in ' +
+          'the product name on a pick list (e.g. "x30" means 30), or a "<number>\'s" suffix in the ' +
+          'name (e.g. "20\'s" means 20); if truly no multiplier is shown anywhere, use 1. Read this ' +
+          "multiplier carefully and independently for each line — do not reuse the previous line's value. " +
           '"qty" MUST equal case_qty × units_per_case — the total individual units received, which is ' +
           'what stock records track, NOT just the case count. ' +
           '"case_price" is the price printed per case/carton (the "Price" or "Net Price" column, or ' +
@@ -4274,22 +4275,38 @@ app.post('/api/invoices/ocr-extract', async (req, res) => {
       }))
     ];
 
-    const geminiRes = await fetch(
-      'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.6-flash:generateContent?key=' +
-        process.env.GEMINI_API_KEY,
-      {
+    // FIX: the previous model name here — "gemini-3.6-flash" — does not exist
+    // in Google's lineup, so every single call failed (wrapped below as a 502
+    // with whatever status Google returned, typically 404/503). Use the
+    // current GA model; if Google retires this one too, swap the constant —
+    // see https://ai.google.dev/gemini-api/docs/models for the live list.
+    const GEMINI_MODEL = 'gemini-3.5-flash';
+    const GEMINI_URL = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${process.env.GEMINI_API_KEY}`;
+    const geminiBody = JSON.stringify({
+      contents: [{ role: 'user', parts }],
+      generationConfig: { temperature: 0, responseMimeType: 'application/json' }
+    });
+
+    // Gemini's free tier occasionally returns a transient 503 ("model
+    // overloaded") even when the model name and request are both fine — a
+    // couple of quick retries with backoff clears most of those without the
+    // user needing to notice or re-click Create & Extract. A genuinely wrong
+    // model name or bad request fails with a different status (e.g. 404) and
+    // is NOT retried, since retrying won't help.
+    let geminiRes, errText;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      geminiRes = await fetch(GEMINI_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ role: 'user', parts }],
-          generationConfig: { temperature: 0, responseMimeType: 'application/json' }
-        })
+        body: geminiBody
+      });
+      if (geminiRes.ok) break;
+      errText = await geminiRes.text();
+      console.error(`Gemini API error (attempt ${attempt}/3):`, geminiRes.status, errText);
+      if (geminiRes.status !== 503 || attempt === 3) {
+        return res.status(502).json({ error: 'Gemini API request failed (' + geminiRes.status + ')' });
       }
-    );
-    if (!geminiRes.ok) {
-      const errText = await geminiRes.text();
-      console.error('Gemini API error:', geminiRes.status, errText);
-      return res.status(502).json({ error: 'Gemini API request failed (' + geminiRes.status + ')' });
+      await new Promise(r => setTimeout(r, attempt * 1000)); // 1s, then 2s
     }
     const geminiData = await geminiRes.json();
     const rawText = (geminiData?.candidates?.[0]?.content?.parts || [])
@@ -4336,11 +4353,23 @@ app.post('/api/invoices/ocr-extract', async (req, res) => {
 // ---- List / create draft invoices ----
 app.get('/api/invoices/created', async (req, res) => {
   try {
+    // FIX: was a per-row correlated subquery with no cap, so the list got
+    // slower as invoices piled up over time. Rewritten as a single join+group
+    // by, plus a 200-row cap — plenty for browsing recent invoices, and this
+    // is a list screen, not the system of record (old invoices aren't lost,
+    // just not shown here past 200). Bump the number, or ask for pagination
+    // instead, if 200 turns out to be too few in practice.
     const result = await withConnection(conn => conn.execute(
       `SELECT h.INVOICE_ID, h.SUPPID, h.SUPPLIER_NAME, h.REFERENCE, h.STATUS, h.CREATED_BY, h.CREATED_AT,
-              (SELECT COUNT(*) FROM CREATED_INVOICE_ITEMS i WHERE i.INVOICE_ID = h.INVOICE_ID) AS ITEM_COUNT
+              NVL(c.ITEM_COUNT, 0) AS ITEM_COUNT
        FROM CREATED_INVOICES h
-       ORDER BY h.CREATED_AT DESC`
+       LEFT JOIN (
+         SELECT INVOICE_ID, COUNT(*) AS ITEM_COUNT
+         FROM CREATED_INVOICE_ITEMS
+         GROUP BY INVOICE_ID
+       ) c ON c.INVOICE_ID = h.INVOICE_ID
+       ORDER BY h.CREATED_AT DESC
+       FETCH FIRST 200 ROWS ONLY`
     ));
     res.json({ invoices: lower(result.rows) });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
@@ -4468,25 +4497,28 @@ app.put('/api/invoices/created/:id/items', async (req, res) => {
   try {
     await withConnection(async conn => {
       await conn.execute(`DELETE FROM CREATED_INVOICE_ITEMS WHERE INVOICE_ID = :id`, { id });
-      let lineOrder = 0;
-      for (const it of items) {
-        lineOrder++;
+      if (items.length > 0) {
         const num = v => (v === undefined || v === null || v === '') ? null : v;
-        await conn.execute(
+        const binds = items.map((it, i) => ({
+          id,
+          ocrName: it.ocr_product_name || null,
+          stockid: it.stockid || null,
+          matchedName: it.matched_name || null,
+          qtyBox: num(it.qty_box),
+          qtyPerBox: num(it.qty_per_box),
+          boxPrice: num(it.box_price),
+          retailPrice: num(it.retail_price),
+          lineOrder: i + 1
+        }));
+        // FIX: this used to loop conn.execute() once per line — a 30-line
+        // invoice meant 30 separate round-trips to Oracle on every autosave.
+        // executeMany() sends the whole batch as ONE round-trip, same fix
+        // already used above for the Wholesale "Block" button.
+        await conn.executeMany(
           `INSERT INTO CREATED_INVOICE_ITEMS
              (INVOICE_ID, OCR_PRODUCT_NAME, STOCKID, MATCHED_NAME, QTY_BOX, QTY_PER_BOX, BOX_PRICE, RETAIL_PRICE, LINE_ORDER)
            VALUES (:id, :ocrName, :stockid, :matchedName, :qtyBox, :qtyPerBox, :boxPrice, :retailPrice, :lineOrder)`,
-          {
-            id,
-            ocrName: it.ocr_product_name || null,
-            stockid: it.stockid || null,
-            matchedName: it.matched_name || null,
-            qtyBox: num(it.qty_box),
-            qtyPerBox: num(it.qty_per_box),
-            boxPrice: num(it.box_price),
-            retailPrice: num(it.retail_price),
-            lineOrder
-          }
+          binds
         );
       }
       await conn.execute(`UPDATE CREATED_INVOICES SET UPDATED_AT = SYSTIMESTAMP WHERE INVOICE_ID = :id`, { id });
