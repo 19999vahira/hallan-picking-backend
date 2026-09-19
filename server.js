@@ -1934,6 +1934,541 @@ async function pollWholesaleSchedules() {
 // once the connection pool actually exists — see STARTUP.
 
 /* ---------------------------------------------------------
+   WHOLESALE PRICING — SCHEDULED WHATSAPP FLYER SEND
+   Sits next to the CSV "Schedule" above: lets staff pick a flyer image
+   (Wholesale Colour Flyer / Wholesale Veg Flyer), write the message, tick
+   which contact lists ("groups") it goes to, and choose a date/time — the
+   server then sends it automatically at that time, exactly the way the
+   WhatsApp Broadcast page's Image send does (same approved templates, same
+   env vars, same per-contact results), just without anyone clicking Send.
+
+   Which image goes out:
+     - If the schedule was created with a custom image, that image is
+       stored on the schedule row and sent as-is.
+     - Otherwise the flyer's saved default image (WHATSAPP_FLYER_IMAGES,
+       the same one the Broadcast page uses) is looked up at SEND time — so
+       if someone updates the default between scheduling and sending, the
+       newer image goes out.
+
+   Every route below lives under /api/wholesale/, so the existing
+   "wholesale" permission (see resolvePortalModule) is all a staff member
+   needs — they do NOT also need the separate "WhatsApp Broadcast" section
+   ticked. That's also why the contact lists and saved flyer images are
+   exposed through /options below rather than reusing /api/whatsapp/*.
+
+   Table (created automatically on boot by ensureWholesaleWhatsappScheduleTable
+   — no manual SQL needed; shown here for reference only):
+     CREATE TABLE WHOLESALE_WA_SCHEDULES (
+       SCHEDULE_ID    NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+       RUN_AT         TIMESTAMP NOT NULL,
+       RECURRENCE     VARCHAR2(20) DEFAULT 'ONCE' NOT NULL,   -- ONCE | DAILY | WEEKLY
+       FLYER_KEY      VARCHAR2(20) NOT NULL,                  -- colour | veg
+       MESSAGE        VARCHAR2(4000) NOT NULL,                -- fills the template's {{1}}
+       LIST_IDS       VARCHAR2(1000) NOT NULL,                -- comma-separated WHATSAPP_LISTS.LIST_ID
+       IMAGE_DATA     CLOB,                                   -- optional custom image (data URL); NULL = use the flyer's saved default
+       IMAGE_FILENAME VARCHAR2(300),
+       STATUS         VARCHAR2(20) DEFAULT 'PENDING' NOT NULL, -- PENDING|RUNNING|DONE|FAILED|CANCELLED
+       LAST_RUN_AT    TIMESTAMP,
+       LAST_RESULT    VARCHAR2(4000),
+       CREATED_BY     VARCHAR2(200),
+       CREATED_AT     TIMESTAMP DEFAULT SYSTIMESTAMP
+     );
+
+   Depends on the WHATSAPP_LISTS / WHATSAPP_CONTACTS / WHATSAPP_FLYER_IMAGES
+   tables and the WHATSAPP_* env vars already documented under WHATSAPP
+   BROADCAST further down this file.
+   --------------------------------------------------------- */
+const WA_SCHEDULE_FLYERS = {
+  colour: { label: 'Wholesale Colour Flyer' },
+  veg:    { label: 'Wholesale Veg Flyer' }
+};
+const WA_SCHEDULE_MAX_IMAGE_BYTES = 5 * 1024 * 1024; // WhatsApp's own image limit
+const WA_SCHEDULE_MAX_MESSAGE_CHARS = 1024;          // Meta's limit for a template body variable
+const WHOLESALE_WA_SCHEDULE_POLL_MS = 60 * 1000;     // how often to check for due WhatsApp schedules
+
+// Oracle hands a CLOB back as a Lob stream unless it's read explicitly; this
+// accepts either shape (same handling as GET /api/whatsapp/flyer-images).
+async function clobToString(v) {
+  if (v === null || v === undefined) return null;
+  if (typeof v === 'string') return v;
+  return await v.getData();
+}
+
+// Splits a "data:image/png;base64,...." URL into its parts. Only JPEG/PNG
+// are accepted because those are the only image types WhatsApp's Cloud API
+// takes — anything else (WebP, GIF, HEIC…) would only fail later at send
+// time with nobody watching, so it's rejected up front instead.
+function parseImageDataUrl(dataUrl) {
+  const s = String(dataUrl || '');
+  const comma = s.indexOf(',');
+  if (comma < 0) return null;
+  const header = /^data:(image\/(?:jpeg|jpg|png));base64$/i.exec(s.slice(0, comma));
+  if (!header) return null;
+  const base64 = s.slice(comma + 1);
+  if (!base64) return null;
+  const mime = header[1].toLowerCase();
+  return {
+    mimeType: mime === 'image/jpg' ? 'image/jpeg' : mime,
+    base64,
+    bytes: Math.floor(base64.length * 3 / 4)
+  };
+}
+
+// Which approved template (and language) a given flyer goes out under.
+// Deliberately identical to the resolution inside POST /api/whatsapp/send
+// for an Image message, so a scheduled send and a manual Broadcast send of
+// the same flyer always use the same template. Throws with a readable
+// message if the env var for that flyer isn't set.
+function whatsappFlyerTemplateFor(flyerKey) {
+  const templateEnvKey = flyerKey === 'veg' ? 'WHATSAPP_TEMPLATE_IMAGE_VEG' : 'WHATSAPP_TEMPLATE_IMAGE_COLOUR';
+  const templateName = process.env[templateEnvKey]
+    || (flyerKey === 'colour' ? process.env.WHATSAPP_TEMPLATE_IMAGE : undefined);
+  if (!templateName) {
+    throw new Error(`No approved template configured for this flyer — set the ${templateEnvKey} environment variable to your approved template name.`);
+  }
+  const languageEnvKey = flyerKey === 'veg' ? 'WHATSAPP_TEMPLATE_LANGUAGE_IMAGE_VEG' : 'WHATSAPP_TEMPLATE_LANGUAGE_IMAGE_COLOUR';
+  const languageCode = process.env[languageEnvKey]
+    || (flyerKey === 'colour' ? process.env.WHATSAPP_TEMPLATE_LANGUAGE_IMAGE : undefined)
+    || process.env.WHATSAPP_TEMPLATE_LANGUAGE
+    || 'en_GB';
+  return { templateName, languageCode };
+}
+
+function parseWaScheduleListIds(str) {
+  return String(str || '').split(',').map(s => Number(s.trim())).filter(n => Number.isInteger(n) && n > 0);
+}
+
+async function ensureWholesaleWhatsappScheduleTable() {
+  const statements = [
+    `CREATE TABLE WHOLESALE_WA_SCHEDULES (
+       SCHEDULE_ID    NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+       RUN_AT         TIMESTAMP NOT NULL,
+       RECURRENCE     VARCHAR2(20) DEFAULT 'ONCE' NOT NULL,
+       FLYER_KEY      VARCHAR2(20) NOT NULL,
+       MESSAGE        VARCHAR2(4000) NOT NULL,
+       LIST_IDS       VARCHAR2(1000) NOT NULL,
+       IMAGE_DATA     CLOB,
+       IMAGE_FILENAME VARCHAR2(300),
+       STATUS         VARCHAR2(20) DEFAULT 'PENDING' NOT NULL,
+       LAST_RUN_AT    TIMESTAMP,
+       LAST_RESULT    VARCHAR2(4000),
+       CREATED_BY     VARCHAR2(200),
+       CREATED_AT     TIMESTAMP DEFAULT SYSTIMESTAMP
+     )`,
+    `CREATE INDEX WHOLESALE_WA_SCHED_IX ON WHOLESALE_WA_SCHEDULES (STATUS, RUN_AT)`
+  ];
+  await withConnection(async conn => {
+    for (const sql of statements) {
+      try {
+        await conn.execute(sql, {}, { autoCommit: true });
+        console.log('[wholesale-wa-schedule] applied:', sql.trim().split(/\s+/).slice(0, 3).join(' '));
+      } catch (e) {
+        // 955 = object already exists (made on an earlier boot) — expected.
+        if (e.errorNum !== 955) console.error('[wholesale-wa-schedule] schema error:', e.message);
+      }
+    }
+  });
+}
+
+// A server restart / redeploy in the middle of a send leaves that row stuck
+// on RUNNING forever. It can't be safely re-run automatically (some contacts
+// may already have the message — re-sending would double-message them), so
+// on boot such rows are closed off with an explanatory note instead: a ONCE
+// schedule becomes FAILED, a repeating one goes back to PENDING for its next
+// occurrence.
+async function recoverStaleWholesaleWhatsappRuns() {
+  const note = 'Interrupted by a server restart while sending — some contacts may already have received it, so check before re-scheduling.';
+  await withConnection(async conn => {
+    const result = await conn.execute(
+      `SELECT SCHEDULE_ID, RUN_AT, RECURRENCE FROM WHOLESALE_WA_SCHEDULES WHERE STATUS = 'RUNNING'`
+    );
+    for (const s of lower(result.rows)) {
+      if (s.recurrence === 'ONCE') {
+        await conn.execute(
+          `UPDATE WHOLESALE_WA_SCHEDULES SET STATUS = 'FAILED', LAST_RUN_AT = SYSTIMESTAMP, LAST_RESULT = :result WHERE SCHEDULE_ID = :id`,
+          { result: note, id: s.schedule_id },
+          { autoCommit: true }
+        );
+      } else {
+        await conn.execute(
+          `UPDATE WHOLESALE_WA_SCHEDULES SET STATUS = 'PENDING', RUN_AT = :nextRun, LAST_RUN_AT = SYSTIMESTAMP, LAST_RESULT = :result WHERE SCHEDULE_ID = :id`,
+          { nextRun: nextRecurrenceRunAt(s.run_at, s.recurrence), result: note, id: s.schedule_id },
+          { autoCommit: true }
+        );
+      }
+      console.warn('[wholesale-wa-schedule] recovered stale RUNNING schedule', s.schedule_id);
+    }
+  });
+}
+
+// ---- Everything the "WhatsApp Schedule" modal needs to draw itself: the
+//      contact lists (with live counts) and each flyer's saved default image. ----
+app.get('/api/wholesale/whatsapp-schedule/options', async (req, res) => {
+  try {
+    const out = await withConnection(async conn => {
+      const listsResult = await conn.execute(
+        `SELECT L.LIST_ID, L.NAME, COUNT(C.CONTACT_ID) AS CONTACT_COUNT
+           FROM WHATSAPP_LISTS L
+           LEFT JOIN WHATSAPP_CONTACTS C ON C.LIST_ID = L.LIST_ID
+          GROUP BY L.LIST_ID, L.NAME
+          ORDER BY L.NAME`
+      );
+      const imgResult = await conn.execute(`SELECT FLYER_KEY, IMAGE_DATA, FILENAME FROM WHATSAPP_FLYER_IMAGES`);
+      const flyers = {};
+      for (const r of lower(imgResult.rows)) {
+        flyers[r.flyer_key] = { data: await clobToString(r.image_data), filename: r.filename || null };
+      }
+      return { lists: lower(listsResult.rows), flyers };
+    });
+    res.json({ ...out, configured: whatsappConfigured() });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Schedules: list / create / cancel / dismiss ----
+app.get('/api/wholesale/whatsapp-schedule', async (req, res) => {
+  try {
+    const out = await withConnection(async conn => {
+      const result = await conn.execute(
+        `SELECT SCHEDULE_ID, RUN_AT, RECURRENCE, FLYER_KEY, MESSAGE, LIST_IDS, IMAGE_FILENAME,
+                CASE WHEN IMAGE_DATA IS NULL THEN 0 ELSE 1 END AS HAS_CUSTOM_IMAGE,
+                STATUS, LAST_RUN_AT, LAST_RESULT, CREATED_BY, CREATED_AT
+           FROM WHOLESALE_WA_SCHEDULES
+          ORDER BY RUN_AT DESC
+          FETCH FIRST 100 ROWS ONLY`
+      );
+      const listsResult = await conn.execute(`SELECT LIST_ID, NAME FROM WHATSAPP_LISTS`);
+      const nameById = {};
+      for (const l of lower(listsResult.rows)) nameById[l.list_id] = l.name;
+      return lower(result.rows).map(s => ({
+        ...s,
+        list_names: parseWaScheduleListIds(s.list_ids).map(id => nameById[id] || '(deleted list)')
+      }));
+    });
+    res.json({ schedules: out });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/wholesale/whatsapp-schedule', async (req, res) => {
+  try {
+    if (!whatsappConfigured()) {
+      return res.status(500).json({
+        error: 'WhatsApp is not configured on the server yet — add WHATSAPP_ACCESS_TOKEN and WHATSAPP_PHONE_NUMBER_ID as environment variables.'
+      });
+    }
+    const { run_at, recurrence, flyer, message, list_ids, image } = req.body || {};
+
+    const runAtDate = new Date(run_at);
+    if (!run_at || isNaN(runAtDate.getTime())) {
+      return res.status(400).json({ error: 'A valid date/time is required' });
+    }
+    // A minute of grace so "right now" from a slow click isn't rejected. Sending
+    // straight away is what the WhatsApp Broadcast page is for.
+    if (runAtDate.getTime() < Date.now() - 60 * 1000) {
+      return res.status(400).json({ error: 'That date/time is in the past — pick a time in the future (to send right now, use the WhatsApp Broadcast page)' });
+    }
+    const rec = ['ONCE', 'DAILY', 'WEEKLY'].includes(String(recurrence || '').toUpperCase())
+      ? String(recurrence).toUpperCase() : 'ONCE';
+
+    const flyerKey = String(flyer || '').toLowerCase();
+    if (!WA_SCHEDULE_FLYERS[flyerKey]) {
+      return res.status(400).json({ error: 'Choose which flyer to send — Wholesale Colour Flyer or Wholesale Veg Flyer' });
+    }
+    // Fail now (while someone's looking at the screen) rather than at send
+    // time (when nobody is) if this flyer has no approved template set up.
+    try { whatsappFlyerTemplateFor(flyerKey); }
+    catch (e) { return res.status(400).json({ error: e.message }); }
+
+    const text = String(message || '').trim();
+    if (!text) {
+      // Same rule as the Broadcast page: the message fills the template's
+      // {{1}} variable and Meta rejects a template send with it left blank.
+      return res.status(400).json({ error: 'Write a message — it fills the template, so it\'s required even when sending an image' });
+    }
+    if (text.length > WA_SCHEDULE_MAX_MESSAGE_CHARS) {
+      return res.status(400).json({ error: `Message is too long — WhatsApp allows up to ${WA_SCHEDULE_MAX_MESSAGE_CHARS} characters here` });
+    }
+
+    const listIds = [...new Set((Array.isArray(list_ids) ? list_ids : []).map(Number).filter(n => Number.isInteger(n) && n > 0))];
+    if (listIds.length === 0) {
+      return res.status(400).json({ error: 'Select at least one contact group to send to' });
+    }
+
+    // Optional custom image for this schedule.
+    let imageData = null;
+    let imageFilename = null;
+    if (image && image.data) {
+      const parsed = parseImageDataUrl(image.data);
+      if (!parsed) {
+        return res.status(400).json({ error: 'The chosen image must be a JPG or PNG — those are the only image types WhatsApp accepts' });
+      }
+      if (parsed.bytes > WA_SCHEDULE_MAX_IMAGE_BYTES) {
+        return res.status(400).json({ error: 'The chosen image is too large — WhatsApp allows up to 5MB for an image' });
+      }
+      imageData = image.data;
+      imageFilename = String(image.filename || '').slice(0, 300) || null;
+    }
+
+    const createdBy = (req.portalUser && req.portalUser.name) ? String(req.portalUser.name).slice(0, 200) : null;
+    const outcome = await withConnection(async conn => {
+      if (!imageData) {
+        const def = await conn.execute(
+          `SELECT COUNT(*) AS N FROM WHATSAPP_FLYER_IMAGES WHERE FLYER_KEY = :k AND IMAGE_DATA IS NOT NULL`,
+          { k: flyerKey }
+        );
+        if (Number(lower(def.rows)[0].n) === 0) {
+          return { error: `No saved image for the ${WA_SCHEDULE_FLYERS[flyerKey].label} yet — choose an image for this schedule (or save a default one on the WhatsApp Broadcast page)` };
+        }
+      }
+      const placeholders = listIds.map((_, i) => `:id${i}`).join(',');
+      const binds = {};
+      listIds.forEach((id, i) => { binds[`id${i}`] = id; });
+      const cnt = await conn.execute(
+        `SELECT COUNT(DISTINCT PHONE) AS N FROM WHATSAPP_CONTACTS WHERE LIST_ID IN (${placeholders})`,
+        binds
+      );
+      if (Number(lower(cnt.rows)[0].n) === 0) {
+        return { error: 'The selected group(s) have no saved contacts to send to' };
+      }
+      const result = await conn.execute(
+        `INSERT INTO WHOLESALE_WA_SCHEDULES
+           (RUN_AT, RECURRENCE, FLYER_KEY, MESSAGE, LIST_IDS, IMAGE_DATA, IMAGE_FILENAME, CREATED_BY)
+         VALUES (:runAt, :recurrence, :flyerKey, :message, :listIds, :imageData, :imageFilename, :createdBy)
+         RETURNING SCHEDULE_ID INTO :scheduleId`,
+        {
+          runAt: runAtDate,
+          recurrence: rec,
+          flyerKey,
+          message: text,
+          listIds: listIds.join(','),
+          imageData: { val: imageData, type: oracledb.CLOB },
+          imageFilename,
+          createdBy,
+          scheduleId: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT }
+        },
+        { autoCommit: true }
+      );
+      return { scheduleId: result.outBinds.scheduleId[0] };
+    });
+    if (outcome.error) return res.status(400).json({ error: outcome.error });
+    res.json({ ok: true, schedule_id: outcome.scheduleId });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.delete('/api/wholesale/whatsapp-schedule/:id', async (req, res) => {
+  const id = Number(req.params.id);
+  if (!id) return res.status(400).json({ error: 'valid schedule id is required' });
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `UPDATE WHOLESALE_WA_SCHEDULES SET STATUS = 'CANCELLED' WHERE SCHEDULE_ID = :id AND STATUS = 'PENDING'`,
+      { id },
+      { autoCommit: true }
+    ));
+    if (result.rowsAffected === 0) {
+      return res.status(400).json({ error: 'Only a pending, not-yet-run schedule can be cancelled' });
+    }
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+// "×" on a history entry — permanently removes the row (same idea as
+// /api/wholesale/schedule/:id/dismiss above).
+app.delete('/api/wholesale/whatsapp-schedule/:id/dismiss', async (req, res) => {
+  const id = Number(req.params.id);
+  if (!id) return res.status(400).json({ error: 'valid schedule id is required' });
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `DELETE FROM WHOLESALE_WA_SCHEDULES WHERE SCHEDULE_ID = :id`,
+      { id },
+      { autoCommit: true }
+    ));
+    if (result.rowsAffected === 0) {
+      return res.status(404).json({ error: 'Schedule not found' });
+    }
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- The actual send for one due schedule. Mirrors POST /api/whatsapp/send
+//      (Image type): upload the image to Meta once, then one approved-template
+//      message per contact across the chosen lists, de-duplicated by phone so
+//      the same number saved in two lists is only messaged (and billed) once. ----
+async function runOneWholesaleWhatsappSchedule(schedule) {
+  let finalStatus = 'DONE';
+  let resultMessage = '';
+  try {
+    if (!whatsappConfigured()) {
+      throw new Error('WhatsApp is not configured on the server (WHATSAPP_ACCESS_TOKEN / WHATSAPP_PHONE_NUMBER_ID missing).');
+    }
+    const flyerKey = WA_SCHEDULE_FLYERS[schedule.flyer_key] ? schedule.flyer_key : null;
+    if (!flyerKey) throw new Error(`Unknown flyer "${schedule.flyer_key}".`);
+    const flyerLabel = WA_SCHEDULE_FLYERS[flyerKey].label;
+    const { templateName, languageCode } = whatsappFlyerTemplateFor(flyerKey);
+    const listIds = parseWaScheduleListIds(schedule.list_ids);
+    if (listIds.length === 0) throw new Error('This schedule has no contact groups selected.');
+
+    // Load the image (custom one on the schedule, else the flyer's current
+    // saved default) and the recipients in one connection.
+    const { imageDataUrl, imageFilename, contacts, listNames } = await withConnection(async conn => {
+      let dataUrl = null;
+      let filename = null;
+      if (schedule.has_custom_image) {
+        const r = await conn.execute(
+          `SELECT IMAGE_DATA, IMAGE_FILENAME FROM WHOLESALE_WA_SCHEDULES WHERE SCHEDULE_ID = :id`,
+          { id: schedule.schedule_id }
+        );
+        const row = lower(r.rows)[0];
+        if (row) { dataUrl = await clobToString(row.image_data); filename = row.image_filename; }
+      } else {
+        const r = await conn.execute(
+          `SELECT IMAGE_DATA, FILENAME FROM WHATSAPP_FLYER_IMAGES WHERE FLYER_KEY = :k`,
+          { k: flyerKey }
+        );
+        const row = lower(r.rows)[0];
+        if (row) { dataUrl = await clobToString(row.image_data); filename = row.filename; }
+      }
+
+      const placeholders = listIds.map((_, i) => `:id${i}`).join(',');
+      const binds = {};
+      listIds.forEach((id, i) => { binds[`id${i}`] = id; });
+      const contactsResult = await conn.execute(
+        `SELECT CONTACT_ID, NAME, PHONE FROM WHATSAPP_CONTACTS WHERE LIST_ID IN (${placeholders}) ORDER BY NAME`,
+        binds
+      );
+      const seenPhones = new Set();
+      const uniqueContacts = lower(contactsResult.rows).filter(c => {
+        if (seenPhones.has(c.phone)) return false;
+        seenPhones.add(c.phone);
+        return true;
+      });
+      const namesResult = await conn.execute(
+        `SELECT NAME FROM WHATSAPP_LISTS WHERE LIST_ID IN (${placeholders}) ORDER BY NAME`,
+        binds
+      );
+      return {
+        imageDataUrl: dataUrl,
+        imageFilename: filename,
+        contacts: uniqueContacts,
+        listNames: lower(namesResult.rows).map(r => r.name)
+      };
+    });
+
+    if (!imageDataUrl) {
+      throw new Error(schedule.has_custom_image
+        ? 'The image saved on this schedule could not be read.'
+        : `No saved default image for the ${flyerLabel} — upload one on the WhatsApp Broadcast page or re-schedule with a custom image.`);
+    }
+    const parsed = parseImageDataUrl(imageDataUrl);
+    if (!parsed) throw new Error('The image for this flyer is not a valid JPG/PNG.');
+    if (contacts.length === 0) {
+      throw new Error('No saved contacts in the selected group(s) at send time — they may have been emptied or deleted.');
+    }
+
+    // Upload once, reuse the same media id for every recipient.
+    const form = new FormData();
+    form.append('messaging_product', 'whatsapp');
+    form.append(
+      'file',
+      new Blob([Buffer.from(parsed.base64, 'base64')], { type: parsed.mimeType }),
+      imageFilename || (flyerKey + '-flyer.' + (parsed.mimeType === 'image/png' ? 'png' : 'jpg'))
+    );
+    const uploadData = await whatsappApi('/media', { method: 'POST', body: form });
+    const mediaId = uploadData.id;
+
+    const components = [
+      { type: 'header', parameters: [{ type: 'image', image: { id: mediaId } }] },
+      { type: 'body', parameters: [{ type: 'text', text: schedule.message }] }
+    ];
+
+    const failures = [];
+    let okCount = 0;
+    for (const c of contacts) {
+      try {
+        await whatsappApi('/messages', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            messaging_product: 'whatsapp',
+            to: c.phone,
+            type: 'template',
+            template: { name: templateName, language: { code: languageCode }, components }
+          })
+        });
+        okCount++;
+      } catch (e) {
+        failures.push({ name: c.name, phone: c.phone, error: e.message });
+      }
+    }
+
+    resultMessage = `${flyerLabel} sent to ${okCount} of ${contacts.length} contact(s) in: ${listNames.join(', ') || '(no lists)'}.`;
+    if (failures.length) {
+      const shown = failures.slice(0, 5).map(f => `${f.name} (${f.phone}): ${f.error}`).join('; ');
+      resultMessage += ` ${failures.length} failed — ${shown}${failures.length > 5 ? `; …and ${failures.length - 5} more` : ''}.`;
+    }
+    // Only a total failure counts as FAILED; a partial one is still DONE with
+    // the failures spelled out above (e.g. a few numbers not on WhatsApp).
+    if (okCount === 0) finalStatus = 'FAILED';
+  } catch (e) {
+    console.error('Scheduled wholesale WhatsApp send failed', e);
+    finalStatus = 'FAILED';
+    resultMessage = 'Could not send: ' + e.message;
+  }
+
+  await withConnection(async conn => {
+    if (schedule.recurrence === 'ONCE') {
+      await conn.execute(
+        `UPDATE WHOLESALE_WA_SCHEDULES SET STATUS = :status, LAST_RUN_AT = SYSTIMESTAMP, LAST_RESULT = :result WHERE SCHEDULE_ID = :id`,
+        { status: finalStatus, result: resultMessage.slice(0, 4000), id: schedule.schedule_id },
+        { autoCommit: true }
+      );
+    } else {
+      const nextRun = nextRecurrenceRunAt(schedule.run_at, schedule.recurrence);
+      await conn.execute(
+        `UPDATE WHOLESALE_WA_SCHEDULES SET STATUS = 'PENDING', RUN_AT = :nextRun, LAST_RUN_AT = SYSTIMESTAMP, LAST_RESULT = :result WHERE SCHEDULE_ID = :id`,
+        { nextRun, result: resultMessage.slice(0, 4000), id: schedule.schedule_id },
+        { autoCommit: true }
+      );
+    }
+  });
+}
+
+let wholesaleWaSchedulerRunning = false;
+async function pollWholesaleWhatsappSchedules() {
+  if (wholesaleWaSchedulerRunning) return; // a big send can outlast one tick — don't overlap
+  wholesaleWaSchedulerRunning = true;
+  try {
+    const due = await withConnection(async conn => {
+      const result = await conn.execute(
+        `SELECT SCHEDULE_ID, RUN_AT, RECURRENCE, FLYER_KEY, MESSAGE, LIST_IDS, IMAGE_FILENAME,
+                CASE WHEN IMAGE_DATA IS NULL THEN 0 ELSE 1 END AS HAS_CUSTOM_IMAGE
+           FROM WHOLESALE_WA_SCHEDULES
+          WHERE STATUS = 'PENDING' AND RUN_AT <= SYSTIMESTAMP
+          ORDER BY RUN_AT`
+      );
+      return lower(result.rows);
+    });
+    for (const schedule of due) {
+      // Atomically claim it so a second overlapping tick/instance can't send
+      // the same flyer twice.
+      const claimed = await withConnection(async conn => {
+        const result = await conn.execute(
+          `UPDATE WHOLESALE_WA_SCHEDULES SET STATUS = 'RUNNING' WHERE SCHEDULE_ID = :id AND STATUS = 'PENDING'`,
+          { id: schedule.schedule_id },
+          { autoCommit: true }
+        );
+        return result.rowsAffected === 1;
+      });
+      if (!claimed) continue;
+      await runOneWholesaleWhatsappSchedule(schedule);
+    }
+  } catch (e) {
+    console.error('Wholesale WhatsApp schedule poll failed', e);
+  } finally {
+    wholesaleWaSchedulerRunning = false;
+  }
+}
+// Started from the initPool().then(...) block at the bottom of this file,
+// once the connection pool actually exists — see STARTUP.
+
+/* ---------------------------------------------------------
    WHOLESALE PRICING PASSWORD
    Lets the password be changed from inside the portal instead of being
    hardcoded in the frontend, so it stays in sync across every device.
@@ -3772,239 +4307,65 @@ app.get('/api/suppliers/:suppId/basic-list', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
-// >>> ORDER-SUGGESTION-ENGINE (pure functions, no DB access; unit-tested separately)
-// Everything is worked out in UNITS (what the till sells and what VESTOCK.QUANTITY
-// holds) and only converted to BOXES (SUPPLIER_STOCK.PACKSIZE units per box) at the
-// very last step, so sales, stock and levels are never mixed with box counts.
-const PO_SERVICE_Z = 1.28;        // ~90% chance of not running out during the protection period
-const PO_DEFAULT_LEAD_DAYS = 2;   // order-to-delivery time used when the screen doesn't send one
-const PO_WEEK_MS = 7 * 86400000;
-
-// Boxes needed to cover `units`. The epsilon stops float noise (6.000000000000001
-// units on a 6-pack) from adding a phantom extra box. A missing/zero pack size is
-// treated as 1 (order in units) instead of silently suggesting 0.
-function packsFor(packSize, units) {
-  if (!(units > 0)) return 0;
-  const size = packSize > 0 ? packSize : 1;
-  return Math.max(0, Math.ceil(units / size - 1e-9));
-}
-
-function weeklySigma(weeklyBuckets, ratePerWeek) {
-  // Spread of weekly demand. With fewer than 3 weekly points the sample deviation
-  // means nothing, and lumpy low-volume sales are closer to Poisson anyway, so
-  // sqrt(rate) is used as a floor.
-  const poisson = Math.sqrt(Math.max(0, ratePerWeek));
-  if (!Array.isArray(weeklyBuckets) || weeklyBuckets.length < 3) return poisson;
-  const n = weeklyBuckets.length;
-  const mean = weeklyBuckets.reduce((a, b) => a + b, 0) / n;
-  const variance = weeklyBuckets.reduce((a, b) => a + (b - mean) * (b - mean), 0) / (n - 1);
-  return Math.max(Math.sqrt(variance), poisson);
-}
-
-function computeOrderSuggestions(p) {
-  const weeks = p.weeks;
-  const predictWeeks = p.predictWeeks;
-  const halfWeeks = weeks / 2;
-  const packSize = p.packSize;
-  const packLabel = packSize > 0 ? packSize : 1;
-  const sold = Number(p.sold) || 0;
-  const rawStock = Number(p.inStock) || 0;
-  // Vector lets stock go negative when goods-in wasn't booked. Physical stock can't
-  // be below zero, and a negative number would inflate every "need" calculation.
-  const stock = Math.max(0, rawStock);
-  const leadWeeks = Math.max(0, Number(p.leadDays) || 0) / 7;
-
-  const reorderLevel = p.reorderLevel === null || p.reorderLevel === undefined ? null : Number(p.reorderLevel);
-  const maxStockLevel = p.maxStockLevel === null || p.maxStockLevel === undefined ? null : Number(p.maxStockLevel);
-  const belowReorderLevel = reorderLevel !== null && stock <= reorderLevel;
-  const fmt = n => Math.round(n * 10) / 10;
-  const boxes = n => `${n} box${n === 1 ? '' : 'es'} of ${packLabel}`;
-
-  const flatRate = weeks > 0 ? sold / weeks : 0;
-  const recentRate = halfWeeks > 0 ? (Number(p.recentQty) || 0) / halfWeeks : 0;
-  const olderRate = halfWeeks > 0 ? (Number(p.olderQty) || 0) / halfWeeks : 0;
-  const trendRate = 0.6 * recentRate + 0.4 * olderRate;
-
-  // Method 1 - Simple
-  const simple = packsFor(packSize, flatRate * predictWeeks);
-
-  // Method 2 - Min / Max
-  let minmax = 0, minmaxTriggered = null;
-  if (reorderLevel !== null && maxStockLevel !== null) {
-    minmaxTriggered = stock <= reorderLevel;
-    minmax = minmaxTriggered ? packsFor(packSize, Math.max(0, maxStockLevel - stock)) : 0;
-  }
-
-  // Method 3 - Trend Weighted
-  const trend = packsFor(packSize, trendRate * predictWeeks);
-
-  // Method 4 - Stock-Aware Velocity (fixed).
-  // A delivery doesn't land today: stock keeps selling for leadWeeks first, and the
-  // "predicted for" window only starts once the order arrives. So the units needed on
-  // the shelf are rate * (lead + predicted), not rate * predicted. On top of that,
-  // anything selling that is at/below its own reorder level always gets at least one
-  // box, so the method can never contradict the reorder level staff can see.
-  const velTarget = flatRate * (leadWeeks + predictWeeks);
-  const velNeed = Math.max(0, velTarget - stock);
-  let velocity = packsFor(packSize, velNeed);
-  let velocityFloored = false;
-  if (velocity === 0 && sold > 0 && belowReorderLevel) { velocity = 1; velocityFloored = true; }
-  let velocityNote = `Target ${fmt(velTarget)} units, stock ${fmt(stock)}, short ${fmt(velNeed)} = ${boxes(velocity)}`;
-  if (velocityFloored) velocityNote += ' (at/below reorder level, minimum 1 box)';
-  if (rawStock < 0) velocityNote += ' (negative stock treated as 0)';
-
-  // Method 5 - Smart Reorder: periodic-review order-up-to level with safety stock.
-  //   protection period P = lead time + predicted weeks
-  //   target = rate * P + z * weeklySigma * sqrt(P)
-  //   reorder point = rate * lead + z * weeklySigma * sqrt(lead)   (stock needed to survive until delivery)
-  // Order when stock is at/below the reorder point (or the Vector reorder level), or when
-  // the shortfall is at least half a box; small shortfalls above the reorder point wait.
-  const smartRate = weeks >= 2 ? trendRate : flatRate;
-  const sigma = weeklySigma(p.weeklyBuckets, smartRate);
-  const protection = leadWeeks + predictWeeks;
-  const safety = PO_SERVICE_Z * sigma * Math.sqrt(protection);
-  const smartTarget = smartRate > 0 ? smartRate * protection + safety : 0;
-  const reorderPoint = smartRate > 0 ? smartRate * leadWeeks + PO_SERVICE_Z * sigma * Math.sqrt(leadWeeks) : 0;
-  const smartNeed = Math.max(0, smartTarget - stock);
-  const urgent = (smartRate > 0 && stock <= reorderPoint) || (sold > 0 && belowReorderLevel);
-  let smart = 0;
-  if (smartNeed > 0 || urgent) {
-    const exact = packsFor(packSize, smartNeed);
-    if (urgent) smart = Math.max(1, exact);
-    else smart = smartNeed >= 0.5 * packLabel ? exact : 0;
-  }
-  if (smartRate <= 0 && !(sold > 0 && belowReorderLevel)) smart = 0;
-  let smartNote = `Target ${fmt(smartTarget)} units (incl. ${fmt(safety)} safety), stock ${fmt(stock)}, short ${fmt(smartNeed)} = ${boxes(smart)}`;
-  if (urgent) smartNote = 'ORDER NOW. ' + smartNote;
-  else if (smartNeed > 0 && smart === 0) smartNote += ' (small shortfall, waits for next order)';
-  if (rawStock < 0) smartNote += ' (negative stock treated as 0)';
-
-  return {
-    suggestions: { simple, minmax, trend, velocity, smart },
-    minmaxTriggered,
-    notes: { velocity: velocityNote, smart: smartNote },
-    explain: {
-      rate_per_week: fmt(smartRate),
-      lead_days: fmt(leadWeeks * 7),
-      safety_stock_units: fmt(safety),
-      target_units: fmt(smartTarget),
-      reorder_point_units: fmt(reorderPoint),
-      urgent
-    }
-  };
-}
-// <<< ORDER-SUGGESTION-ENGINE
-
-// Self-test for the engine above. Run with:  node server.js --test-order-engine
-// Exits before any DB connection or server start, so it is safe to run anywhere.
-if (process.argv.includes('--test-order-engine')) {
-  let failed = 0;
-  const check = (name, got, want) => { const ok = got === want; if (!ok) failed++; console.log((ok ? 'PASS  ' : 'FAIL  ') + name + '  got=' + got + ' want=' + want); };
-  const b = { weeks: 4, predictWeeks: 4, leadDays: 2, packSize: 6, inStock: 2, sold: 4, recentQty: 2, olderQty: 2, reorderLevel: 3, maxStockLevel: 6, weeklyBuckets: [1, 1, 1, 1] };
-  for (const pw of [4, 2, 1]) {
-    const r = computeOrderSuggestions({ ...b, predictWeeks: pw });
-    check(`Weikfield predict=${pw}: velocity orders`, r.suggestions.velocity >= 1, true);
-    check(`Weikfield predict=${pw}: smart orders`, r.suggestions.smart >= 1, true);
-  }
-  const fast = { ...b, sold: 16, recentQty: 8, olderQty: 8, inStock: 4, predictWeeks: 1, reorderLevel: null, maxStockLevel: null, weeklyBuckets: [4, 4, 4, 4] };
-  check('fast mover 4/wk, stock 4: velocity = 1 box', computeOrderSuggestions(fast).suggestions.velocity, 1);
-  check('fast mover 4/wk, stock 4: smart orders', computeOrderSuggestions(fast).suggestions.smart >= 1, true);
-  check('overstocked: velocity 0', computeOrderSuggestions({ ...b, inStock: 60 }).suggestions.velocity, 0);
-  check('overstocked: smart 0', computeOrderSuggestions({ ...b, inStock: 60 }).suggestions.smart, 0);
-  const dead = computeOrderSuggestions({ ...b, sold: 0, recentQty: 0, olderQty: 0, inStock: 0, weeklyBuckets: [0, 0, 0, 0] });
-  check('dead item: velocity 0', dead.suggestions.velocity, 0);
-  check('dead item: smart 0', dead.suggestions.smart, 0);
-  check('negative stock = zero stock (velocity)', computeOrderSuggestions({ ...b, inStock: -5 }).suggestions.velocity, computeOrderSuggestions({ ...b, inStock: 0 }).suggestions.velocity);
-  check('negative stock = zero stock (minmax)', computeOrderSuggestions({ ...b, inStock: -5 }).suggestions.minmax, computeOrderSuggestions({ ...b, inStock: 0 }).suggestions.minmax);
-  check('packsFor float noise: 6.000000000000001 -> 1', packsFor(6, 6.000000000000001), 1);
-  check('packsFor 6.5 -> 2', packsFor(6, 6.5), 2);
-  check('missing pack size still orders', computeOrderSuggestions({ ...b, packSize: null, inStock: 0 }).suggestions.velocity > 0, true);
-  check('longer delivery time never lowers order', computeOrderSuggestions({ ...fast, leadDays: 7 }).suggestions.velocity >= computeOrderSuggestions({ ...fast, leadDays: 0 }).suggestions.velocity, true);
-  check('minmax above reorder level = 0', computeOrderSuggestions({ ...b, inStock: 10 }).suggestions.minmax, 0);
-  check('minmax at/below reorder level orders', computeOrderSuggestions({ ...b, inStock: 2 }).suggestions.minmax, 1);
-  const edge = [computeOrderSuggestions({ ...b, weeks: 1, predictWeeks: 1 }), computeOrderSuggestions({ ...b, weeklyBuckets: [] }), computeOrderSuggestions({ ...b, reorderLevel: null, maxStockLevel: null })];
-  check('no NaN in any suggestion', edge.every(x => Object.values(x.suggestions).every(Number.isFinite)), true);
-  console.log(failed ? `\n${failed} FAILED` : '\nALL PASSED');
-  process.exit(failed ? 1 : 0);
-}
-
 // ---- Place Order: name, sold, in stock, pack size, product code, catalogue
 //      number, preferred flag, reorder/max stock levels, and a set of
 //      order-quantity suggestions (one per forecasting method) per item —
-//      feeds the tick/cross "add to order" screen. Order quantities are in BOXES.
+//      feeds the tick/cross "add to order" screen.
 //      Query params:
 //        weeks         - sales history window used to work out demand (default 4)
-//        predict_weeks - how many weeks of cover the order should give once it
-//                        arrives (default = weeks)
-//        lead_days     - days between placing the order and receiving it
-//                        (default 2). Used by Stock-Aware Velocity and Smart Reorder.
+//        predict_weeks - how many weeks ahead we're ordering cover for
+//                        (default = weeks, so behaviour is unchanged unless
+//                        the "Predicted for" dropdown is set differently)
 //        preferred     - 'yes' | 'no' | omitted (both)
-//      All methods are computed server-side and returned together
+//      All four methods are computed server-side and returned together
 //      (in `suggestions`) so the client can switch the method dropdown
-//      instantly without an extra round trip; weeks / predict_weeks / lead_days
-//      changes still require a refetch. ----
+//      instantly without an extra round trip; weeks / predict_weeks
+//      changes still require a refetch since they change the underlying
+//      sales data window. ----
 app.get('/api/suppliers/:suppId/place-order-list', async (req, res) => {
   const { suppId } = req.params;
   const weeks = Number(req.query.weeks) || 4;
   const predictWeeks = Number(req.query.predict_weeks) || weeks;
-  const leadParam = req.query.lead_days === undefined || req.query.lead_days === '' ? NaN : Number(req.query.lead_days);
-  const leadDays = Number.isFinite(leadParam) && leadParam >= 0 ? Math.min(leadParam, 60) : PO_DEFAULT_LEAD_DAYS;
   const preferred = (req.query.preferred || '').trim().toLowerCase(); // 'yes' | 'no' | ''
   try {
     const now = Date.now();
-    const since = new Date(now - weeks * PO_WEEK_MS);
+    const since = new Date(now - weeks * 7 * 86400000);
     // Split the lookback window in half so the "Trend Weighted" method can
     // tell whether sales are speeding up or slowing down within it — same
     // 60/40 recent/older weighting used by the Advanced List.
-    const midSince = new Date(now - (weeks / 2) * PO_WEEK_MS);
+    const midSince = new Date(now - (weeks / 2) * 7 * 86400000);
     let preferredClause = '';
     if (preferred === 'yes') preferredClause = 'AND ss.PREFERRED = 1';
     else if (preferred === 'no') preferredClause = 'AND NVL(ss.PREFERRED, 0) != 1';
+    const result = await withConnection(conn => conn.execute(
+      `SELECT s.STOCKID, s.NAME, s.QUANTITY AS IN_STOCK,
+              ss.PACKSIZE, ss.CATNO, ss.STOCKNO,
+              NVL(ss.PREFERRED, 0) AS PREFERRED,
+              s.REORDERLEVEL AS VESTOCK_REORDER_LEVEL,
+              s.MAXSTOCKLEVEL AS VESTOCK_MAX_STOCK_LEVEL,
+              ov.REORDER_LEVEL AS OVERRIDE_REORDER_LEVEL,
+              ov.MAX_STOCK_LEVEL AS OVERRIDE_MAX_STOCK_LEVEL,
+              NVL(SUM(CASE WHEN v.TRANS_DATE >= :midSince THEN v.SELL_QTY ELSE 0 END), 0) AS RECENT_QTY,
+              NVL(SUM(CASE WHEN v.TRANS_DATE >= :since AND v.TRANS_DATE < :midSince THEN v.SELL_QTY ELSE 0 END), 0) AS OLDER_QTY,
+              NVL(SUM(v.SELL_QTY), 0) AS SOLD
+       FROM SUPPLIER_STOCK ss
+       JOIN VESTOCK s ON s.STOCKID = ss.STOCKID
+       LEFT JOIN VESALES v ON v.STOCKID = ss.STOCKID AND v.TRANS_DATE >= :since
+       LEFT JOIN STOCK_LEVEL_OVERRIDES ov ON ov.STOCKID = s.STOCKID
+       WHERE ss.SUPPID = :suppId ${preferredClause}
+       GROUP BY s.STOCKID, s.NAME, s.QUANTITY, ss.PACKSIZE, ss.CATNO, ss.STOCKNO, ss.PREFERRED,
+                s.REORDERLEVEL, s.MAXSTOCKLEVEL, ov.REORDER_LEVEL, ov.MAX_STOCK_LEVEL
+       ORDER BY s.NAME`,
+      { suppId, since, midSince }
+    ));
 
-    const { mainRows, dailyRows } = await withConnection(async conn => {
-      const main = await conn.execute(
-        `SELECT s.STOCKID, s.NAME, s.QUANTITY AS IN_STOCK,
-                ss.PACKSIZE, ss.CATNO, ss.STOCKNO,
-                NVL(ss.PREFERRED, 0) AS PREFERRED,
-                s.REORDERLEVEL AS VESTOCK_REORDER_LEVEL,
-                s.MAXSTOCKLEVEL AS VESTOCK_MAX_STOCK_LEVEL,
-                ov.REORDER_LEVEL AS OVERRIDE_REORDER_LEVEL,
-                ov.MAX_STOCK_LEVEL AS OVERRIDE_MAX_STOCK_LEVEL,
-                NVL(SUM(CASE WHEN v.TRANS_DATE >= :midSince THEN v.SELL_QTY ELSE 0 END), 0) AS RECENT_QTY,
-                NVL(SUM(CASE WHEN v.TRANS_DATE >= :since AND v.TRANS_DATE < :midSince THEN v.SELL_QTY ELSE 0 END), 0) AS OLDER_QTY,
-                NVL(SUM(v.SELL_QTY), 0) AS SOLD
-         FROM SUPPLIER_STOCK ss
-         JOIN VESTOCK s ON s.STOCKID = ss.STOCKID
-         LEFT JOIN VESALES v ON v.STOCKID = ss.STOCKID AND v.TRANS_DATE >= :since
-         LEFT JOIN STOCK_LEVEL_OVERRIDES ov ON ov.STOCKID = s.STOCKID
-         WHERE ss.SUPPID = :suppId ${preferredClause}
-         GROUP BY s.STOCKID, s.NAME, s.QUANTITY, ss.PACKSIZE, ss.CATNO, ss.STOCKNO, ss.PREFERRED,
-                  s.REORDERLEVEL, s.MAXSTOCKLEVEL, ov.REORDER_LEVEL, ov.MAX_STOCK_LEVEL
-         ORDER BY s.NAME`,
-        { suppId, since, midSince }
-      );
-      // Daily sales per item, bucketed into weeks below. Used by Smart Reorder to
-      // measure how uneven demand is week to week (drives the safety stock).
-      const daily = await conn.execute(
-        `SELECT v.STOCKID, TRUNC(v.TRANS_DATE) AS SALE_DAY, SUM(v.SELL_QTY) AS QTY
-         FROM VESALES v
-         WHERE v.TRANS_DATE >= :since
-           AND v.STOCKID IN (SELECT ss.STOCKID FROM SUPPLIER_STOCK ss WHERE ss.SUPPID = :suppId ${preferredClause})
-         GROUP BY v.STOCKID, TRUNC(v.TRANS_DATE)`,
-        { suppId, since }
-      );
-      return { mainRows: main.rows, dailyRows: daily.rows };
-    });
+    const halfWeeks = weeks / 2;
+    const packsFor = (packSize, units) => {
+      if (!packSize || packSize <= 0) return 0;
+      return Math.max(0, Math.ceil(units / packSize));
+    };
 
-    const nBuckets = Math.max(1, Math.ceil(weeks));
-    const bucketsByStock = new Map();
-    for (const d of lower(dailyRows)) {
-      if (!bucketsByStock.has(d.stockid)) bucketsByStock.set(d.stockid, new Array(nBuckets).fill(0));
-      const idx = Math.min(nBuckets - 1, Math.max(0, Math.floor((now - new Date(d.sale_day).getTime()) / PO_WEEK_MS)));
-      bucketsByStock.get(d.stockid)[idx] += Number(d.qty) || 0;
-    }
-
-    const items = lower(mainRows).map(r => {
+    const items = lower(result.rows).map(r => {
       const packSize = r.packsize;
       const inStock = Number(r.in_stock) || 0;
       const sold = Number(r.sold) || 0;
@@ -4014,20 +4375,46 @@ app.get('/api/suppliers/:suppId/place-order-list', async (req, res) => {
       const reorderLevel = hasReorderOverride ? r.override_reorder_level : r.vestock_reorder_level;
       const maxStockLevel = hasMaxOverride ? r.override_max_stock_level : r.vestock_max_stock_level;
 
-      const calc = computeOrderSuggestions({
-        weeks, predictWeeks, leadDays,
-        packSize, inStock, sold,
-        recentQty: r.recent_qty, olderQty: r.older_qty,
-        reorderLevel, maxStockLevel,
-        weeklyBuckets: bucketsByStock.get(r.stockid) || new Array(nBuckets).fill(0)
-      });
+      const flatRatePerWeek = weeks > 0 ? sold / weeks : 0;
+      const recentRatePerWeek = halfWeeks > 0 ? (Number(r.recent_qty) || 0) / halfWeeks : 0;
+      const olderRatePerWeek = halfWeeks > 0 ? (Number(r.older_qty) || 0) / halfWeeks : 0;
+      const trendRatePerWeek = 0.6 * recentRatePerWeek + 0.4 * olderRatePerWeek;
+
+      // Method 1 — Simple: flat sales rate over the lookback window,
+      // scaled up (or down) to the number of weeks being predicted for.
+      // This replaces the old "just divide sold by pack size" behaviour,
+      // which silently assumed predict_weeks === weeks.
+      const simplePacks = packsFor(packSize, flatRatePerWeek * predictWeeks);
+
+      // Method 2 — Min / Max: the classic reorder-point method. Only
+      // triggers an order once stock is at/below REORDERLEVEL, and then
+      // tops back up to MAXSTOCKLEVEL. Needs both levels to be set
+      // (via VESTOCK or the edited override) — otherwise there's nothing
+      // sensible to suggest, so it's left null rather than guessing.
+      let minmaxPacks = 0, minmaxUnits = 0, minmaxTriggered = null;
+      const levelsAvailable = reorderLevel !== null && reorderLevel !== undefined
+        && maxStockLevel !== null && maxStockLevel !== undefined;
+      if (levelsAvailable) {
+        minmaxTriggered = inStock <= reorderLevel;
+        minmaxUnits = minmaxTriggered ? Math.max(0, maxStockLevel - inStock) : 0;
+        minmaxPacks = packsFor(packSize, minmaxUnits);
+      }
+
+      // Method 3 — Trend Weighted: 60% weight on the more recent half of
+      // the lookback window, 40% on the older half (same weighting as the
+      // Advanced List), projected across the predicted window.
+      const trendPacks = packsFor(packSize, trendRatePerWeek * predictWeeks);
+
+      // Method 4 — Stock-Aware Velocity: like Simple, but nets off what's
+      // already sitting in stock so it doesn't over-order.
+      const velocityUnits = Math.max(0, (flatRatePerWeek * predictWeeks) - inStock);
+      const velocityPacks = packsFor(packSize, velocityUnits);
 
       return {
         stockid: r.stockid,
         name: r.name,
         in_stock: r.in_stock,
         pack_size: packSize,
-        pack_size_missing: !(packSize > 0),
         product_code: r.stockno,
         catalogue_number: r.catno,
         preferred: r.preferred === 1,
@@ -4038,13 +4425,16 @@ app.get('/api/suppliers/:suppId/place-order-list', async (req, res) => {
         max_stock_level_override: hasMaxOverride,
         reorder_level_vestock: r.vestock_reorder_level === null || r.vestock_reorder_level === undefined ? null : r.vestock_reorder_level,
         max_stock_level_vestock: r.vestock_max_stock_level === null || r.vestock_max_stock_level === undefined ? null : r.vestock_max_stock_level,
-        minmax_triggered: calc.minmaxTriggered,
-        suggestions: calc.suggestions,
-        notes: calc.notes,
-        explain: calc.explain
+        minmax_triggered: minmaxTriggered,
+        suggestions: {
+          simple: simplePacks,
+          minmax: minmaxPacks,
+          trend: trendPacks,
+          velocity: velocityPacks
+        }
       };
     });
-    res.json({ items, weeks, predict_weeks: predictWeeks, lead_days: leadDays });
+    res.json({ items, weeks, predict_weeks: predictWeeks });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
@@ -7486,10 +7876,18 @@ async function ensureReturnsTables() {
 initPool()
   .then(async () => {
     await ensureReturnsTables();
+    await ensureWholesaleWhatsappScheduleTable();
+    // Closes off any WhatsApp schedule left mid-send by a restart/redeploy —
+    // see recoverStaleWholesaleWhatsappRuns. Best-effort: a hiccup here must
+    // never stop the server from starting.
+    try { await recoverStaleWholesaleWhatsappRuns(); }
+    catch (e) { console.error('[wholesale-wa-schedule] stale-run recovery failed:', e.message); }
     app.listen(PORT, () => console.log('Hallan picking backend listening on port ' + PORT));
     // Wholesale Pricing schedule runner — only starts once the pool exists,
     // so it never fires against an undefined pool during startup.
     setInterval(pollWholesaleSchedules, WHOLESALE_SCHEDULE_POLL_MS);
+    // Wholesale WhatsApp flyer schedule runner — same reasoning as above.
+    setInterval(pollWholesaleWhatsappSchedules, WHOLESALE_WA_SCHEDULE_POLL_MS);
   })
   .catch(err => {
     console.error('Failed to create Oracle pool:', err);
