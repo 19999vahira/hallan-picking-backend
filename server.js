@@ -4436,24 +4436,35 @@ app.get('/api/suppliers/:suppId/place-order-list', async (req, res) => {
       const velocityPacks = packsFor(packSize, velocityUnits);
 
       // Method 5 — Smart Reorder (Velocity + Reorder Point): the method
-      // worth defaulting to going forward. It borrows Min/Max's trigger
-      // (don't suggest anything until stock is actually low — using the
-      // item's Reorder Level when set, else half a pack) but sizes the
-      // order the same sales-driven way Velocity does, rather than Min/
-      // Max's "always top up to Max Stock Level" (which over-orders slow
-      // movers and needs Max Stock Level set to work at all). Same fix as
-      // Velocity above: the quantity uses a small pack-based cushion, never
-      // the raw Reorder Level number, so it stays proportional to actual
-      // sales and "Predicted for" keeps meaning something even on items
-      // that do have a Reorder Level configured.
+      // worth defaulting to going forward.
+      //
+      // BUGFIX #3 (this round): the gate that decided whether to bother
+      // calculating anything at all was purely `in_stock <= Reorder Level`
+      // — nothing else. That's fine when Reorder Level is set sensibly, but
+      // if it's set too LOW for how fast an item is actually selling (e.g.
+      // Reorder Level 18 on something selling 30 units/week), the gate
+      // never fires, and a genuinely urgent shortage gets silently reported
+      // as "0, above reorder point" — even with under a week of stock left.
+      // Reorder Level being too HIGH caused the opposite bug (fixed above);
+      // this is the same root problem from the other direction.
+      //
+      // Fix: the gate now fires if EITHER signal says so — stock is below
+      // the configured Reorder Level (or half a pack, if none is set), OR
+      // the sales-driven maths (same calculation as Stock-Aware Velocity)
+      // says demand isn't covered. Reorder Level still matters — it's still
+      // checked, and still shown via the "above reorder point" note — it
+      // just can no longer be the ONLY thing standing between a real
+      // shortage and a silent 0.
       const smartTriggerLevel = hasReorderLevel
         ? reorderLevel
         : (packSize > 0 ? Math.ceil(packSize / 2) : 0);
-      const smartTriggered = inStock <= smartTriggerLevel;
-      const smartSafetyStock = packSize > 0 ? packSize / 2 : 0;
-      const smartUnits = smartTriggered
-        ? Math.max(0, (flatRatePerWeek * predictWeeks) + smartSafetyStock - inStock)
-        : 0;
+      const smartBelowReorderLevel = inStock <= smartTriggerLevel;
+      // Reuse the exact same demand-vs-stock maths as Stock-Aware Velocity
+      // for the quantity — Reorder Level's role here is only to decide
+      // whether the item counts as "below its policy level" (for the note),
+      // never to inflate or replace the sales-driven number.
+      const smartUnits = velocityUnits;
+      const smartTriggered = smartBelowReorderLevel || smartUnits > 0;
       const smartPacks = packsFor(packSize, smartUnits);
 
       return {
