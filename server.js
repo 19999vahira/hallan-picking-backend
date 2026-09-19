@@ -4409,47 +4409,50 @@ app.get('/api/suppliers/:suppId/place-order-list', async (req, res) => {
       // Method 4 — Stock-Aware Velocity: like Simple, but nets off what's
       // already sitting in stock so it doesn't over-order.
       //
-      // BUGFIX: this used to net predicted demand straight against In Stock
-      // with nothing else in the equation — (flatRatePerWeek * predictWeeks)
-      // - inStock. For a slow mover that's nearly always <= 0, because a
-      // couple of units in stock can "cover" a demand of 1-2 units over the
-      // predicted window on paper, even though in reality there's less than
-      // a full case left and nothing due in until someone notices. That's
-      // exactly the "4 in stock, sold 2, suggests 0" case — the maths was
-      // technically doing what it said, it just never had a floor to catch
-      // "you're nearly out of a case you sell every so often".
+      // BUGFIX #1: this used to net predicted demand straight against In
+      // Stock with nothing else in the equation — (flatRatePerWeek *
+      // predictWeeks) - inStock. For a slow mover that's nearly always <= 0,
+      // so it never fired until stock was basically already gone.
       //
-      // Fix: add a safety-stock buffer to the demand side before netting
-      // off stock, so the method also fires once on-hand stock drops below
-      // a sensible minimum — not only once projected sales would exhaust it.
-      // Uses the item's own Reorder Level when one is set (from Vector or
-      // the manual override), since that's already a considered "reorder at
-      // this point" number; falls back to half a pack when no Reorder Level
-      // exists, which covers the many lines that have never had Vector
-      // levels configured.
-      const velocitySafetyStock = hasReorderLevel
-        ? reorderLevel
-        : (packSize > 0 ? packSize / 2 : 0);
+      // BUGFIX #2 (this round): the first fix added a "safety stock"
+      // cushion, but for any item with a Reorder Level set, it used the
+      // *entire* Reorder Level as that cushion. Reorder Level is an
+      // absolute stock number (e.g. "19"), not a small buffer — adding the
+      // whole thing on top of demand and then subtracting In Stock meant
+      // the Reorder Level was being counted twice (once implicitly, once
+      // explicitly), which produced numbers that swamped the sales-driven
+      // part of the formula and made "Predicted for" look like it did
+      // nothing. That's the "sold 8 in 4 weeks, ordering 13 for 1 week"
+      // case — the 13 was almost entirely the Reorder Level gap, not sales.
+      //
+      // Fix: always use a small, pack-based cushion (half a pack) — same
+      // one used when there's no Reorder Level at all — regardless of
+      // whether a Reorder Level happens to be configured. Reorder Level is
+      // used elsewhere (Min/Max, and the Smart Reorder trigger below) to
+      // decide *whether* to reorder; it no longer gets folded into *how
+      // much* here as well.
+      const velocitySafetyStock = packSize > 0 ? packSize / 2 : 0;
       const velocityUnits = Math.max(0, (flatRatePerWeek * predictWeeks) + velocitySafetyStock - inStock);
       const velocityPacks = packsFor(packSize, velocityUnits);
 
       // Method 5 — Smart Reorder (Velocity + Reorder Point): the method
       // worth defaulting to going forward. It borrows Min/Max's trigger
-      // (don't suggest anything until stock is actually low) so it doesn't
-      // nag about items that are comfortably stocked, but borrows Velocity's
-      // proportional, sales-driven quantity instead of Min/Max's "always top
-      // up to Max Stock Level" (which over-orders slow movers and needs Max
-      // Stock Level set to work at all). Like the Velocity fix above, it
-      // falls back to half a pack as both trigger point and buffer when the
-      // item has no Reorder Level configured, so it still works for items
-      // Min/Max can't currently help with (minmax_triggered stays null for
-      // those).
+      // (don't suggest anything until stock is actually low — using the
+      // item's Reorder Level when set, else half a pack) but sizes the
+      // order the same sales-driven way Velocity does, rather than Min/
+      // Max's "always top up to Max Stock Level" (which over-orders slow
+      // movers and needs Max Stock Level set to work at all). Same fix as
+      // Velocity above: the quantity uses a small pack-based cushion, never
+      // the raw Reorder Level number, so it stays proportional to actual
+      // sales and "Predicted for" keeps meaning something even on items
+      // that do have a Reorder Level configured.
       const smartTriggerLevel = hasReorderLevel
         ? reorderLevel
         : (packSize > 0 ? Math.ceil(packSize / 2) : 0);
       const smartTriggered = inStock <= smartTriggerLevel;
+      const smartSafetyStock = packSize > 0 ? packSize / 2 : 0;
       const smartUnits = smartTriggered
-        ? Math.max(0, (flatRatePerWeek * predictWeeks) + smartTriggerLevel - inStock)
+        ? Math.max(0, (flatRatePerWeek * predictWeeks) + smartSafetyStock - inStock)
         : 0;
       const smartPacks = packsFor(packSize, smartUnits);
 
