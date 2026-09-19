@@ -4392,7 +4392,8 @@ app.get('/api/suppliers/:suppId/place-order-list', async (req, res) => {
       // (via VESTOCK or the edited override) — otherwise there's nothing
       // sensible to suggest, so it's left null rather than guessing.
       let minmaxPacks = 0, minmaxUnits = 0, minmaxTriggered = null;
-      const levelsAvailable = reorderLevel !== null && reorderLevel !== undefined
+      const hasReorderLevel = reorderLevel !== null && reorderLevel !== undefined;
+      const levelsAvailable = hasReorderLevel
         && maxStockLevel !== null && maxStockLevel !== undefined;
       if (levelsAvailable) {
         minmaxTriggered = inStock <= reorderLevel;
@@ -4407,8 +4408,50 @@ app.get('/api/suppliers/:suppId/place-order-list', async (req, res) => {
 
       // Method 4 — Stock-Aware Velocity: like Simple, but nets off what's
       // already sitting in stock so it doesn't over-order.
-      const velocityUnits = Math.max(0, (flatRatePerWeek * predictWeeks) - inStock);
+      //
+      // BUGFIX: this used to net predicted demand straight against In Stock
+      // with nothing else in the equation — (flatRatePerWeek * predictWeeks)
+      // - inStock. For a slow mover that's nearly always <= 0, because a
+      // couple of units in stock can "cover" a demand of 1-2 units over the
+      // predicted window on paper, even though in reality there's less than
+      // a full case left and nothing due in until someone notices. That's
+      // exactly the "4 in stock, sold 2, suggests 0" case — the maths was
+      // technically doing what it said, it just never had a floor to catch
+      // "you're nearly out of a case you sell every so often".
+      //
+      // Fix: add a safety-stock buffer to the demand side before netting
+      // off stock, so the method also fires once on-hand stock drops below
+      // a sensible minimum — not only once projected sales would exhaust it.
+      // Uses the item's own Reorder Level when one is set (from Vector or
+      // the manual override), since that's already a considered "reorder at
+      // this point" number; falls back to half a pack when no Reorder Level
+      // exists, which covers the many lines that have never had Vector
+      // levels configured.
+      const velocitySafetyStock = hasReorderLevel
+        ? reorderLevel
+        : (packSize > 0 ? packSize / 2 : 0);
+      const velocityUnits = Math.max(0, (flatRatePerWeek * predictWeeks) + velocitySafetyStock - inStock);
       const velocityPacks = packsFor(packSize, velocityUnits);
+
+      // Method 5 — Smart Reorder (Velocity + Reorder Point): the method
+      // worth defaulting to going forward. It borrows Min/Max's trigger
+      // (don't suggest anything until stock is actually low) so it doesn't
+      // nag about items that are comfortably stocked, but borrows Velocity's
+      // proportional, sales-driven quantity instead of Min/Max's "always top
+      // up to Max Stock Level" (which over-orders slow movers and needs Max
+      // Stock Level set to work at all). Like the Velocity fix above, it
+      // falls back to half a pack as both trigger point and buffer when the
+      // item has no Reorder Level configured, so it still works for items
+      // Min/Max can't currently help with (minmax_triggered stays null for
+      // those).
+      const smartTriggerLevel = hasReorderLevel
+        ? reorderLevel
+        : (packSize > 0 ? Math.ceil(packSize / 2) : 0);
+      const smartTriggered = inStock <= smartTriggerLevel;
+      const smartUnits = smartTriggered
+        ? Math.max(0, (flatRatePerWeek * predictWeeks) + smartTriggerLevel - inStock)
+        : 0;
+      const smartPacks = packsFor(packSize, smartUnits);
 
       return {
         stockid: r.stockid,
@@ -4426,11 +4469,13 @@ app.get('/api/suppliers/:suppId/place-order-list', async (req, res) => {
         reorder_level_vestock: r.vestock_reorder_level === null || r.vestock_reorder_level === undefined ? null : r.vestock_reorder_level,
         max_stock_level_vestock: r.vestock_max_stock_level === null || r.vestock_max_stock_level === undefined ? null : r.vestock_max_stock_level,
         minmax_triggered: minmaxTriggered,
+        smart_triggered: smartTriggered,
         suggestions: {
           simple: simplePacks,
           minmax: minmaxPacks,
           trend: trendPacks,
-          velocity: velocityPacks
+          velocity: velocityPacks,
+          smart: smartPacks
         }
       };
     });
