@@ -2484,8 +2484,8 @@ async function pollWholesaleWhatsappSchedules() {
    back to comparing against the 'hallan2026' default; the very first
    successful password change writes the hashed row from then on.
    --------------------------------------------------------- */
-const DEFAULT_WHOLESALE_PASSWORD = 'hallan2026';
-const DEFAULT_RESTAURANT_ADMIN_PASSWORD = 'hallan2026restaurant';
+const DEFAULT_WHOLESALE_PASSWORD = process.env.DEFAULT_WHOLESALE_PASSWORD;
+const DEFAULT_RESTAURANT_ADMIN_PASSWORD = process.env.DEFAULT_RESTAURANT_ADMIN_PASSWORD;
 const SCRYPT_KEYLEN = 64;
 
 function hashPassword(password) {
