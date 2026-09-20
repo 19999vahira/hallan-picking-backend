@@ -7620,6 +7620,24 @@ app.get('/api/returns/scan-lookup/:code', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
+// ---- Suppliers linked to a stock item, by stockid — used by "Search by
+//      name" in Returns Scan, so a product picked by name search shows the
+//      same preferred-supplier-first list a barcode scan would have shown. ----
+app.get('/api/returns/stock-suppliers/:stockid', async (req, res) => {
+  const stockid = Number(req.params.stockid);
+  if (!stockid) return res.json({ suppliers: [] });
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT sup.SUPPID, sup.NAME AS SUPPLIER_NAME, ss.COST_NET, NVL(ss.PREFERRED,0) AS PREFERRED
+       FROM SUPPLIER_STOCK ss JOIN SUPPLIERS sup ON sup.SUPPID = ss.SUPPID
+       WHERE ss.STOCKID = :stockid
+       ORDER BY NVL(ss.PREFERRED,0) DESC, sup.NAME`,
+      { stockid }
+    ));
+    res.json({ suppliers: lower(result.rows) });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
 // ---- Add a scanned item straight onto a supplier's return list. Finds the
 //      supplier's current PENDING batch (creating one if this is the first
 //      item scanned for them since the last "Items Returned") and inserts
