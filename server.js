@@ -7346,12 +7346,13 @@ app.post('/api/whatsapp/inbound/:id/read', async (req, res) => {
     res.json({ ok: true });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
-// ---- Inbound: mark every unread reply as read in one go ----
+// ---- Inbound: mark every unread reply as read in one go, for one number ----
 app.post('/api/whatsapp/inbound/read-all', async (req, res) => {
+  const channel = ['api', 'coex'].includes(req.body && req.body.channel) ? req.body.channel : 'api';
   try {
     await withConnection(conn => conn.execute(
-      `UPDATE WHATSAPP_INBOUND SET IS_READ = 1 WHERE IS_READ = 0`,
-      {},
+      `UPDATE WHATSAPP_INBOUND SET IS_READ = 1 WHERE IS_READ = 0 AND CHANNEL = :channel`,
+      { channel },
       { autoCommit: true }
     ));
     res.json({ ok: true });
@@ -7459,9 +7460,12 @@ app.post('/api/whatsapp/flyer-images', async (req, res) => {
 // reports back a per-contact result so the sender can see exactly who it
 // reached and who it didn't. ----
 app.post('/api/whatsapp/send', async (req, res) => {
-  if (!whatsappConfigured()) {
+  const channel = ['api', 'coex'].includes(req.body && req.body.channel) ? req.body.channel : 'api';
+  if (!whatsappConfigured(channel)) {
     return res.status(500).json({
-      error: 'WhatsApp is not configured on the server yet — add WHATSAPP_ACCESS_TOKEN and WHATSAPP_PHONE_NUMBER_ID as environment variables.'
+      error: channel === 'coex'
+        ? 'The coexistence number is not configured on the server yet — add WHATSAPP_COEX_ACCESS_TOKEN and WHATSAPP_COEX_PHONE_NUMBER_ID as environment variables.'
+        : 'WhatsApp is not configured on the server yet — add WHATSAPP_ACCESS_TOKEN and WHATSAPP_PHONE_NUMBER_ID as environment variables.'
     });
   }
   const { message, attachment, list_ids, messageType, flyer } = req.body || {};
@@ -7562,7 +7566,7 @@ app.post('/api/whatsapp/send', async (req, res) => {
         new Blob([buffer], { type: attachment.mimeType || 'application/octet-stream' }),
         attachment.filename || 'attachment'
       );
-      const uploadData = await whatsappApi('/media', { method: 'POST', body: form });
+      const uploadData = await whatsappApi('/media', { method: 'POST', body: form }, channel);
       mediaId = uploadData.id;
     }
 
@@ -7590,7 +7594,7 @@ app.post('/api/whatsapp/send', async (req, res) => {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload)
-        });
+        }, channel);
         results.push({ contact_id: c.contact_id, name: c.name, phone: c.phone, ok: true });
       } catch (e) {
         results.push({ contact_id: c.contact_id, name: c.name, phone: c.phone, ok: false, error: e.message });
