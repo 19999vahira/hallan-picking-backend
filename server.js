@@ -6995,14 +6995,53 @@ app.post('/api/management/locations/:id/check', managementAuthMiddleware, async 
    template, with the typed message filling the template's {{1}} variable and
    (if there's an attachment) the file filling the template's media header.
    --------------------------------------------------------- */
-function whatsappConfigured() {
-  return !!(process.env.WHATSAPP_ACCESS_TOKEN && process.env.WHATSAPP_PHONE_NUMBER_ID);
+// ---- Multi-number config ----
+// Two WhatsApp numbers can be connected to this app at once:
+//   'api'  — the original Cloud-API-only number, used for broadcasts to
+//            non-regular customers. WHATSAPP_ACCESS_TOKEN / WHATSAPP_PHONE_NUMBER_ID.
+//   'coex' — the coexistence number, linked via the Embedded Signup button
+//            (/whatsapp-connect), also used day-to-day in the WhatsApp
+//            Business app on a phone. WHATSAPP_COEX_ACCESS_TOKEN /
+//            WHATSAPP_COEX_PHONE_NUMBER_ID.
+// Every existing call site defaults to 'api' when no channel is passed, so
+// broadcast sends and the wholesale schedule runner behave exactly as
+// before with no changes needed at their call sites.
+const WHATSAPP_CHANNELS = {
+  api: {
+    accessToken: () => process.env.WHATSAPP_ACCESS_TOKEN,
+    phoneNumberId: () => process.env.WHATSAPP_PHONE_NUMBER_ID
+  },
+  coex: {
+    accessToken: () => process.env.WHATSAPP_COEX_ACCESS_TOKEN,
+    phoneNumberId: () => process.env.WHATSAPP_COEX_PHONE_NUMBER_ID
+  }
+};
+
+function whatsappConfigured(channel = 'api') {
+  const ch = WHATSAPP_CHANNELS[channel];
+  return !!(ch && ch.accessToken() && ch.phoneNumberId());
 }
-async function whatsappApi(pathSuffix, options) {
-  const url = `https://graph.facebook.com/v20.0/${process.env.WHATSAPP_PHONE_NUMBER_ID}${pathSuffix}`;
+
+// Given an inbound webhook's phone_number_id, works out which configured
+// channel ('api' or 'coex') it belongs to, so a reply goes out from the
+// same number the message came in on. Returns null if it matches neither
+// (e.g. a channel that isn't configured yet).
+function whatsappChannelForPhoneNumberId(phoneNumberId) {
+  for (const [name, ch] of Object.entries(WHATSAPP_CHANNELS)) {
+    if (phoneNumberId && ch.phoneNumberId() === phoneNumberId) return name;
+  }
+  return null;
+}
+
+async function whatsappApi(pathSuffix, options, channel = 'api') {
+  const ch = WHATSAPP_CHANNELS[channel];
+  if (!ch || !ch.accessToken() || !ch.phoneNumberId()) {
+    throw new Error(`WhatsApp channel "${channel}" is not configured (missing access token or phone number ID env vars)`);
+  }
+  const url = `https://graph.facebook.com/v20.0/${ch.phoneNumberId()}${pathSuffix}`;
   const r = await fetch(url, {
     ...options,
-    headers: { Authorization: `Bearer ${process.env.WHATSAPP_ACCESS_TOKEN}`, ...(options.headers || {}) }
+    headers: { Authorization: `Bearer ${ch.accessToken()}`, ...(options.headers || {}) }
   });
   const data = await r.json().catch(() => ({}));
   if (!r.ok) {
@@ -7211,13 +7250,13 @@ function extractInboundBody(msg) {
 // Saves one genuine incoming customer message so it shows up in the portal's
 // Replies tab. Best-effort: a DB hiccup here must never stop the auto-reply
 // below from going out, so failures are only logged, not thrown.
-async function saveInboundMessage(phone, msg) {
+async function saveInboundMessage(phone, msg, channel) {
   try {
     const msgType = (msg.type || 'unknown').slice(0, 30);
     const body = extractInboundBody(msg).slice(0, 4000);
     await withConnection(conn => conn.execute(
-      `INSERT INTO WHATSAPP_INBOUND (PHONE, MSG_TYPE, BODY) VALUES (:phone, :msgType, :body)`,
-      { phone, msgType, body },
+      `INSERT INTO WHATSAPP_INBOUND (PHONE, MSG_TYPE, BODY, CHANNEL) VALUES (:phone, :msgType, :body, :channel)`,
+      { phone, msgType, body, channel: channel || 'api' },
       { autoCommit: true }
     ));
   } catch (e) {
@@ -7237,6 +7276,11 @@ app.post('/api/whatsapp/webhook', (req, res) => {
     const change = (entry && entry.changes || [])[0];
     const value = change && change.value;
     const messages = (value && value.messages) || [];
+    // Which of our two numbers this message actually arrived on — Meta
+    // includes this on every message so one shared webhook URL can serve
+    // both the API-only number and the coexistence number at once.
+    const incomingPhoneNumberId = value && value.metadata && value.metadata.phone_number_id;
+    const channel = whatsappChannelForPhoneNumberId(incomingPhoneNumberId) || 'api';
     // `messages` is only present on genuine incoming customer messages —
     // delivery/read status updates and template approval events use a
     // different payload shape (`statuses`, not `messages`), so this
@@ -7244,20 +7288,28 @@ app.post('/api/whatsapp/webhook', (req, res) => {
     for (const msg of messages) {
       const from = msg.from;
       if (!from) continue;
-      saveInboundMessage(from, msg).catch(e => console.error('saveInboundMessage error:', e.message));
-      withConnection(conn => getWhatsappAutoreplyText(conn))
-        .catch(e => { console.error('Failed to load autoreply text, using default:', e.message); return DEFAULT_WHATSAPP_AUTOREPLY_TEXT; })
-        .then(autoreplyText => whatsappApi('/messages', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            messaging_product: 'whatsapp',
-            to: from,
-            type: 'text',
-            text: { body: autoreplyText }
-          })
-        }))
-        .catch(e => console.error('Auto-reply send failed for', from, e.message));
+      saveInboundMessage(from, msg, channel).catch(e => console.error('saveInboundMessage error:', e.message));
+
+      // Auto-reply only on the API-only number. The coexistence number is
+      // actively used by a person in the WhatsApp Business app, so it's
+      // genuinely monitored — sending the "not monitored" bounce-back there
+      // would be wrong. Messages to the coexistence number are still saved
+      // above so they show up in the portal's Replies tab.
+      if (channel === 'api') {
+        withConnection(conn => getWhatsappAutoreplyText(conn))
+          .catch(e => { console.error('Failed to load autoreply text, using default:', e.message); return DEFAULT_WHATSAPP_AUTOREPLY_TEXT; })
+          .then(autoreplyText => whatsappApi('/messages', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              messaging_product: 'whatsapp',
+              to: from,
+              type: 'text',
+              text: { body: autoreplyText }
+            })
+          }, channel))
+          .catch(e => console.error('Auto-reply send failed for', from, e.message));
+      }
     }
   } catch (e) {
     // Never let a malformed/unexpected webhook payload crash the process —
@@ -7273,7 +7325,7 @@ app.post('/api/whatsapp/webhook', (req, res) => {
 app.get('/api/whatsapp/inbound', async (req, res) => {
   try {
     const result = await withConnection(conn => conn.execute(
-      `SELECT i.INBOUND_ID, i.PHONE, i.MSG_TYPE, i.BODY, i.RECEIVED_AT, i.IS_READ,
+      `SELECT i.INBOUND_ID, i.PHONE, i.MSG_TYPE, i.BODY, i.RECEIVED_AT, i.IS_READ, i.CHANNEL,
               (SELECT MIN(c.NAME) FROM WHATSAPP_CONTACTS c WHERE c.PHONE = i.PHONE) AS CONTACT_NAME
          FROM WHATSAPP_INBOUND i
         ORDER BY i.RECEIVED_AT DESC
@@ -7325,6 +7377,7 @@ app.post('/api/whatsapp/embedded-signup/exchange', async (req, res) => {
     const params = new URLSearchParams({
       client_id: '1834320277742646',
       client_secret: process.env.WHATSAPP_APP_SECRET,
+      redirect_uri: 'https://portal.hallans.co.uk/picking-sheets/',
       code
     });
     const r = await fetch(`https://graph.facebook.com/v26.0/oauth/access_token?${params.toString()}`);
@@ -7336,11 +7389,12 @@ app.post('/api/whatsapp/embedded-signup/exchange', async (req, res) => {
       return res.status(400).json({ error: msg });
     }
 
-    console.log('=== WhatsApp Embedded Signup — coexistence connected ===');
-    console.log('phone_number_id:', phone_number_id || '(not sent)');
-    console.log('waba_id:', waba_id || '(not sent)');
-    console.log('access_token:', data.access_token);
-    console.log('=========================================================');
+    console.log('=== WhatsApp Embedded Signup — coexistence number connected ===');
+    console.log('Copy these into Render as env vars on this service:');
+    console.log('WHATSAPP_COEX_PHONE_NUMBER_ID =', phone_number_id || '(not sent)');
+    console.log('WHATSAPP_COEX_WABA_ID         =', waba_id || '(not sent)');
+    console.log('WHATSAPP_COEX_ACCESS_TOKEN    =', data.access_token);
+    console.log('================================================================');
 
     res.json({ ok: true });
   } catch (e) {
@@ -7949,9 +8003,32 @@ async function ensureReturnsTables() {
   });
 }
 
+// Adds the CHANNEL column to WHATSAPP_INBOUND (which number — 'api' or
+// 'coex' — a reply came in on) if it isn't there yet. Runs on every boot,
+// same pattern as ensureReturnsTables above: ORA-01430 ("column already
+// exists") just means a previous boot already applied it, so that one error
+// is swallowed and anything else is logged loudly. Nothing to run by hand.
+async function ensureWhatsappInboundChannelColumn() {
+  try {
+    await withConnection(conn => conn.execute(
+      `ALTER TABLE WHATSAPP_INBOUND ADD (CHANNEL VARCHAR2(20) DEFAULT 'api' NOT NULL)`,
+      {},
+      { autoCommit: true }
+    ));
+    console.log('[whatsapp] added CHANNEL column to WHATSAPP_INBOUND');
+  } catch (e) {
+    // 1430 = column already exists (migration already applied on an earlier boot)
+    // 942  = table doesn't exist yet (WHATSAPP_INBOUND is created manually —
+    //        see the comment above its CREATE TABLE further up this file;
+    //        nothing to do here until that table exists)
+    if (e.errorNum !== 1430 && e.errorNum !== 942) console.error('[whatsapp] CHANNEL column migration error:', e.message);
+  }
+}
+
 initPool()
   .then(async () => {
     await ensureReturnsTables();
+    await ensureWhatsappInboundChannelColumn();
     await ensureWholesaleWhatsappScheduleTable();
     // Closes off any WhatsApp schedule left mid-send by a restart/redeploy —
     // see recoverStaleWholesaleWhatsappRuns. Best-effort: a hiccup here must
