@@ -6719,7 +6719,6 @@ app.post('/api/restaurant/orders/:id/mark-exported', requireLocalSyncSecret, asy
 
    Requires MANAGEMENT_USERS, CHECKLIST_ZONES, CHECKLIST_LOCATIONS,
    CHECKLIST_CHECKS — see management_schema.sql, which also seeds the
-   first login (name "Hallan", password "hallan2026").
    =========================================================== */
 function managementAuthMiddleware(req, res, next) {
   const header = req.headers.authorization || '';
