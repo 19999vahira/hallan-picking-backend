@@ -108,16 +108,26 @@ app.use(cors());
 // JSON list (stock search, print data, HR records...) benefits. This is a
 // pure network-transfer-time win and costs nothing on the DB side.
 if (compression) app.use(compression());
-// The WhatsApp broadcast attachment travels as base64 inside this JSON body,
-// which inflates the raw file size by roughly a third — so the limit here
-// has to clear the *encoded* size, not the file size shown to the user.
-// 140mb comfortably covers a 100MB document (WhatsApp's own document cap,
-// used as the max in the broadcast UI) once base64 + JSON overhead is
-// added. NOTE: Express buffers the whole request in memory before parsing,
-// so a near-100MB send briefly holds ~150-250MB in RAM on top of normal
-// usage — fine on Render's standard plans, but worth knowing if you're on
-// a small/free instance and see it crash or restart on a big document send.
-app.use(express.json({ limit: '140mb' }));
+// Body size limits. Previously a single 140mb limit applied to every
+// route, globally, before any auth check ran — so any anonymous request
+// to any URL could make the server buffer up to 140MB, and a handful of
+// those in parallel could crash a small instance. Only two routes ever
+// legitimately need a large body (both send base64-encoded images/docs
+// to WhatsApp); everything else gets a normal JSON-sized cap. The
+// webhook gets its own tiny parser that also keeps the raw bytes, needed
+// to verify Meta's signature (see requireWhatsappSignature below).
+const jsonParserDefault = express.json({ limit: '100kb' });
+const jsonParserLarge = express.json({ limit: '140mb' });
+const jsonParserWebhook = express.json({
+  limit: '1mb',
+  verify: (req, res, buf) => { req.rawBody = buf; }
+});
+const LARGE_BODY_PATHS = new Set(['/api/whatsapp/send', '/api/whatsapp/flyer-images']);
+app.use((req, res, next) => {
+  if (req.path === '/api/whatsapp/webhook') return jsonParserWebhook(req, res, next);
+  if (LARGE_BODY_PATHS.has(req.path)) return jsonParserLarge(req, res, next);
+  return jsonParserDefault(req, res, next);
+});
 
 // Serves the staff portal's static frontend (rewired index.html) at /staff-portal/
 // maxAge caches genuinely static files (images, fonts, etc.) in the browser so
@@ -142,6 +152,10 @@ app.use('/whatsapp-connect', express.static(path.join(__dirname, 'whatsapp-conne
 }));
  
 const PORT = process.env.PORT || 3000;
+if (!process.env.JWT_SECRET) {
+  console.error('FATAL: JWT_SECRET is not set. Refusing to start — a missing secret used to fall back to a hardcoded string, which would let anyone forge an admin/management/staff token.');
+  process.exit(1);
+}
 const JWT_SECRET = process.env.JWT_SECRET;
 // Staff Portal (Holiday Portal) logins are meant to stay signed in on a
 // device until someone actually taps Sign Out — same reasoning as
@@ -4065,7 +4079,7 @@ app.post('/api/vector-import/queue', async (req, res) => {
 //      same request (also carried in the X-Queue-Id header so the poller
 //      knows which row to report status against). 204 (no body) when the
 //      queue is empty. ----
-app.get('/api/vector-import/next', async (req, res) => {
+app.get('/api/vector-import/next', requireLocalSyncSecret, async (req, res) => {
   try {
     await withConnection(async conn => {
       const result = await conn.execute(
@@ -4096,7 +4110,7 @@ app.get('/api/vector-import/next', async (req, res) => {
 //      the import actually progresses. Kept deliberately permissive on
 //      `status` (just an upper-cased string) rather than an enum check, so
 //      a till-side script tweak never needs a server redeploy to match. ----
-app.post('/api/vector-import/:id/status', async (req, res) => {
+app.post('/api/vector-import/:id/status', requireLocalSyncSecret, async (req, res) => {
   const queueId = Number(req.params.id);
   if (!queueId) return res.status(400).json({ error: 'valid queue id is required' });
   const { status, message, error } = req.body;
@@ -5530,15 +5544,40 @@ app.get('/api/staff/health', (req, res) => res.json({ status: 'ok', area: 'staff
    --------------------------------------------------------- */
 const STAFF_OTP_TTL_MINUTES = 10;
 const STAFF_OTP_MAX_ATTEMPTS = 5;
+const STAFF_OTP_RESEND_COOLDOWN_MS = 30 * 1000;
+const STAFF_OTP_MAX_PER_DAY = 8;
 
 // Sends the 6-digit code for `emp` (a lower-cased staff_employees row) and
 // returns the { ok:true, requiresOtp:true, employeeId } shape every one of
 // login/signup/forgot-password now responds with. Throws (caller should
 // wrap in try/catch) if the email fails to send, since a code that never
 // arrives would otherwise strand the person mid-login.
-async function beginStaffOtp(conn, emp) {
+async function beginStaffOtp(conn, emp, pendingPasswordHash) {
   if (!emp.email) {
     return { ok: false, error: 'No email on file for this account — ask HR to add one to your Employee record before you can sign in.' };
+  }
+  // Rate-limit how often a fresh code can be requested for this account —
+  // covers both a normal resend and a repeated forgot-password/signup
+  // call, all of which land here. Without this, resend-code had no limit
+  // at all: no password needed, unlimited fresh codes, which floods the
+  // account owner's inbox and gives an attacker unlimited guesses overall
+  // (5 per code) even though each individual code only allows 5.
+  const recent = await conn.execute(
+    `SELECT CREATED_AT FROM STAFF_LOGIN_OTP WHERE EMPLOYEE_ID = :id ORDER BY OTP_ID DESC FETCH FIRST 1 ROW ONLY`,
+    { id: emp.employee_id }
+  );
+  if (recent.rows.length) {
+    const lastCreated = new Date(lower(recent.rows)[0].created_at).getTime();
+    if (Date.now() - lastCreated < STAFF_OTP_RESEND_COOLDOWN_MS) {
+      return { ok: false, error: `Please wait a few seconds before requesting another code.` };
+    }
+  }
+  const todayCount = await conn.execute(
+    `SELECT COUNT(*) AS CNT FROM STAFF_LOGIN_OTP WHERE EMPLOYEE_ID = :id AND CREATED_AT > SYSTIMESTAMP - 1`,
+    { id: emp.employee_id }
+  );
+  if (lower(todayCount.rows)[0].cnt >= STAFF_OTP_MAX_PER_DAY) {
+    return { ok: false, error: 'Too many code requests for this account today — please try again tomorrow, or contact HR.' };
   }
   const code = generateOtpCode();
   const codeHash = await bcrypt.hash(code, 10);
@@ -5547,16 +5586,18 @@ async function beginStaffOtp(conn, emp) {
     { autoCommit: true }
   );
   await conn.execute(
-    `INSERT INTO STAFF_LOGIN_OTP (EMPLOYEE_ID, CODE_HASH, EXPIRES_AT)
-     VALUES (:id, :codeHash, CURRENT_TIMESTAMP + INTERVAL '${STAFF_OTP_TTL_MINUTES}' MINUTE)`,
-    { id: emp.employee_id, codeHash },
+    `INSERT INTO STAFF_LOGIN_OTP (EMPLOYEE_ID, CODE_HASH, EXPIRES_AT, PENDING_PASSWORD_HASH)
+     VALUES (:id, :codeHash, CURRENT_TIMESTAMP + INTERVAL '${STAFF_OTP_TTL_MINUTES}' MINUTE, :pendingHash)`,
+    { id: emp.employee_id, codeHash, pendingHash: pendingPasswordHash || null },
     { autoCommit: true }
   );
   try {
     await sendMail({
       to: emp.email,
-      subject: 'Hallan Rota — your sign-in code',
-      text: `Your sign-in code is ${code}. It expires in ${STAFF_OTP_TTL_MINUTES} minutes. If this wasn't you, ignore this email.`
+      subject: pendingPasswordHash ? 'Hallan Rota — confirm your password reset' : 'Hallan Rota — your sign-in code',
+      text: pendingPasswordHash
+        ? `Someone requested a password reset for this account. Your confirmation code is ${code}. It expires in ${STAFF_OTP_TTL_MINUTES} minutes. If this wasn't you, ignore this email and your password will stay unchanged.`
+        : `Your sign-in code is ${code}. It expires in ${STAFF_OTP_TTL_MINUTES} minutes. If this wasn't you, ignore this email.`
     });
   } catch (mailErr) {
     console.error('staff OTP email failed', mailErr);
@@ -5660,7 +5701,7 @@ app.post('/api/staff/login/verify', async (req, res) => {
   try {
     const result = await withConnection(async (conn) => {
       const otpResult = await conn.execute(
-        `SELECT OTP_ID, CODE_HASH, EXPIRES_AT, ATTEMPTS FROM STAFF_LOGIN_OTP WHERE EMPLOYEE_ID = :id ORDER BY OTP_ID DESC`,
+        `SELECT OTP_ID, CODE_HASH, EXPIRES_AT, ATTEMPTS, PENDING_PASSWORD_HASH FROM STAFF_LOGIN_OTP WHERE EMPLOYEE_ID = :id ORDER BY OTP_ID DESC`,
         { id: employeeId }
       );
       const otpRows = lower(otpResult.rows);
@@ -5697,6 +5738,31 @@ app.post('/api/staff/login/verify', async (req, res) => {
       );
       if (empRs.rows.length === 0) return { ok: false, error: 'Employee not found' };
       const emp = lower(empRs.rows)[0];
+
+      // Only now — after the emailed code has actually been confirmed —
+      // does a pending forgot-password reset (if any) get applied.
+      // Previously this write happened the moment forgot-password was
+      // called, before any code was checked at all.
+      if (otp.pending_password_hash) {
+        const existingAuth = await conn.execute(
+          `SELECT employee_id FROM staff_auth WHERE employee_id = :id`,
+          { id: employeeId }
+        );
+        if (existingAuth.rows.length === 0) {
+          await conn.execute(
+            `INSERT INTO staff_auth (employee_id, password_hash) VALUES (:id, :hash)`,
+            { id: employeeId, hash: otp.pending_password_hash },
+            { autoCommit: true }
+          );
+        } else {
+          await conn.execute(
+            `UPDATE staff_auth SET password_hash = :hash, legacy_salt = NULL, legacy_hash = NULL, updated_at = SYSTIMESTAMP
+             WHERE employee_id = :id`,
+            { hash: otp.pending_password_hash, id: employeeId },
+            { autoCommit: true }
+          );
+        }
+      }
 
       await conn.execute(`DELETE FROM STAFF_LOGIN_OTP WHERE OTP_ID = :id`, { id: otp.otp_id }, { autoCommit: true });
 
@@ -5838,36 +5904,16 @@ app.post('/api/staff/forgot-password', async (req, res) => {
         return { ok: false, error: "That department doesn't match our records for this Employee ID — check with HR." };
       }
 
-      const existingAuth = await conn.execute(
-        `SELECT employee_id FROM staff_auth WHERE employee_id = :id`,
-        { id: employeeId }
-      );
-
       const hash = await bcrypt.hash(password, 10);
 
-      if (existingAuth.rows.length === 0) {
-        // No account yet — treat this the same as signup rather than
-        // erroring, since from the person's point of view they just
-        // want a working password.
-        await conn.execute(
-          `INSERT INTO staff_auth (employee_id, password_hash) VALUES (:id, :hash)`,
-          { id: employeeId, hash },
-          { autoCommit: true }
-        );
-      } else {
-        await conn.execute(
-          `UPDATE staff_auth SET password_hash = :hash, legacy_salt = NULL, legacy_hash = NULL, updated_at = SYSTIMESTAMP
-           WHERE employee_id = :id`,
-          { hash, id: employeeId },
-          { autoCommit: true }
-        );
-      }
-
-      // Password reset — same 2FA step as a normal login rather than an
-      // immediate token, since knowing the department (this endpoint's
-      // whole trust model) is weaker proof of identity than a real
-      // password, and shouldn't skip the code check a real login gets.
-      return beginStaffOtp(conn, emp);
+      // The password is NOT written yet. It travels as PENDING_PASSWORD_HASH
+      // on the OTP row and is only applied once the emailed code is
+      // confirmed at /api/staff/login/verify — see beginStaffOtp and the
+      // verify route. Previously this route wrote straight to staff_auth
+      // here, before any code was checked, so Employee ID + department
+      // (department list is public) was enough on its own to overwrite —
+      // and so lock out — any employee's password.
+      return beginStaffOtp(conn, emp, hash);
     });
 
     if (!result.ok) return res.status(400).json(result);
@@ -6719,6 +6765,7 @@ app.post('/api/restaurant/orders/:id/mark-exported', requireLocalSyncSecret, asy
 
    Requires MANAGEMENT_USERS, CHECKLIST_ZONES, CHECKLIST_LOCATIONS,
    CHECKLIST_CHECKS — see management_schema.sql, which also seeds the
+   first login (name "Hallan", password "hallan2026").
    =========================================================== */
 function managementAuthMiddleware(req, res, next) {
   const header = req.headers.authorization || '';
@@ -7263,7 +7310,29 @@ async function saveInboundMessage(phone, msg, channel) {
   }
 }
 
-app.post('/api/whatsapp/webhook', (req, res) => {
+// Verifies Meta's HMAC-SHA256 signature over the raw request body. Without
+// this, anyone who finds the webhook URL can post fake events — which
+// would write junk into WHATSAPP_INBOUND and trigger a real auto-reply
+// from the business number to any phone number of their choosing.
+function requireWhatsappSignature(req, res, next) {
+  const secret = process.env.WHATSAPP_APP_SECRET;
+  if (!secret) {
+    console.error('[whatsapp] WHATSAPP_APP_SECRET is not set — webhook rejected');
+    return res.status(500).end();
+  }
+  const header = req.headers['x-hub-signature-256'] || '';
+  const expected = 'sha256=' + crypto.createHmac('sha256', secret).update(req.rawBody || Buffer.alloc(0)).digest('hex');
+  const headerBuf = Buffer.from(header);
+  const expectedBuf = Buffer.from(expected);
+  const signatureOk = headerBuf.length === expectedBuf.length && crypto.timingSafeEqual(headerBuf, expectedBuf);
+  if (!signatureOk) {
+    console.warn('[whatsapp] webhook rejected: missing/invalid X-Hub-Signature-256 (is WHATSAPP_APP_SECRET set and correct in both Render and the Meta App Dashboard?)');
+    return res.status(403).end();
+  }
+  next();
+}
+
+app.post('/api/whatsapp/webhook', requireWhatsappSignature, (req, res) => {
   console.log('WhatsApp webhook event:', JSON.stringify(req.body));
   // Respond 200 immediately — Meta retries (and eventually disables the
   // subscription) if this doesn't return fast. The save + auto-reply send
