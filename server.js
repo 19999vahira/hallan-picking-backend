@@ -7769,7 +7769,11 @@ app.get('/api/returns/stock-suppliers/:stockid', async (req, res) => {
 //      the item into it in the same call — the scanner screen never has to
 //      juggle a separate "create list" step. ----
 app.post('/api/returns/scan-add', async (req, res) => {
-  const { suppid, supplier_name, stockid, item_name, barcode, cost_price, quantity, return_reason, created_by } = req.body || {};
+  const { suppid, supplier_name, stockid, item_name, barcode, cost_price, quantity, return_reason, created_by, stockadjustid } = req.body || {};
+  // Set when the item is being added from Returns > Stock Adjusted (Vector):
+  // that write-off is then marked dismissed in the same transaction as the
+  // return item insert, so it can't be left behind on the list or added twice.
+  const adjId = Number(stockadjustid) > 0 ? Number(stockadjustid) : null;
   if (!supplier_name || !item_name) {
     return res.status(400).json({ error: 'supplier_name and item_name are required' });
   }
@@ -7818,9 +7822,24 @@ app.post('/api/returns/scan-add', async (req, res) => {
           return_reason: { val: return_reason ? String(return_reason).slice(0, 200) : null, type: oracledb.STRING },
           out_id: { dir: oracledb.BIND_OUT, type: oracledb.NUMBER }
         },
-        { autoCommit: true }
+        { autoCommit: !adjId }   // with a write-off attached, commit only after it is dismissed below
       );
-      return { return_id: returnId, item_id: itemResult.outBinds.out_id[0] };
+      const newItemId = itemResult.outBinds.out_id[0];
+      if (adjId) {
+        try {
+          await conn.execute(
+            `UPDATE STOCK_ADJUSTMENTS
+             SET DISMISSED = 'Y', DISMISSED_AT = SYSTIMESTAMP, DISMISSED_ACTION = 'ADDED_TO_RETURN', RETURN_ITEM_ID = :item_id
+             WHERE STOCKADJUSTID = :adj_id AND DISMISSED = 'N'`,
+            { item_id: newItemId, adj_id: adjId },
+            { autoCommit: true }   // commits the item insert above and this update together
+          );
+        } catch (e) {
+          await conn.rollback();
+          throw e;
+        }
+      }
+      return { return_id: returnId, item_id: newItemId };
     });
     res.json(out);
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
@@ -8022,6 +8041,55 @@ app.post('/api/returns/lists/:id/close', async (req, res) => {
 });
 
 /* ---------------------------------------------------------
+   RETURNS > STOCK ADJUSTED (VECTOR)
+
+   Write-offs (negative stock adjustments) synced from Vector into
+   STOCK_ADJUSTMENTS by test_oracle.py, starting from 23 Sept 2026. The
+   sync only ever INSERTS new rows; DISMISSED is owned by this app, so a row
+   that has been cleared (or turned into a supplier return) stays gone.
+   DISMISSED_ACTION records how: 'DELETED' (cross + confirm) or
+   'ADDED_TO_RETURN' (set inside /api/returns/scan-add above).
+   Paths deliberately start with /api/returns/ so the existing 'returns'
+   module permission covers them.
+   --------------------------------------------------------- */
+
+// ---- Every write-off still waiting to be dealt with, newest first. The
+//      time is formatted by Oracle (TO_CHAR) rather than sent as a Date so
+//      it shows exactly as Vector recorded it, with no timezone shift. ----
+app.get('/api/returns/stock-adjustments', async (req, res) => {
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT STOCKADJUSTID, STOCKID, STOCK_NAME, ADJUST_QTY,
+              TO_CHAR(ADJUST_DATETIME, 'DD Mon YYYY HH24:MI') AS ADJUST_DATETIME_TXT,
+              REASON
+       FROM STOCK_ADJUSTMENTS
+       WHERE DISMISSED = 'N'
+       ORDER BY ADJUST_DATETIME DESC
+       FETCH FIRST 500 ROWS ONLY`
+    ));
+    res.json({ items: lower(result.rows) });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Cross + confirm on the screen: clears one write-off from the list.
+//      Soft delete on purpose — the row stays (DISMISSED = 'Y') so the sync
+//      knows it has already been seen and never re-adds it. ----
+app.post('/api/returns/stock-adjustments/:id/dismiss', async (req, res) => {
+  const id = Number(req.params.id);
+  if (!id) return res.status(400).json({ error: 'invalid id' });
+  try {
+    await withConnection(conn => conn.execute(
+      `UPDATE STOCK_ADJUSTMENTS
+       SET DISMISSED = 'Y', DISMISSED_AT = SYSTIMESTAMP, DISMISSED_ACTION = 'DELETED'
+       WHERE STOCKADJUSTID = :id AND DISMISSED = 'N'`,
+      { id },
+      { autoCommit: true }
+    ));
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+/* ---------------------------------------------------------
    STARTUP
    --------------------------------------------------------- */
 
@@ -8075,6 +8143,42 @@ async function ensureReturnsTables() {
   });
 }
 
+// Creates STOCK_ADJUSTMENTS (Vector write-offs, filled by test_oracle.py) if
+// it isn't there yet. Same pattern as ensureReturnsTables: ORA-00955 just
+// means an earlier boot (or the manual SQL script) already made it.
+// test_oracle.py reads MAX(ADJUST_DATETIME) from this table on every run, so
+// the table must exist before that script's next run — booting this server
+// once, or running create_stock_adjustments.sql, both do that.
+async function ensureStockAdjustmentsTable() {
+  const statements = [
+    `CREATE TABLE STOCK_ADJUSTMENTS (
+       STOCKADJUSTID    NUMBER PRIMARY KEY,
+       STOCKID          NUMBER,
+       STOCK_NAME       VARCHAR2(300),
+       ADJUST_QTY       NUMBER,
+       ADJUST_DATETIME  TIMESTAMP,
+       REASON           VARCHAR2(200),
+       DISMISSED        CHAR(1) DEFAULT 'N' NOT NULL,
+       DISMISSED_AT     TIMESTAMP,
+       DISMISSED_ACTION VARCHAR2(20),
+       RETURN_ITEM_ID   NUMBER,
+       SYNCED_AT        TIMESTAMP DEFAULT SYSTIMESTAMP
+     )`,
+    `CREATE INDEX STOCK_ADJ_DISMISSED_IX ON STOCK_ADJUSTMENTS (DISMISSED, ADJUST_DATETIME)`
+  ];
+  await withConnection(async conn => {
+    for (const sql of statements) {
+      try {
+        await conn.execute(sql, {}, { autoCommit: true });
+        console.log('[stock-adjustments] applied:', sql.trim().split(/\s+/).slice(0, 3).join(' '));
+      } catch (e) {
+        // 955 = object already exists (table/index made on an earlier boot)
+        if (e.errorNum !== 955) console.error('[stock-adjustments] schema error:', e.message);
+      }
+    }
+  });
+}
+
 // Adds the CHANNEL column to WHATSAPP_INBOUND (which number — 'api' or
 // 'coex' — a reply came in on) if it isn't there yet. Runs on every boot,
 // same pattern as ensureReturnsTables above: ORA-01430 ("column already
@@ -8100,6 +8204,7 @@ async function ensureWhatsappInboundChannelColumn() {
 initPool()
   .then(async () => {
     await ensureReturnsTables();
+    await ensureStockAdjustmentsTable();
     await ensureWhatsappInboundChannelColumn();
     await ensureWholesaleWhatsappScheduleTable();
     // Closes off any WhatsApp schedule left mid-send by a restart/redeploy —
