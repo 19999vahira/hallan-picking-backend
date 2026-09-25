@@ -6184,7 +6184,7 @@ app.get('/api/staff/dashboard-summary', staffAuthMiddleware, async (req, res) =>
           FROM staff_leave_requests
          GROUP BY status`);
       const rows = lower(rs.rows);
-      const out = { pending: 0, approved: 0, declined: 0, totalRequests: 0 };
+      const out = { pending: 0, approved: 0, declined: 0, partial: 0, totalRequests: 0 };
       for (const r of rows) {
         out[r.status] = Number(r.cnt);
         out.totalRequests += Number(r.cnt);
@@ -6198,7 +6198,17 @@ app.get('/api/staff/dashboard-summary', staffAuthMiddleware, async (req, res) =>
   }
 });
 
-// ---- Leave / holiday requests ----
+/* ---- Leave / holiday requests ----
+   The HR Holiday Requests admin view adds a "Partial" decision on top of
+   Approve/Decline, which needs two new columns on the existing
+   staff_leave_requests table — run this once (e.g. via DBeaver) if they
+   don't already exist:
+
+     ALTER TABLE staff_leave_requests ADD (
+       PARTIAL_DAYS   NUMBER(4,1),
+       DECISION_NOTE  VARCHAR2(500)
+     );
+*/
 app.get('/api/staff/leave-requests', staffAuthMiddleware, async (req, res) => {
   try {
     const isHRorManager = ['hr', 'manager'].includes(req.staffUser.role);
@@ -6206,7 +6216,9 @@ app.get('/api/staff/leave-requests', staffAuthMiddleware, async (req, res) => {
       const rs = isHRorManager
         ? await conn.execute(`
             SELECT r.request_id, r.employee_id, e.full_name, r.start_date, r.end_date,
-                   r.days_requested, r.status, r.reason, r.created_at
+                   r.days_requested, r.status, r.reason, r.created_at,
+                   r.partial_days, r.decision_note,
+                   e.holiday_balance, e.department
               FROM staff_leave_requests r
               JOIN staff_employees e ON e.employee_id = r.employee_id
              ORDER BY r.created_at DESC`)
@@ -6257,17 +6269,31 @@ app.post('/api/staff/leave-requests', staffAuthMiddleware, async (req, res) => {
 });
 
 app.patch('/api/staff/leave-requests/:id/status', staffAuthMiddleware, requireStaffRole('hr', 'manager'), async (req, res) => {
-  const { status } = req.body || {};
-  if (!['approved', 'declined', 'pending'].includes(status)) {
+  const { status, partialDays, note } = req.body || {};
+  // 'partial' covers requests only part-approved (e.g. 3 of 5 days) — the
+  // approver can optionally record how many days and a short note; both are
+  // stored in `reason_decision` alongside the decision, never overwriting
+  // the employee's original reason.
+  if (!['approved', 'declined', 'pending', 'partial'].includes(status)) {
     return res.status(400).json({ ok: false, error: 'Invalid status' });
+  }
+  if (status === 'partial' && partialDays !== undefined && partialDays !== null && partialDays !== '' && isNaN(Number(partialDays))) {
+    return res.status(400).json({ ok: false, error: 'Partial days must be a number' });
   }
   try {
     await withConnection(async (conn) => {
       await conn.execute(
         `UPDATE staff_leave_requests
-            SET status = :status, decided_by = :decidedBy, decided_at = SYSTIMESTAMP
+            SET status = :status, decided_by = :decidedBy, decided_at = SYSTIMESTAMP,
+                partial_days = :partialDays, decision_note = :note
           WHERE request_id = :id`,
-        { status, decidedBy: req.staffUser.employeeId, id: req.params.id }
+        {
+          status,
+          decidedBy: req.staffUser.employeeId,
+          partialDays: (status === 'partial' && partialDays !== undefined && partialDays !== null && partialDays !== '') ? Number(partialDays) : null,
+          note: note || null,
+          id: req.params.id
+        }
       );
       await conn.commit();
     });
