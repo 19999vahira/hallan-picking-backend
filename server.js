@@ -124,8 +124,16 @@ const jsonParserWebhook = express.json({
 });
 const LARGE_BODY_PATHS = new Set(['/api/whatsapp/send', '/api/whatsapp/flyer-images', '/api/invoices/ocr-extract']);
 app.use((req, res, next) => {
-  if (req.path === '/api/whatsapp/webhook') return jsonParserWebhook(req, res, next);
-  if (LARGE_BODY_PATHS.has(req.path)) return jsonParserLarge(req, res, next);
+  // Strip a trailing slash before matching — the frontend calls this same
+  // endpoint both with and without one (e.g. 'invoices/ocr-extract' vs
+  // 'invoices/ocr-extract/'), and Set membership is an exact string match,
+  // so an un-normalized path silently fell through to the 100kb default
+  // parser and 413'd on any real image/PDF upload.
+  const normalizedPath = req.path.length > 1 && req.path.endsWith('/')
+    ? req.path.slice(0, -1)
+    : req.path;
+  if (normalizedPath === '/api/whatsapp/webhook') return jsonParserWebhook(req, res, next);
+  if (LARGE_BODY_PATHS.has(normalizedPath)) return jsonParserLarge(req, res, next);
   return jsonParserDefault(req, res, next);
 });
 
