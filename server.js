@@ -122,7 +122,7 @@ const jsonParserWebhook = express.json({
   limit: '1mb',
   verify: (req, res, buf) => { req.rawBody = buf; }
 });
-const LARGE_BODY_PATHS = new Set(['/api/whatsapp/send', '/api/whatsapp/flyer-images']);
+const LARGE_BODY_PATHS = new Set(['/api/whatsapp/send', '/api/whatsapp/flyer-images', '/api/invoices/ocr-extract']);
 app.use((req, res, next) => {
   if (req.path === '/api/whatsapp/webhook') return jsonParserWebhook(req, res, next);
   if (LARGE_BODY_PATHS.has(req.path)) return jsonParserLarge(req, res, next);
