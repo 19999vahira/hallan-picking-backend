@@ -7741,12 +7741,27 @@ app.post('/api/whatsapp/send', async (req, res) => {
        STOCKID     NUMBER,
        ITEM_NAME   VARCHAR2(300) NOT NULL,
        BARCODE     VARCHAR2(100),
-       COST_PRICE  NUMBER,
+       COST_PRICE  NUMBER,          -- always stored NET of VAT
+       IS_VAT      NUMBER(1) DEFAULT 0,  -- 1 = standard-rated, VAT added on top for display/totals
        QUANTITY    NUMBER DEFAULT 1,
        LOCATION    VARCHAR2(300),
        ADDED_AT    TIMESTAMP DEFAULT SYSTIMESTAMP
      );
+
+   VAT: COST_PRICE is always the ex-VAT (net) cost. IS_VAT flags whether
+   standard-rate VAT (RETURNS_VAT_RATE below) applies on top of it — set
+   by hand when the item is added (there's no VATID reliably available to
+   this endpoint's data sources, same limitation noted elsewhere for
+   SUPPLIER_STOCK), and editable afterwards. Every total below is reported
+   as three figures — net (ex VAT), VAT, and gross (inc VAT) — never a
+   single blended number, so Bin/Charity/Returns analytics reports actual
+   wastage cost accurately either way.
    --------------------------------------------------------- */
+const RETURNS_VAT_RATE = 0.20; // UK standard rate, matches wholesaleIncVatPriceServer() above
+function returnsLineVat(costPrice, quantity, isVat) {
+  if (!isVat || costPrice === null || costPrice === undefined) return 0;
+  return Number(costPrice) * Number(quantity || 0) * RETURNS_VAT_RATE;
+}
 
 // ---- Scan a barcode: returns the product plus every supplier it's linked
 //      to (from SUPPLIER_STOCK), preferred supplier first, so the scanner
@@ -7803,7 +7818,7 @@ app.get('/api/returns/stock-suppliers/:stockid', async (req, res) => {
 //      the item into it in the same call — the scanner screen never has to
 //      juggle a separate "create list" step. ----
 app.post('/api/returns/scan-add', async (req, res) => {
-  const { suppid, supplier_name, stockid, item_name, barcode, cost_price, quantity, return_reason, created_by, stockadjustid } = req.body || {};
+  const { suppid, supplier_name, stockid, item_name, barcode, cost_price, is_vat, quantity, return_reason, created_by, stockadjustid } = req.body || {};
   // Set when the item is being added from Returns > Stock Adjusted (Vector):
   // that write-off is then marked dismissed in the same transaction as the
   // return item insert, so it can't be left behind on the list or added twice.
@@ -7843,8 +7858,8 @@ app.post('/api/returns/scan-add', async (req, res) => {
         returnId = created.outBinds.out_id[0];
       }
       const itemResult = await conn.execute(
-        `INSERT INTO RETURNS_ITEMS (RETURN_ID, STOCKID, ITEM_NAME, BARCODE, COST_PRICE, QUANTITY, RETURN_REASON)
-         VALUES (:return_id, :stockid, :item_name, :barcode, :cost_price, :quantity, :return_reason)
+        `INSERT INTO RETURNS_ITEMS (RETURN_ID, STOCKID, ITEM_NAME, BARCODE, COST_PRICE, IS_VAT, QUANTITY, RETURN_REASON)
+         VALUES (:return_id, :stockid, :item_name, :barcode, :cost_price, :is_vat, :quantity, :return_reason)
          RETURNING ITEM_ID INTO :out_id`,
         {
           return_id: returnId,
@@ -7852,6 +7867,7 @@ app.post('/api/returns/scan-add', async (req, res) => {
           item_name: String(item_name).slice(0, 300),
           barcode: { val: barcode ? String(barcode).slice(0, 100) : null, type: oracledb.STRING },
           cost_price: { val: (cost_price === undefined || cost_price === null || cost_price === '') ? null : Number(cost_price), type: oracledb.NUMBER },
+          is_vat: { val: is_vat ? 1 : 0, type: oracledb.NUMBER },
           quantity: { val: Number(quantity) > 0 ? Number(quantity) : 1, type: oracledb.NUMBER },
           return_reason: { val: return_reason ? String(return_reason).slice(0, 200) : null, type: oracledb.STRING },
           out_id: { dir: oracledb.BIND_OUT, type: oracledb.NUMBER }
@@ -7938,7 +7954,7 @@ app.get('/api/returns/lists/:id', async (req, res) => {
       );
       const list = lower(listResult.rows)[0] || null;
       const itemsResult = await conn.execute(
-        `SELECT ITEM_ID, RETURN_ID, STOCKID, ITEM_NAME, BARCODE, COST_PRICE, QUANTITY, LOCATION, RETURN_REASON, ADDED_AT
+        `SELECT ITEM_ID, RETURN_ID, STOCKID, ITEM_NAME, BARCODE, COST_PRICE, IS_VAT, QUANTITY, LOCATION, RETURN_REASON, ADDED_AT
          FROM RETURNS_ITEMS WHERE RETURN_ID = :id AND DESTINATION IS NULL ORDER BY ADDED_AT`,
         { id: req.params.id }
       );
@@ -7951,18 +7967,22 @@ app.get('/api/returns/lists/:id', async (req, res) => {
 // ---- Edit one item: quantity, cost price, or its location (scanned or
 //      typed in by hand — both just land in the same LOCATION column). ----
 app.put('/api/returns/items/:id', async (req, res) => {
-  const { quantity, cost_price, location, return_reason } = req.body || {};
+  const { quantity, cost_price, is_vat, location, return_reason } = req.body || {};
   try {
     await withConnection(conn => conn.execute(
       `UPDATE RETURNS_ITEMS SET
          QUANTITY = COALESCE(:quantity, QUANTITY),
          COST_PRICE = :cost_price,
+         IS_VAT = COALESCE(:is_vat, IS_VAT),
          LOCATION = :location,
          RETURN_REASON = COALESCE(:return_reason, RETURN_REASON)
        WHERE ITEM_ID = :id`,
       {
         quantity: { val: Number(quantity) > 0 ? Number(quantity) : null, type: oracledb.NUMBER },
         cost_price: { val: (cost_price === undefined || cost_price === null || cost_price === '') ? null : Number(cost_price), type: oracledb.NUMBER },
+        // is_vat is a tri-state on the wire: true/false explicitly sets it,
+        // undefined/null leaves the stored flag untouched (COALESCE above).
+        is_vat: { val: (is_vat === undefined || is_vat === null) ? null : (is_vat ? 1 : 0), type: oracledb.NUMBER },
         location: { val: location || null, type: oracledb.STRING },
         return_reason: { val: return_reason ? String(return_reason).slice(0, 200) : null, type: oracledb.STRING },
         id: req.params.id
@@ -8012,7 +8032,7 @@ app.get('/api/returns/bin-charity/:destination', async (req, res) => {
   }
   try {
     const result = await withConnection(conn => conn.execute(
-      `SELECT i.ITEM_ID, i.RETURN_ID, i.STOCKID, i.ITEM_NAME, i.BARCODE, i.COST_PRICE, i.QUANTITY,
+      `SELECT i.ITEM_ID, i.RETURN_ID, i.STOCKID, i.ITEM_NAME, i.BARCODE, i.COST_PRICE, i.IS_VAT, i.QUANTITY,
               i.LOCATION, i.RETURN_REASON, i.MOVED_AT, l.SUPPLIER_NAME
        FROM RETURNS_ITEMS i JOIN RETURNS_LISTS l ON l.RETURN_ID = i.RETURN_ID
        WHERE i.DESTINATION = :destination
@@ -8071,6 +8091,130 @@ app.post('/api/returns/lists/:id/close', async (req, res) => {
       { autoCommit: true }
     ));
     res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+/* ---------------------------------------------------------
+   RETURNS > ANALYTICS (wastage reporting)
+
+   One screen answering "what is wastage actually costing us": how much
+   stock value is going to the Bin vs Charity vs actually getting credited
+   back from a supplier, which items and suppliers show up most in Bin/
+   Charity, and how that's trending month to month. Every value is split
+   net / VAT / gross using RETURNS_VAT_RATE and each item's IS_VAT flag —
+   see the RETURNS_ITEMS comment above for what that means.
+   --------------------------------------------------------- */
+app.get('/api/returns/analytics', async (req, res) => {
+  try {
+    const data = await withConnection(async conn => {
+      const bucketSql = `
+        SELECT
+          CASE WHEN i.DESTINATION IS NOT NULL THEN i.DESTINATION ELSE l.STATUS END AS BUCKET,
+          COUNT(*) AS ITEM_COUNT,
+          SUM(i.QUANTITY) AS TOTAL_QTY,
+          SUM(NVL(i.COST_PRICE,0) * i.QUANTITY) AS NET_VALUE,
+          SUM(CASE WHEN i.IS_VAT = 1 THEN NVL(i.COST_PRICE,0) * i.QUANTITY * :vatRate ELSE 0 END) AS VAT_VALUE
+        FROM RETURNS_ITEMS i
+        JOIN RETURNS_LISTS l ON l.RETURN_ID = i.RETURN_ID
+        GROUP BY CASE WHEN i.DESTINATION IS NOT NULL THEN i.DESTINATION ELSE l.STATUS END
+      `;
+      const topItemsSql = `
+        SELECT i.ITEM_NAME,
+          COUNT(*) AS TIMES,
+          SUM(i.QUANTITY) AS TOTAL_QTY,
+          SUM(NVL(i.COST_PRICE,0) * i.QUANTITY) AS NET_VALUE,
+          SUM(CASE WHEN i.IS_VAT = 1 THEN NVL(i.COST_PRICE,0) * i.QUANTITY * :vatRate ELSE 0 END) AS VAT_VALUE
+        FROM RETURNS_ITEMS i
+        WHERE i.DESTINATION IN ('BIN','CHARITY')
+        GROUP BY i.ITEM_NAME
+        ORDER BY SUM(NVL(i.COST_PRICE,0) * i.QUANTITY) DESC
+        FETCH FIRST 10 ROWS ONLY
+      `;
+      const topSuppliersSql = `
+        SELECT l.SUPPLIER_NAME,
+          COUNT(*) AS ITEM_COUNT,
+          SUM(NVL(i.COST_PRICE,0) * i.QUANTITY) AS NET_VALUE,
+          SUM(CASE WHEN i.IS_VAT = 1 THEN NVL(i.COST_PRICE,0) * i.QUANTITY * :vatRate ELSE 0 END) AS VAT_VALUE
+        FROM RETURNS_ITEMS i JOIN RETURNS_LISTS l ON l.RETURN_ID = i.RETURN_ID
+        WHERE i.DESTINATION IN ('BIN','CHARITY')
+        GROUP BY l.SUPPLIER_NAME
+        ORDER BY SUM(NVL(i.COST_PRICE,0) * i.QUANTITY) DESC
+        FETCH FIRST 10 ROWS ONLY
+      `;
+      const trendSql = `
+        SELECT TO_CHAR(i.MOVED_AT, 'YYYY-MM') AS MONTH, i.DESTINATION,
+          SUM(NVL(i.COST_PRICE,0) * i.QUANTITY) AS NET_VALUE
+        FROM RETURNS_ITEMS i
+        WHERE i.DESTINATION IN ('BIN','CHARITY')
+          AND i.MOVED_AT >= ADD_MONTHS(TRUNC(SYSDATE,'MM'), -5)
+        GROUP BY TO_CHAR(i.MOVED_AT, 'YYYY-MM'), i.DESTINATION
+        ORDER BY 1
+      `;
+      const binds = { vatRate: RETURNS_VAT_RATE };
+      const [buckets, topItems, topSuppliers, trend] = await Promise.all([
+        conn.execute(bucketSql, binds),
+        conn.execute(topItemsSql, binds),
+        conn.execute(topSuppliersSql, binds),
+        conn.execute(trendSql, binds)
+      ]);
+      return {
+        buckets: lower(buckets.rows),
+        topItems: lower(topItems.rows),
+        topSuppliers: lower(topSuppliers.rows),
+        trend: lower(trend.rows)
+      };
+    });
+
+    // Normalise into named buckets so the frontend never has to guess which
+    // statuses/destinations exist — every key is always present, zeroed if
+    // there's no data for it yet.
+    const empty = () => ({ item_count: 0, total_qty: 0, net_value: 0, vat_value: 0, gross_value: 0 });
+    const named = { bin: empty(), charity: empty(), pending: empty(), awaiting_credit: empty(), returned: empty(), closed: empty() };
+    const keyFor = b => ({ BIN: 'bin', CHARITY: 'charity', PENDING: 'pending', AWAITING_CREDIT: 'awaiting_credit', RETURNED: 'returned', CLOSED: 'closed' }[b]);
+    for (const row of data.buckets) {
+      const key = keyFor(row.bucket);
+      if (!key) continue;
+      const net = Number(row.net_value) || 0;
+      const vat = Number(row.vat_value) || 0;
+      named[key] = {
+        item_count: Number(row.item_count) || 0,
+        total_qty: Number(row.total_qty) || 0,
+        net_value: net,
+        vat_value: vat,
+        gross_value: net + vat
+      };
+    }
+    const wastage = { // Bin + Charity together = stock that never earned anything back
+      net_value: named.bin.net_value + named.charity.net_value,
+      vat_value: named.bin.vat_value + named.charity.vat_value,
+      gross_value: named.bin.gross_value + named.charity.gross_value,
+      item_count: named.bin.item_count + named.charity.item_count
+    };
+    const backToSupplier = {
+      net_value: named.pending.net_value + named.awaiting_credit.net_value + named.returned.net_value + named.closed.net_value,
+      vat_value: named.pending.vat_value + named.awaiting_credit.vat_value + named.returned.vat_value + named.closed.vat_value,
+      gross_value: named.pending.gross_value + named.awaiting_credit.gross_value + named.returned.gross_value + named.closed.gross_value,
+      item_count: named.pending.item_count + named.awaiting_credit.item_count + named.returned.item_count + named.closed.item_count
+    };
+    const topItems = data.topItems.map(r => {
+      const net = Number(r.net_value) || 0, vat = Number(r.vat_value) || 0;
+      return { item_name: r.item_name, times: Number(r.times) || 0, total_qty: Number(r.total_qty) || 0, net_value: net, vat_value: vat, gross_value: net + vat };
+    });
+    const topSuppliers = data.topSuppliers.map(r => {
+      const net = Number(r.net_value) || 0, vat = Number(r.vat_value) || 0;
+      return { supplier_name: r.supplier_name, item_count: Number(r.item_count) || 0, net_value: net, vat_value: vat, gross_value: net + vat };
+    });
+    // Pivot the trend rows into { month, bin_net, charity_net } per month.
+    const trendMap = new Map();
+    for (const row of data.trend) {
+      if (!trendMap.has(row.month)) trendMap.set(row.month, { month: row.month, bin_net: 0, charity_net: 0 });
+      const entry = trendMap.get(row.month);
+      if (row.destination === 'BIN') entry.bin_net = Number(row.net_value) || 0;
+      else if (row.destination === 'CHARITY') entry.charity_net = Number(row.net_value) || 0;
+    }
+    const trend = Array.from(trendMap.values()).sort((a, b) => a.month.localeCompare(b.month));
+
+    res.json({ buckets: named, wastage, back_to_supplier: backToSupplier, top_items: topItems, top_suppliers: topSuppliers, trend, vat_rate: RETURNS_VAT_RATE });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
@@ -8161,7 +8305,10 @@ async function ensureReturnsTables() {
     // Added after the first release — existing installs already have the
     // table, so this runs as an ALTER. ORA-01430 ("column already exists")
     // is swallowed below in the same way ORA-00955 is.
-    `ALTER TABLE RETURNS_ITEMS ADD (RETURN_REASON VARCHAR2(200))`
+    `ALTER TABLE RETURNS_ITEMS ADD (RETURN_REASON VARCHAR2(200))`,
+    // VAT support — see the RETURNS_ITEMS comment near the top of this
+    // section for what IS_VAT means and how it's used.
+    `ALTER TABLE RETURNS_ITEMS ADD (IS_VAT NUMBER(1) DEFAULT 0)`
   ];
   await withConnection(async conn => {
     for (const sql of statements) {
