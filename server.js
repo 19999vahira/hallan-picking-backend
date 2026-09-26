@@ -1616,7 +1616,7 @@ app.post('/api/wholesale/flyer/publish-webpage', async (req, res) => {
      CREATE TABLE WHOLESALE_FLYER_WEBPAGE_SCHEDULES (
        SCHEDULE_ID         NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
        RUN_AT              TIMESTAMP NOT NULL,
-       MODE                VARCHAR2(10) NOT NULL, -- WHOLE | VEG
+       FLYER_MODE          VARCHAR2(10) NOT NULL, -- WHOLE | VEG (column can't be called MODE — it's an Oracle reserved word)
        HTML                CLOB NOT NULL,
        COVER_IMAGE_BASE64  CLOB,
        STATUS              VARCHAR2(20) DEFAULT 'PENDING' NOT NULL, -- PENDING|RUNNING|DONE|FAILED|CANCELLED
@@ -1634,7 +1634,7 @@ async function ensureWholesaleFlyerWebpageScheduleTable() {
     `CREATE TABLE WHOLESALE_FLYER_WEBPAGE_SCHEDULES (
        SCHEDULE_ID        NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
        RUN_AT             TIMESTAMP NOT NULL,
-       MODE               VARCHAR2(10) NOT NULL,
+       FLYER_MODE         VARCHAR2(10) NOT NULL,
        HTML               CLOB NOT NULL,
        COVER_IMAGE_BASE64 CLOB,
        STATUS             VARCHAR2(20) DEFAULT 'PENDING' NOT NULL,
@@ -1663,7 +1663,7 @@ app.get('/api/wholesale/flyer/publish-webpage/schedule', async (req, res) => {
   try {
     const rows = await withConnection(async conn => {
       const result = await conn.execute(
-        `SELECT SCHEDULE_ID, RUN_AT, MODE, STATUS, RESULT_URL, LAST_RUN_AT, LAST_RESULT, CREATED_AT
+        `SELECT SCHEDULE_ID, RUN_AT, FLYER_MODE AS "MODE", STATUS, RESULT_URL, LAST_RUN_AT, LAST_RESULT, CREATED_AT
            FROM WHOLESALE_FLYER_WEBPAGE_SCHEDULES ORDER BY RUN_AT DESC`
       );
       return lower(result.rows);
@@ -1682,7 +1682,7 @@ app.post('/api/wholesale/flyer/publish-webpage/schedule', async (req, res) => {
   try {
     const scheduleId = await withConnection(async conn => {
       const result = await conn.execute(
-        `INSERT INTO WHOLESALE_FLYER_WEBPAGE_SCHEDULES (RUN_AT, MODE, HTML, COVER_IMAGE_BASE64)
+        `INSERT INTO WHOLESALE_FLYER_WEBPAGE_SCHEDULES (RUN_AT, FLYER_MODE, HTML, COVER_IMAGE_BASE64)
          VALUES (:runAt, :mode, :html, :cover)
          RETURNING SCHEDULE_ID INTO :scheduleId`,
         {
@@ -1769,7 +1769,7 @@ async function pollWholesaleFlyerWebpageSchedules() {
   try {
     const due = await withConnection(async conn => {
       const result = await conn.execute(
-        `SELECT SCHEDULE_ID, RUN_AT, MODE, HTML, COVER_IMAGE_BASE64
+        `SELECT SCHEDULE_ID, RUN_AT, FLYER_MODE AS "MODE", HTML, COVER_IMAGE_BASE64
            FROM WHOLESALE_FLYER_WEBPAGE_SCHEDULES
           WHERE STATUS = 'PENDING' AND RUN_AT <= SYSTIMESTAMP
           ORDER BY RUN_AT`
@@ -8496,7 +8496,13 @@ app.get('/api/returns/analytics', async (req, res) => {
         conn.execute(bucketSql, binds),
         conn.execute(topItemsSql, binds),
         conn.execute(topSuppliersSql, binds),
-        conn.execute(trendSql, binds)
+        // trendSql has no :vatRate placeholder (it doesn't do a VAT calc),
+        // so it must be run with no binds — passing the shared `binds`
+        // object here caused NJS-098 ("0 bind placeholders were used in
+        // the SQL statement but 1 bind values were provided"), which is
+        // what made the whole analytics endpoint 500 ("Could not load
+        // analytics").
+        conn.execute(trendSql)
       ]);
       return {
         buckets: lower(buckets.rows),
