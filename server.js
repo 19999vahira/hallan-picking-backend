@@ -108,33 +108,20 @@ app.use(cors());
 // JSON list (stock search, print data, HR records...) benefits. This is a
 // pure network-transfer-time win and costs nothing on the DB side.
 if (compression) app.use(compression());
-// Body size limits. Previously a single 140mb limit applied to every
-// route, globally, before any auth check ran — so any anonymous request
-// to any URL could make the server buffer up to 140MB, and a handful of
-// those in parallel could crash a small instance. Only two routes ever
-// legitimately need a large body (both send base64-encoded images/docs
-// to WhatsApp); everything else gets a normal JSON-sized cap. The
-// webhook gets its own tiny parser that also keeps the raw bytes, needed
-// to verify Meta's signature (see requireWhatsappSignature below).
-const jsonParserDefault = express.json({ limit: '100kb' });
+// Body size limit. A single 140mb limit applies to every route, globally.
+// The webhook gets its own tiny parser that also keeps the raw bytes,
+// needed to verify Meta's signature (see requireWhatsappSignature below).
 const jsonParserLarge = express.json({ limit: '140mb' });
 const jsonParserWebhook = express.json({
   limit: '1mb',
   verify: (req, res, buf) => { req.rawBody = buf; }
 });
-const LARGE_BODY_PATHS = new Set(['/api/whatsapp/send', '/api/whatsapp/flyer-images', '/api/invoices/ocr-extract', '/api/staff/rota-state']);
 app.use((req, res, next) => {
-  // Strip a trailing slash before matching — the frontend calls this same
-  // endpoint both with and without one (e.g. 'invoices/ocr-extract' vs
-  // 'invoices/ocr-extract/'), and Set membership is an exact string match,
-  // so an un-normalized path silently fell through to the 100kb default
-  // parser and 413'd on any real image/PDF upload.
   const normalizedPath = req.path.length > 1 && req.path.endsWith('/')
     ? req.path.slice(0, -1)
     : req.path;
   if (normalizedPath === '/api/whatsapp/webhook') return jsonParserWebhook(req, res, next);
-  if (LARGE_BODY_PATHS.has(normalizedPath)) return jsonParserLarge(req, res, next);
-  return jsonParserDefault(req, res, next);
+  return jsonParserLarge(req, res, next);
 });
 
 // Serves the staff portal's static frontend (rewired index.html) at /staff-portal/
