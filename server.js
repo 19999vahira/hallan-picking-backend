@@ -7764,29 +7764,21 @@ function returnsLineVat(costPrice, quantity, isVat) {
 }
 
 // ---- Best-effort VAT default for the Returns "VAT-rated" checkbox.
-//      SUPPLIER_STOCK/STOCK_ADJUSTMENTS genuinely have no VATID of their own
-//      (see the RETURNS_ITEMS comment above), but WHOLESALE_PRICING does,
-//      matched by normalised name the same way the wholesale pricing screen
-//      matches it. Every item added to a return used to start with the
-//      checkbox unticked no matter what, which is why VAT-rated items were
-//      showing up with £0.00 VAT — staff had to remember to tick it by hand
-//      every single time. This pre-ticks it when a match is found; it's
-//      still just a default; the checkbox stays fully editable. Returns
-//      null (not false) when the name isn't in WHOLESALE_PRICING at all, so
-//      the caller can tell "known not VAT" from "unknown" if it ever needs to. */
-async function lookupReturnsDefaultVat(conn, stockName) {
-  if (!stockName) return null;
-  try {
-    const result = await conn.execute(
-      `SELECT VATID FROM WHOLESALE_PRICING WHERE UPPER(TRIM(STOCK_NAME)) = UPPER(TRIM(:name)) FETCH FIRST 1 ROWS ONLY`,
-      { name: String(stockName) }
-    );
-    const rows = lower(result.rows);
-    return rows.length ? rows[0].vatid === 1 : null;
-  } catch (e) {
-    console.error('[returns] default VAT lookup failed:', e.message);
-    return null;
-  }
+//      Every item added to a return used to start with the checkbox
+//      unticked no matter what, which is why VAT-rated items were showing
+//      up with £0.00 VAT — staff had to remember to tick it by hand every
+//      single time. VESTOCK.VATID is the real, reliable source for this
+//      (1 = VAT-rated, 2 = not VAT-rated, covers every stock item since
+//      it's the master table — unlike WHOLESALE_PRICING, which only has
+//      rows for items priced through the wholesale flyer). This pre-ticks
+//      the checkbox from that; it's still just a default and stays fully
+//      editable either way. Returns null (not false) when VATID is
+//      anything other than 1 or 2 (e.g. not set), so the caller can tell
+//      "known not VAT" from "unknown" if it ever needs to. */
+function returnsDefaultVatFromVatid(vatid) {
+  if (vatid === 1) return true;
+  if (vatid === 2) return false;
+  return null;
 }
 
 // ---- Scan a barcode: returns the product plus every supplier it's linked
@@ -7798,7 +7790,7 @@ app.get('/api/returns/scan-lookup/:code', async (req, res) => {
   try {
     const item = await withConnection(async conn => {
       const stockResult = await conn.execute(
-        `SELECT s.STOCKID, s.NAME, b.BARCODE
+        `SELECT s.STOCKID, s.NAME, s.VATID, b.BARCODE
          FROM VEBARCODES b JOIN VESTOCK s ON s.STOCKID = b.STOCKID
          WHERE b.BARCODE = :code`,
         { code }
@@ -7814,7 +7806,7 @@ app.get('/api/returns/scan-lookup/:code', async (req, res) => {
         { stockid: stock.stockid }
       );
       stock.suppliers = lower(suppResult.rows);
-      stock.default_vat = await lookupReturnsDefaultVat(conn, stock.name);
+      stock.default_vat = returnsDefaultVatFromVatid(stock.vatid);
       return stock;
     });
     res.json({ item });
@@ -7837,11 +7829,11 @@ app.get('/api/returns/stock-suppliers/:stockid', async (req, res) => {
         { stockid }
       );
       // Name search and Stock Adjusted (Vector) both land here with only a
-      // stockid in hand — look up the name too so the same VAT default
-      // lookupReturnsDefaultVat() gives the barcode-scan path can apply here.
-      const nameResult = await conn.execute(`SELECT NAME FROM VESTOCK WHERE STOCKID = :stockid`, { stockid });
-      const nameRows = lower(nameResult.rows);
-      const defaultVat = await lookupReturnsDefaultVat(conn, nameRows.length ? nameRows[0].name : null);
+      // stockid in hand — look up VATID directly off VESTOCK the same way
+      // the barcode-scan path does.
+      const vatResult = await conn.execute(`SELECT VATID FROM VESTOCK WHERE STOCKID = :stockid`, { stockid });
+      const vatRows = lower(vatResult.rows);
+      const defaultVat = returnsDefaultVatFromVatid(vatRows.length ? vatRows[0].vatid : null);
       return { suppliers: lower(result.rows), default_vat: defaultVat };
     });
     res.json(out);
