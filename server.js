@@ -1550,41 +1550,268 @@ function replaceMetaContent(html, property, newContent) {
   const re = new RegExp(`(<meta[^>]*property=["']${property}["'][^>]*content=)["'][^"']*["']`, 'i');
   return re.test(html) ? html.replace(re, `$1"${newContent.replace(/"/g, '&quot;')}"`) : html;
 }
-app.post('/api/wholesale/flyer/publish-webpage', async (req, res) => {
-  const { mode, html, cover_image_base64 } = req.body || {};
+// Does the actual publish (used by both the immediate route below and the
+// scheduled runner further down). Throws on bad input (with .status set)
+// or on a GitHub API failure; returns { ok:false, configured:false, message }
+// when GitHub Pages just isn't set up yet — that's not an error, just
+// nothing to do.
+async function publishWholesaleFlyerWebpage({ mode, html, cover_image_base64 }) {
   if (mode !== 'whole' && mode !== 'veg') {
-    return res.status(400).json({ error: "mode must be 'whole' or 'veg'" });
+    const err = new Error("mode must be 'whole' or 'veg'");
+    err.status = 400;
+    throw err;
   }
-  if (!html) return res.status(400).json({ error: 'html is required' });
+  if (!html) {
+    const err = new Error('html is required');
+    err.status = 400;
+    throw err;
+  }
   if (!githubPagesConfigured()) {
-    return res.json({
+    return {
       ok: false,
       configured: false,
       message: 'GitHub Pages publishing isn\'t set up on the server yet (set GITHUB_TOKEN / GITHUB_OWNER / GITHUB_REPO in Render\'s Environment tab). Downloaded the file instead so you can add it to the repo by hand for now.'
-    });
+    };
   }
   const pageFile = mode === 'whole' ? 'wholesale-flyer.html' : 'veg-flyer.html';
   const pageUrl = `${GITHUB_PAGES_BASE_URL}/${pageFile}`;
-  try {
-    let coverUrl = null;
-    if (cover_image_base64) {
-      const m = /^data:image\/(png|jpe?g);base64,(.+)$/i.exec(cover_image_base64);
-      if (m) {
-        const ext = /png/i.test(m[1]) ? 'png' : 'jpg';
-        const coverFile = (mode === 'whole' ? 'wholesale-flyer-cover' : 'veg-flyer-cover') + '.' + ext;
-        await githubPutFile(coverFile, m[2], `Update ${coverFile}`);
-        coverUrl = `${GITHUB_PAGES_BASE_URL}/${coverFile}`;
-      }
+  let coverUrl = null;
+  if (cover_image_base64) {
+    const m = /^data:image\/(png|jpe?g);base64,(.+)$/i.exec(cover_image_base64);
+    if (m) {
+      const ext = /png/i.test(m[1]) ? 'png' : 'jpg';
+      const coverFile = (mode === 'whole' ? 'wholesale-flyer-cover' : 'veg-flyer-cover') + '.' + ext;
+      await githubPutFile(coverFile, m[2], `Update ${coverFile}`);
+      coverUrl = `${GITHUB_PAGES_BASE_URL}/${coverFile}`;
     }
-    let finalHtml = replaceMetaContent(html, 'og:url', pageUrl);
-    if (coverUrl) finalHtml = replaceMetaContent(finalHtml, 'og:image', coverUrl);
-    await githubPutFile(pageFile, Buffer.from(finalHtml, 'utf8').toString('base64'), `Update ${pageFile}`);
-    res.json({ ok: true, configured: true, url: pageUrl, coverUrl });
+  }
+  let finalHtml = replaceMetaContent(html, 'og:url', pageUrl);
+  if (coverUrl) finalHtml = replaceMetaContent(finalHtml, 'og:image', coverUrl);
+  await githubPutFile(pageFile, Buffer.from(finalHtml, 'utf8').toString('base64'), `Update ${pageFile}`);
+  return { ok: true, configured: true, url: pageUrl, coverUrl };
+}
+
+app.post('/api/wholesale/flyer/publish-webpage', async (req, res) => {
+  try {
+    const result = await publishWholesaleFlyerWebpage(req.body || {});
+    res.json(result);
   } catch (e) {
     console.error(e);
-    res.status(500).json({ error: e.message });
+    res.status(e.status || 500).json({ error: e.message });
   }
 });
+
+/* ---------------------------------------------------------
+   WHOLESALE FLYER WEBPAGE — SCHEDULED PUBLISH
+   Lets "Update Wholesale Flyer Webpage" / "Update Veg Flyer Website" be
+   scheduled for a future date/time instead of only ever running from a
+   click — e.g. queue Monday's price update on Friday afternoon so it goes
+   live at 6am Monday without anyone needing to be at a screen.
+
+   Same shape as the WHOLESALE_WA_SCHEDULES runner above: a table, a poll
+   loop that claims due rows, and stale-RUNNING recovery on boot.
+
+   Table created automatically on boot by
+   ensureWholesaleFlyerWebpageScheduleTable():
+     CREATE TABLE WHOLESALE_FLYER_WEBPAGE_SCHEDULES (
+       SCHEDULE_ID         NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+       RUN_AT              TIMESTAMP NOT NULL,
+       MODE                VARCHAR2(10) NOT NULL, -- WHOLE | VEG
+       HTML                CLOB NOT NULL,
+       COVER_IMAGE_BASE64  CLOB,
+       STATUS              VARCHAR2(20) DEFAULT 'PENDING' NOT NULL, -- PENDING|RUNNING|DONE|FAILED|CANCELLED
+       RESULT_URL          VARCHAR2(500),
+       LAST_RUN_AT         TIMESTAMP,
+       LAST_RESULT         VARCHAR2(4000),
+       CREATED_AT          TIMESTAMP DEFAULT SYSTIMESTAMP
+     );
+   --------------------------------------------------------- */
+
+const WHOLESALE_FLYER_WEB_SCHEDULE_POLL_MS = 60 * 1000; // how often to check for due schedules
+
+async function ensureWholesaleFlyerWebpageScheduleTable() {
+  const statements = [
+    `CREATE TABLE WHOLESALE_FLYER_WEBPAGE_SCHEDULES (
+       SCHEDULE_ID        NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+       RUN_AT             TIMESTAMP NOT NULL,
+       MODE               VARCHAR2(10) NOT NULL,
+       HTML               CLOB NOT NULL,
+       COVER_IMAGE_BASE64 CLOB,
+       STATUS             VARCHAR2(20) DEFAULT 'PENDING' NOT NULL,
+       RESULT_URL         VARCHAR2(500),
+       LAST_RUN_AT        TIMESTAMP,
+       LAST_RESULT        VARCHAR2(4000),
+       CREATED_AT         TIMESTAMP DEFAULT SYSTIMESTAMP
+     )`,
+    `CREATE INDEX WHOLESALE_FLYER_WEB_SCHED_IX ON WHOLESALE_FLYER_WEBPAGE_SCHEDULES (STATUS, RUN_AT)`
+  ];
+  await withConnection(async conn => {
+    for (const sql of statements) {
+      try {
+        await conn.execute(sql, {}, { autoCommit: true });
+        console.log('[wholesale-flyer-web-schedule] applied:', sql.trim().split(/\s+/).slice(0, 3).join(' '));
+      } catch (e) {
+        // 955 = object already exists (made on an earlier boot) — expected.
+        if (e.errorNum !== 955) console.error('[wholesale-flyer-web-schedule] setup error:', e.message);
+      }
+    }
+  });
+}
+
+// ---- Schedules: list / create / cancel ----
+app.get('/api/wholesale/flyer/publish-webpage/schedule', async (req, res) => {
+  try {
+    const rows = await withConnection(async conn => {
+      const result = await conn.execute(
+        `SELECT SCHEDULE_ID, RUN_AT, MODE, STATUS, RESULT_URL, LAST_RUN_AT, LAST_RESULT, CREATED_AT
+           FROM WHOLESALE_FLYER_WEBPAGE_SCHEDULES ORDER BY RUN_AT DESC`
+      );
+      return lower(result.rows);
+    });
+    res.json({ schedules: rows });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/wholesale/flyer/publish-webpage/schedule', async (req, res) => {
+  const { mode, html, cover_image_base64, run_at } = req.body || {};
+  if (mode !== 'whole' && mode !== 'veg') return res.status(400).json({ error: "mode must be 'whole' or 'veg'" });
+  if (!html) return res.status(400).json({ error: 'html is required' });
+  const runAtDate = run_at ? new Date(run_at) : null;
+  if (!runAtDate || isNaN(runAtDate.getTime())) return res.status(400).json({ error: 'A valid run_at date/time is required' });
+  if (runAtDate.getTime() <= Date.now()) return res.status(400).json({ error: "run_at must be in the future — use Publish for an immediate update" });
+  try {
+    const scheduleId = await withConnection(async conn => {
+      const result = await conn.execute(
+        `INSERT INTO WHOLESALE_FLYER_WEBPAGE_SCHEDULES (RUN_AT, MODE, HTML, COVER_IMAGE_BASE64)
+         VALUES (:runAt, :mode, :html, :cover)
+         RETURNING SCHEDULE_ID INTO :scheduleId`,
+        {
+          runAt: runAtDate,
+          mode: mode.toUpperCase(),
+          html,
+          cover: cover_image_base64 || null,
+          scheduleId: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT }
+        },
+        { autoCommit: true }
+      );
+      return result.outBinds.scheduleId[0];
+    });
+    res.json({ ok: true, schedule_id: scheduleId });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.delete('/api/wholesale/flyer/publish-webpage/schedule/:id', async (req, res) => {
+  const id = Number(req.params.id);
+  if (!id) return res.status(400).json({ error: 'valid schedule id is required' });
+  try {
+    const result = await withConnection(conn =>
+      conn.execute(
+        `UPDATE WHOLESALE_FLYER_WEBPAGE_SCHEDULES SET STATUS = 'CANCELLED' WHERE SCHEDULE_ID = :id AND STATUS = 'PENDING'`,
+        { id },
+        { autoCommit: true }
+      )
+    );
+    if (result.rowsAffected === 0) return res.status(400).json({ error: 'Only a pending, not-yet-run schedule can be cancelled' });
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.delete('/api/wholesale/flyer/publish-webpage/schedule/:id/dismiss', async (req, res) => {
+  const id = Number(req.params.id);
+  if (!id) return res.status(400).json({ error: 'valid schedule id is required' });
+  try {
+    const result = await withConnection(conn =>
+      conn.execute(`DELETE FROM WHOLESALE_FLYER_WEBPAGE_SCHEDULES WHERE SCHEDULE_ID = :id`, { id }, { autoCommit: true })
+    );
+    if (result.rowsAffected === 0) return res.status(404).json({ error: 'Schedule not found' });
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+async function runOneWholesaleFlyerWebpageSchedule(schedule) {
+  let finalStatus = 'DONE';
+  let resultUrl = null;
+  let resultMessage = 'Published successfully.';
+  try {
+    const html = await clobToString(schedule.html);
+    const cover = schedule.cover_image_base64 ? await clobToString(schedule.cover_image_base64) : null;
+    const result = await publishWholesaleFlyerWebpage({
+      mode: String(schedule.mode || '').toLowerCase(),
+      html,
+      cover_image_base64: cover
+    });
+    if (!result.ok) {
+      finalStatus = 'FAILED';
+      resultMessage = result.message || 'Publishing is not configured on the server.';
+    } else {
+      resultUrl = result.url;
+    }
+  } catch (e) {
+    console.error('Scheduled wholesale flyer webpage publish failed', e);
+    finalStatus = 'FAILED';
+    resultMessage = e.message || 'Publish failed';
+  }
+  await withConnection(conn =>
+    conn.execute(
+      `UPDATE WHOLESALE_FLYER_WEBPAGE_SCHEDULES
+         SET STATUS = :status, RESULT_URL = :url, LAST_RUN_AT = SYSTIMESTAMP, LAST_RESULT = :result
+       WHERE SCHEDULE_ID = :id`,
+      { status: finalStatus, url: resultUrl, result: resultMessage.slice(0, 4000), id: schedule.schedule_id },
+      { autoCommit: true }
+    )
+  );
+}
+
+let wholesaleFlyerWebScheduleRunning = false;
+async function pollWholesaleFlyerWebpageSchedules() {
+  if (wholesaleFlyerWebScheduleRunning) return; // don't overlap if a previous tick is still mid-run
+  wholesaleFlyerWebScheduleRunning = true;
+  try {
+    const due = await withConnection(async conn => {
+      const result = await conn.execute(
+        `SELECT SCHEDULE_ID, RUN_AT, MODE, HTML, COVER_IMAGE_BASE64
+           FROM WHOLESALE_FLYER_WEBPAGE_SCHEDULES
+          WHERE STATUS = 'PENDING' AND RUN_AT <= SYSTIMESTAMP
+          ORDER BY RUN_AT`
+      );
+      return lower(result.rows);
+    });
+    for (const schedule of due) {
+      // Atomically claim it so a second overlapping tick/instance can't
+      // publish the same schedule twice.
+      const claimed = await withConnection(async conn => {
+        const result = await conn.execute(
+          `UPDATE WHOLESALE_FLYER_WEBPAGE_SCHEDULES SET STATUS = 'RUNNING' WHERE SCHEDULE_ID = :id AND STATUS = 'PENDING'`,
+          { id: schedule.schedule_id },
+          { autoCommit: true }
+        );
+        return result.rowsAffected === 1;
+      });
+      if (!claimed) continue;
+      await runOneWholesaleFlyerWebpageSchedule(schedule);
+    }
+  } catch (e) {
+    console.error('Wholesale flyer webpage schedule poll failed', e);
+  } finally {
+    wholesaleFlyerWebScheduleRunning = false;
+  }
+}
+
+// A server restart / redeploy mid-publish leaves that row stuck on RUNNING
+// forever — close it off as FAILED with an explanatory note so it shows up
+// in the schedule list instead of silently vanishing.
+async function recoverStaleWholesaleFlyerWebpageRuns() {
+  const note = 'Interrupted by a server restart while publishing — check the webpage and re-schedule or publish again if needed.';
+  await withConnection(async conn => {
+    await conn.execute(
+      `UPDATE WHOLESALE_FLYER_WEBPAGE_SCHEDULES
+         SET STATUS = 'FAILED', LAST_RUN_AT = SYSTIMESTAMP, LAST_RESULT = :result
+       WHERE STATUS = 'RUNNING'`,
+      { result: note },
+      { autoCommit: true }
+    );
+  });
+}
 
 /* ---------------------------------------------------------
    WHOLESALE PRICING — SCHEDULED CSV DOWNLOAD + EMAIL NOTIFICATIONS
@@ -7977,8 +8204,9 @@ app.get('/api/returns/lists/:id', async (req, res) => {
       );
       const list = lower(listResult.rows)[0] || null;
       const itemsResult = await conn.execute(
-        `SELECT ITEM_ID, RETURN_ID, STOCKID, ITEM_NAME, BARCODE, COST_PRICE, IS_VAT, QUANTITY, LOCATION, RETURN_REASON, ADDED_AT
-         FROM RETURNS_ITEMS WHERE RETURN_ID = :id AND DESTINATION IS NULL ORDER BY ADDED_AT`,
+        `SELECT i.ITEM_ID, i.RETURN_ID, i.STOCKID, i.ITEM_NAME, i.BARCODE, i.COST_PRICE, i.IS_VAT, i.QUANTITY, i.LOCATION, i.RETURN_REASON, i.ADDED_AT,
+                (SELECT COUNT(*) FROM RETURNS_ITEM_IMAGES ri WHERE ri.ITEM_ID = i.ITEM_ID) AS IMAGE_COUNT
+         FROM RETURNS_ITEMS i WHERE i.RETURN_ID = :id AND i.DESTINATION IS NULL ORDER BY i.ADDED_AT`,
         { id: req.params.id }
       );
       return { list, items: lower(itemsResult.rows) };
@@ -8056,7 +8284,8 @@ app.get('/api/returns/bin-charity/:destination', async (req, res) => {
   try {
     const result = await withConnection(conn => conn.execute(
       `SELECT i.ITEM_ID, i.RETURN_ID, i.STOCKID, i.ITEM_NAME, i.BARCODE, i.COST_PRICE, i.IS_VAT, i.QUANTITY,
-              i.LOCATION, i.RETURN_REASON, i.MOVED_AT, l.SUPPLIER_NAME
+              i.LOCATION, i.RETURN_REASON, i.MOVED_AT, l.SUPPLIER_NAME,
+              (SELECT COUNT(*) FROM RETURNS_ITEM_IMAGES ri WHERE ri.ITEM_ID = i.ITEM_ID) AS IMAGE_COUNT
        FROM RETURNS_ITEMS i JOIN RETURNS_LISTS l ON l.RETURN_ID = i.RETURN_ID
        WHERE i.DESTINATION = :destination
        ORDER BY i.MOVED_AT DESC`,
@@ -8073,6 +8302,95 @@ app.post('/api/returns/items/:id/unmove', async (req, res) => {
       `UPDATE RETURNS_ITEMS SET DESTINATION = NULL, MOVED_AT = NULL WHERE ITEM_ID = :id`,
       { id: req.params.id },
       { autoCommit: true }
+    ));
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Returns item photos: evidence photos (damaged goods, out-of-date
+//      labels, etc.) attached to a RETURNS_ITEMS row. Added right when the
+//      item is created (Scan Returns and Stock Adjusted share the same
+//      quantity+reason modal — a photo taken there is uploaded here the
+//      moment the item itself is saved and gets its ITEM_ID) or any time
+//      afterwards from a return list / Charity List / Bin List, for
+//      anything missed at the time. The client always sends JPEG data URLs
+//      (it downscales/compresses in-browser before sending, same as the
+//      wholesale flyer image upload elsewhere in this file), but PNG/WebP
+//      are accepted too in case that ever changes. ----
+const RETURNS_IMAGE_MAX_BYTES = 8 * 1024 * 1024; // generous — client already downscales/compresses
+const RETURNS_IMAGE_MAX_PER_UPLOAD = 8;
+const RETURNS_IMAGE_DATA_URL_RE = /^data:image\/(jpeg|jpg|png|webp);base64,/i;
+
+app.get('/api/returns/items/:id/images', async (req, res) => {
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT IMAGE_ID, FILENAME, IMAGE_DATA, CREATED_AT FROM RETURNS_ITEM_IMAGES WHERE ITEM_ID = :id ORDER BY CREATED_AT`,
+      { id: req.params.id }
+    ));
+    const rows = lower(result.rows);
+    const images = await Promise.all(rows.map(async r => ({
+      image_id: r.image_id,
+      filename: r.filename,
+      created_at: r.created_at,
+      data: await clobToString(r.image_data)
+    })));
+    res.json({ images });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/returns/items/:id/images', async (req, res) => {
+  const itemId = Number(req.params.id);
+  const images = Array.isArray(req.body && req.body.images) ? req.body.images : [];
+  if (!itemId) return res.status(400).json({ error: 'invalid item id' });
+  if (!images.length) return res.status(400).json({ error: 'No photos supplied' });
+  if (images.length > RETURNS_IMAGE_MAX_PER_UPLOAD) {
+    return res.status(400).json({ error: 'Up to ' + RETURNS_IMAGE_MAX_PER_UPLOAD + ' photos at a time' });
+  }
+  try {
+    const created = await withConnection(async conn => {
+      // Confirm the item exists first so a typo'd/deleted item id fails
+      // clearly instead of silently inserting orphaned rows (the FK would
+      // also catch this, but this gives a clearer error message).
+      const itemCheck = await conn.execute(`SELECT 1 FROM RETURNS_ITEMS WHERE ITEM_ID = :id`, { id: itemId });
+      if (!itemCheck.rows.length) throw Object.assign(new Error('Return item not found'), { status: 404 });
+      const out = [];
+      for (const img of images) {
+        const dataUrl = img && img.data;
+        if (typeof dataUrl !== 'string' || !RETURNS_IMAGE_DATA_URL_RE.test(dataUrl)) {
+          throw Object.assign(new Error('One of the photos was not a valid image'), { status: 400 });
+        }
+        const approxBytes = Math.ceil((dataUrl.length - dataUrl.indexOf(',') - 1) * 3 / 4);
+        if (approxBytes > RETURNS_IMAGE_MAX_BYTES) {
+          throw Object.assign(new Error('One of the photos is too large'), { status: 400 });
+        }
+        const filename = img.filename ? String(img.filename).slice(0, 300) : null;
+        const result = await conn.execute(
+          `INSERT INTO RETURNS_ITEM_IMAGES (ITEM_ID, IMAGE_DATA, FILENAME)
+           VALUES (:item_id, :image_data, :filename)
+           RETURNING IMAGE_ID INTO :out_id`,
+          {
+            item_id: itemId,
+            image_data: { val: dataUrl, type: oracledb.CLOB },
+            filename,
+            out_id: { dir: oracledb.BIND_OUT, type: oracledb.NUMBER }
+          },
+          { autoCommit: true }
+        );
+        out.push({ image_id: result.outBinds.out_id[0], filename });
+      }
+      return out;
+    });
+    res.json({ images: created });
+  } catch (e) {
+    console.error(e);
+    res.status(e.status || 500).json({ error: e.message });
+  }
+});
+
+app.delete('/api/returns/item-images/:imageId', async (req, res) => {
+  try {
+    await withConnection(conn => conn.execute(
+      `DELETE FROM RETURNS_ITEM_IMAGES WHERE IMAGE_ID = :id`, { id: req.params.imageId }, { autoCommit: true }
     ));
     res.json({ ok: true });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
@@ -8339,7 +8657,23 @@ async function ensureReturnsTables() {
     // query touching them failed with ORA-00904 ("invalid identifier") —
     // that's what "Could not load analytics" was. Adding them now.
     `ALTER TABLE RETURNS_ITEMS ADD (DESTINATION VARCHAR2(20))`,
-    `ALTER TABLE RETURNS_ITEMS ADD (MOVED_AT TIMESTAMP)`
+    `ALTER TABLE RETURNS_ITEMS ADD (MOVED_AT TIMESTAMP)`,
+    // Evidence photos for a return item (damaged goods, out-of-date labels,
+    // etc.) — staff can attach these when the item is first added (Scan
+    // Returns / Stock Adjusted share the same modal) or any time afterwards
+    // from a return list / Charity List / Bin List, for anything missed at
+    // the time. Stored as a data URL in a CLOB, same pattern as the other
+    // in-browser image uploads in this file (WHATSAPP_FLYER_IMAGES etc.) —
+    // this is staff phone photos, not the Vector-synced product shots in
+    // STOCK_IMAGES, which is a different table for a different purpose.
+    `CREATE TABLE RETURNS_ITEM_IMAGES (
+       IMAGE_ID    NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+       ITEM_ID     NUMBER NOT NULL REFERENCES RETURNS_ITEMS(ITEM_ID) ON DELETE CASCADE,
+       IMAGE_DATA  CLOB NOT NULL,
+       FILENAME    VARCHAR2(300),
+       CREATED_AT  TIMESTAMP DEFAULT SYSTIMESTAMP
+     )`,
+    `CREATE INDEX RETURNS_ITEM_IMAGES_ITEM_IX ON RETURNS_ITEM_IMAGES (ITEM_ID)`
   ];
   await withConnection(async conn => {
     for (const sql of statements) {
@@ -8419,17 +8753,22 @@ initPool()
     await ensureStockAdjustmentsTable();
     await ensureWhatsappInboundChannelColumn();
     await ensureWholesaleWhatsappScheduleTable();
+    await ensureWholesaleFlyerWebpageScheduleTable();
     // Closes off any WhatsApp schedule left mid-send by a restart/redeploy —
     // see recoverStaleWholesaleWhatsappRuns. Best-effort: a hiccup here must
     // never stop the server from starting.
     try { await recoverStaleWholesaleWhatsappRuns(); }
     catch (e) { console.error('[wholesale-wa-schedule] stale-run recovery failed:', e.message); }
+    try { await recoverStaleWholesaleFlyerWebpageRuns(); }
+    catch (e) { console.error('[wholesale-flyer-web-schedule] stale-run recovery failed:', e.message); }
     app.listen(PORT, () => console.log('Hallan picking backend listening on port ' + PORT));
     // Wholesale Pricing schedule runner — only starts once the pool exists,
     // so it never fires against an undefined pool during startup.
     setInterval(pollWholesaleSchedules, WHOLESALE_SCHEDULE_POLL_MS);
     // Wholesale WhatsApp flyer schedule runner — same reasoning as above.
     setInterval(pollWholesaleWhatsappSchedules, WHOLESALE_WA_SCHEDULE_POLL_MS);
+    // Wholesale flyer webpage publish schedule runner — same reasoning as above.
+    setInterval(pollWholesaleFlyerWebpageSchedules, WHOLESALE_FLYER_WEB_SCHEDULE_POLL_MS);
   })
   .catch(err => {
     console.error('Failed to create Oracle pool:', err);
