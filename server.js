@@ -7763,6 +7763,32 @@ function returnsLineVat(costPrice, quantity, isVat) {
   return Number(costPrice) * Number(quantity || 0) * RETURNS_VAT_RATE;
 }
 
+// ---- Best-effort VAT default for the Returns "VAT-rated" checkbox.
+//      SUPPLIER_STOCK/STOCK_ADJUSTMENTS genuinely have no VATID of their own
+//      (see the RETURNS_ITEMS comment above), but WHOLESALE_PRICING does,
+//      matched by normalised name the same way the wholesale pricing screen
+//      matches it. Every item added to a return used to start with the
+//      checkbox unticked no matter what, which is why VAT-rated items were
+//      showing up with £0.00 VAT — staff had to remember to tick it by hand
+//      every single time. This pre-ticks it when a match is found; it's
+//      still just a default; the checkbox stays fully editable. Returns
+//      null (not false) when the name isn't in WHOLESALE_PRICING at all, so
+//      the caller can tell "known not VAT" from "unknown" if it ever needs to. */
+async function lookupReturnsDefaultVat(conn, stockName) {
+  if (!stockName) return null;
+  try {
+    const result = await conn.execute(
+      `SELECT VATID FROM WHOLESALE_PRICING WHERE UPPER(TRIM(STOCK_NAME)) = UPPER(TRIM(:name)) FETCH FIRST 1 ROWS ONLY`,
+      { name: String(stockName) }
+    );
+    const rows = lower(result.rows);
+    return rows.length ? rows[0].vatid === 1 : null;
+  } catch (e) {
+    console.error('[returns] default VAT lookup failed:', e.message);
+    return null;
+  }
+}
+
 // ---- Scan a barcode: returns the product plus every supplier it's linked
 //      to (from SUPPLIER_STOCK), preferred supplier first, so the scanner
 //      screen can offer "this supplier, or one of these others". ----
@@ -7788,6 +7814,7 @@ app.get('/api/returns/scan-lookup/:code', async (req, res) => {
         { stockid: stock.stockid }
       );
       stock.suppliers = lower(suppResult.rows);
+      stock.default_vat = await lookupReturnsDefaultVat(conn, stock.name);
       return stock;
     });
     res.json({ item });
@@ -7801,14 +7828,23 @@ app.get('/api/returns/stock-suppliers/:stockid', async (req, res) => {
   const stockid = Number(req.params.stockid);
   if (!stockid) return res.json({ suppliers: [] });
   try {
-    const result = await withConnection(conn => conn.execute(
-      `SELECT sup.SUPPID, sup.NAME AS SUPPLIER_NAME, ss.COST_NET, NVL(ss.PREFERRED,0) AS PREFERRED
-       FROM SUPPLIER_STOCK ss JOIN SUPPLIERS sup ON sup.SUPPID = ss.SUPPID
-       WHERE ss.STOCKID = :stockid
-       ORDER BY NVL(ss.PREFERRED,0) DESC, sup.NAME`,
-      { stockid }
-    ));
-    res.json({ suppliers: lower(result.rows) });
+    const out = await withConnection(async conn => {
+      const result = await conn.execute(
+        `SELECT sup.SUPPID, sup.NAME AS SUPPLIER_NAME, ss.COST_NET, NVL(ss.PREFERRED,0) AS PREFERRED
+         FROM SUPPLIER_STOCK ss JOIN SUPPLIERS sup ON sup.SUPPID = ss.SUPPID
+         WHERE ss.STOCKID = :stockid
+         ORDER BY NVL(ss.PREFERRED,0) DESC, sup.NAME`,
+        { stockid }
+      );
+      // Name search and Stock Adjusted (Vector) both land here with only a
+      // stockid in hand — look up the name too so the same VAT default
+      // lookupReturnsDefaultVat() gives the barcode-scan path can apply here.
+      const nameResult = await conn.execute(`SELECT NAME FROM VESTOCK WHERE STOCKID = :stockid`, { stockid });
+      const nameRows = lower(nameResult.rows);
+      const defaultVat = await lookupReturnsDefaultVat(conn, nameRows.length ? nameRows[0].name : null);
+      return { suppliers: lower(result.rows), default_vat: defaultVat };
+    });
+    res.json(out);
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
@@ -7818,11 +7854,17 @@ app.get('/api/returns/stock-suppliers/:stockid', async (req, res) => {
 //      the item into it in the same call — the scanner screen never has to
 //      juggle a separate "create list" step. ----
 app.post('/api/returns/scan-add', async (req, res) => {
-  const { suppid, supplier_name, stockid, item_name, barcode, cost_price, is_vat, quantity, return_reason, created_by, stockadjustid } = req.body || {};
+  const { suppid, supplier_name, stockid, item_name, barcode, cost_price, is_vat, quantity, return_reason, created_by, stockadjustid, destination } = req.body || {};
   // Set when the item is being added from Returns > Stock Adjusted (Vector):
   // that write-off is then marked dismissed in the same transaction as the
   // return item insert, so it can't be left behind on the list or added twice.
   const adjId = Number(stockadjustid) > 0 ? Number(stockadjustid) : null;
+  // Optional: send it straight to Charity/Bin instead of the supplier's
+  // pending list, chosen up front in the same modal as qty/reason (rather
+  // than the older two-step add-then-move). Still lands in RETURNS_ITEMS
+  // under the usual supplier list — DESTINATION is just set immediately —
+  // so it behaves exactly like moveReturnsItem() below, just in one step.
+  const dest = (destination === 'CHARITY' || destination === 'BIN') ? destination : null;
   if (!supplier_name || !item_name) {
     return res.status(400).json({ error: 'supplier_name and item_name are required' });
   }
@@ -7858,8 +7900,8 @@ app.post('/api/returns/scan-add', async (req, res) => {
         returnId = created.outBinds.out_id[0];
       }
       const itemResult = await conn.execute(
-        `INSERT INTO RETURNS_ITEMS (RETURN_ID, STOCKID, ITEM_NAME, BARCODE, COST_PRICE, IS_VAT, QUANTITY, RETURN_REASON)
-         VALUES (:return_id, :stockid, :item_name, :barcode, :cost_price, :is_vat, :quantity, :return_reason)
+        `INSERT INTO RETURNS_ITEMS (RETURN_ID, STOCKID, ITEM_NAME, BARCODE, COST_PRICE, IS_VAT, QUANTITY, RETURN_REASON, DESTINATION, MOVED_AT)
+         VALUES (:return_id, :stockid, :item_name, :barcode, :cost_price, :is_vat, :quantity, :return_reason, :destination, :moved_at)
          RETURNING ITEM_ID INTO :out_id`,
         {
           return_id: returnId,
@@ -7870,6 +7912,8 @@ app.post('/api/returns/scan-add', async (req, res) => {
           is_vat: { val: is_vat ? 1 : 0, type: oracledb.NUMBER },
           quantity: { val: Number(quantity) > 0 ? Number(quantity) : 1, type: oracledb.NUMBER },
           return_reason: { val: return_reason ? String(return_reason).slice(0, 200) : null, type: oracledb.STRING },
+          destination: { val: dest, type: oracledb.STRING },
+          moved_at: { val: dest ? new Date() : null, type: oracledb.DATE },
           out_id: { dir: oracledb.BIND_OUT, type: oracledb.NUMBER }
         },
         { autoCommit: !adjId }   // with a write-off attached, commit only after it is dismissed below
@@ -8308,7 +8352,15 @@ async function ensureReturnsTables() {
     `ALTER TABLE RETURNS_ITEMS ADD (RETURN_REASON VARCHAR2(200))`,
     // VAT support — see the RETURNS_ITEMS comment near the top of this
     // section for what IS_VAT means and how it's used.
-    `ALTER TABLE RETURNS_ITEMS ADD (IS_VAT NUMBER(1) DEFAULT 0)`
+    `ALTER TABLE RETURNS_ITEMS ADD (IS_VAT NUMBER(1) DEFAULT 0)`,
+    // Bin/Charity support — DESTINATION/MOVED_AT are read and written all
+    // over the RETURNS > STOCK ADJUSTED / ANALYTICS code below (moveReturnsItem
+    // on the client, the analytics bucket/top-items/trend queries, the Charity
+    // List / Bin List screens) but the columns were never added here, so every
+    // query touching them failed with ORA-00904 ("invalid identifier") —
+    // that's what "Could not load analytics" was. Adding them now.
+    `ALTER TABLE RETURNS_ITEMS ADD (DESTINATION VARCHAR2(20))`,
+    `ALTER TABLE RETURNS_ITEMS ADD (MOVED_AT TIMESTAMP)`
   ];
   await withConnection(async conn => {
     for (const sql of statements) {
