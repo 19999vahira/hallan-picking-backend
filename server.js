@@ -122,7 +122,7 @@ const jsonParserWebhook = express.json({
   limit: '1mb',
   verify: (req, res, buf) => { req.rawBody = buf; }
 });
-const LARGE_BODY_PATHS = new Set(['/api/whatsapp/send', '/api/whatsapp/flyer-images', '/api/invoices/ocr-extract']);
+const LARGE_BODY_PATHS = new Set(['/api/whatsapp/send', '/api/whatsapp/flyer-images', '/api/invoices/ocr-extract', '/api/staff/rota-state']);
 app.use((req, res, next) => {
   // Strip a trailing slash before matching — the frontend calls this same
   // endpoint both with and without one (e.g. 'invoices/ocr-extract' vs
