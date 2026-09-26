@@ -7524,6 +7524,50 @@ app.post('/api/whatsapp/autoreply-text', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
+// ---- Forward-to number: nobody carries a phone with the API number's
+// WhatsApp app installed, so genuine incoming messages are also pushed out
+// as a notification to a real, actively-carried WhatsApp number, so a
+// person actually sees them arrive in their own WhatsApp app instead of
+// relying on someone remembering to open the portal's Replies tab. The
+// number itself is stored in APP_SETTINGS (key WHATSAPP_FORWARD_PHONE) so
+// it can be changed from the portal without a redeploy, same pattern as
+// the auto-reply text above. Falls back to the WHATSAPP_FORWARD_PHONE env
+// var, then to the number Vahi asked for, if nobody has set it via the UI.
+const DEFAULT_WHATSAPP_FORWARD_PHONE = '447398511060';
+
+async function getWhatsappForwardPhone(conn) {
+  const stored = await getStoredSetting(conn, 'WHATSAPP_FORWARD_PHONE');
+  const raw = stored || process.env.WHATSAPP_FORWARD_PHONE || DEFAULT_WHATSAPP_FORWARD_PHONE || '';
+  return raw.replace(/[^\d]/g, '');
+}
+
+app.get('/api/whatsapp/forward-phone', async (req, res) => {
+  try {
+    const phone = await withConnection(conn => getWhatsappForwardPhone(conn));
+    res.json({ phone });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/whatsapp/forward-phone', async (req, res) => {
+  const phone = ((req.body && req.body.phone) || '').replace(/[^\d]/g, '');
+  if (!phone) return res.status(400).json({ error: 'phone is required' });
+  if (phone.length < 8 || phone.length > 15) {
+    return res.status(400).json({ error: 'That doesn\'t look like a valid number — digits only, with country code, e.g. 447398511060' });
+  }
+  try {
+    await withConnection(conn => conn.execute(
+      `MERGE INTO APP_SETTINGS s
+       USING (SELECT 'WHATSAPP_FORWARD_PHONE' AS k, :phone AS v FROM dual) d
+       ON (s.SETTING_KEY = d.k)
+       WHEN MATCHED THEN UPDATE SET s.SETTING_VALUE = d.v
+       WHEN NOT MATCHED THEN INSERT (SETTING_KEY, SETTING_VALUE) VALUES (d.k, d.v)`,
+      { phone },
+      { autoCommit: true }
+    ));
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
 // Pulls a human-readable line out of whatever shape a given WhatsApp message
 // type happens to use — most customer replies are plain 'text', but button
 // taps and list-menu replies (from any template that has them) use their own
@@ -7555,6 +7599,107 @@ async function saveInboundMessage(phone, msg, channel) {
     ));
   } catch (e) {
     console.error('Failed to save inbound WhatsApp message from', phone, ':', e.message);
+  }
+}
+
+// Looks up a saved display name for a phone number from WHATSAPP_CONTACTS,
+// if it happens to be in there (same lookup the Replies tab itself uses).
+async function lookupContactName(phone) {
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT MIN(NAME) AS NAME FROM WHATSAPP_CONTACTS WHERE PHONE = :phone`,
+      { phone }
+    ));
+    const rows = lower(result.rows);
+    return (rows.length && rows[0].name) || null;
+  } catch (e) {
+    console.error('lookupContactName failed for', phone, ':', e.message);
+    return null;
+  }
+}
+
+// Forwards one genuine incoming message on the (unmonitored) API number to
+// a real WhatsApp number that IS carried/monitored, so it shows up in that
+// person's own WhatsApp app in real time rather than only in the portal's
+// Replies tab. Best-effort, same as saveInboundMessage above — a forwarding
+// hiccup must never throw back into the webhook handler.
+//
+// This is a business-initiated message to a number that may not have
+// messaged this WhatsApp Business Account recently, so the normal 24-hour
+// free-form messaging window is often closed for it. This tries a plain
+// free-text send first (works for free whenever that window happens to be
+// open) and falls back to an approved message TEMPLATE if one is
+// configured — WhatsApp requires a template for any business-initiated
+// message sent outside that window, no way around it. To make delivery
+// reliable rather than "only when the window happens to be open":
+//   1. In Meta Business Manager > WhatsApp Manager > Message Templates,
+//      create a UTILITY-category template (Utility, not Marketing — those
+//      get much faster review and no extra throttling), e.g. named
+//      "inbox_forward" with a body such as:
+//        New message from {{1}} ({{2}}) at {{3}}:
+//        {{4}}
+//      and wait for Meta's approval (usually minutes to a few hours).
+//   2. Set these as env vars on the server:
+//        WHATSAPP_FORWARD_TEMPLATE          — the approved template's name
+//        WHATSAPP_FORWARD_TEMPLATE_LANGUAGE — the language it was submitted
+//                                              under (defaults to
+//                                              WHATSAPP_TEMPLATE_LANGUAGE,
+//                                              then 'en_GB')
+// Until that template exists, forwarding will only get through on messages
+// where the destination number has messaged this WhatsApp Business Account
+// itself within the last 24 hours — otherwise it's logged (Render logs)
+// and silently skipped, exactly like any other best-effort side effect
+// here.
+async function forwardInboundMessage(from, msg, waProfileName) {
+  try {
+    const forwardTo = await withConnection(conn => getWhatsappForwardPhone(conn));
+    if (!forwardTo || forwardTo === from) return;
+
+    const savedName = await lookupContactName(from);
+    const name = savedName || waProfileName || 'Unknown';
+    const body = extractInboundBody(msg);
+    const time = new Date().toLocaleString('en-GB', { timeZone: 'Europe/London', dateStyle: 'short', timeStyle: 'short' });
+    const text = `New message from ${name} (${from}) at ${time}:\n${body}`;
+
+    try {
+      await whatsappApi('/messages', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ messaging_product: 'whatsapp', to: forwardTo, type: 'text', text: { body: text } })
+      }, 'api');
+      return;
+    } catch (freeTextError) {
+      const templateName = process.env.WHATSAPP_FORWARD_TEMPLATE;
+      if (!templateName) {
+        console.error('Forward to', forwardTo, 'failed (no open 24h window) and WHATSAPP_FORWARD_TEMPLATE isn\'t set, so there\'s no fallback:', freeTextError.message);
+        return;
+      }
+      const languageCode = process.env.WHATSAPP_FORWARD_TEMPLATE_LANGUAGE || process.env.WHATSAPP_TEMPLATE_LANGUAGE || 'en_GB';
+      await whatsappApi('/messages', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          messaging_product: 'whatsapp',
+          to: forwardTo,
+          type: 'template',
+          template: {
+            name: templateName,
+            language: { code: languageCode },
+            components: [{
+              type: 'body',
+              parameters: [
+                { type: 'text', text: name },
+                { type: 'text', text: from },
+                { type: 'text', text: time },
+                { type: 'text', text: body }
+              ]
+            }]
+          }
+        })
+      }, 'api');
+    }
+  } catch (e) {
+    console.error('forwardInboundMessage failed for', from, ':', e.message);
   }
 }
 
@@ -7597,6 +7742,10 @@ app.post('/api/whatsapp/webhook', requireWhatsappSignature, (req, res) => {
     // both the API-only number and the coexistence number at once.
     const incomingPhoneNumberId = value && value.metadata && value.metadata.phone_number_id;
     const channel = whatsappChannelForPhoneNumberId(incomingPhoneNumberId) || 'api';
+    // Meta includes the sender's own WhatsApp display name alongside the
+    // messages array (matched by wa_id), which is nicer to forward on than
+    // a bare phone number when there's no saved contact for it.
+    const contacts = (value && value.contacts) || [];
     // `messages` is only present on genuine incoming customer messages —
     // delivery/read status updates and template approval events use a
     // different payload shape (`statuses`, not `messages`), so this
@@ -7606,12 +7755,17 @@ app.post('/api/whatsapp/webhook', requireWhatsappSignature, (req, res) => {
       if (!from) continue;
       saveInboundMessage(from, msg, channel).catch(e => console.error('saveInboundMessage error:', e.message));
 
-      // Auto-reply only on the API-only number. The coexistence number is
-      // actively used by a person in the WhatsApp Business app, so it's
-      // genuinely monitored — sending the "not monitored" bounce-back there
-      // would be wrong. Messages to the coexistence number are still saved
-      // above so they show up in the portal's Replies tab.
+      // Auto-reply, and forwarding to a real monitored number, only on the
+      // API-only number. The coexistence number is actively used by a
+      // person in the WhatsApp Business app, so it's genuinely monitored —
+      // sending the "not monitored" bounce-back (or a forward notification)
+      // there would be pointless. Messages to the coexistence number are
+      // still saved above so they show up in the portal's Replies tab.
       if (channel === 'api') {
+        const contactEntry = contacts.find(c => c.wa_id === from);
+        const waProfileName = contactEntry && contactEntry.profile && contactEntry.profile.name;
+        forwardInboundMessage(from, msg, waProfileName).catch(e => console.error('forwardInboundMessage error:', e.message));
+
         withConnection(conn => getWhatsappAutoreplyText(conn))
           .catch(e => { console.error('Failed to load autoreply text, using default:', e.message); return DEFAULT_WHATSAPP_AUTOREPLY_TEXT; })
           .then(autoreplyText => whatsappApi('/messages', {
