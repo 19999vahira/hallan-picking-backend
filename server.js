@@ -8214,11 +8214,16 @@ app.get('/api/returns/stock-suppliers/:stockid', async (req, res) => {
 //      the item into it in the same call — the scanner screen never has to
 //      juggle a separate "create list" step. ----
 app.post('/api/returns/scan-add', async (req, res) => {
-  const { suppid, supplier_name, stockid, item_name, barcode, cost_price, is_vat, quantity, return_reason, created_by, stockadjustid, destination } = req.body || {};
+  const { suppid, supplier_name, stockid, item_name, barcode, cost_price, is_vat, quantity, return_reason, created_by, stockadjustid, damage_id, destination } = req.body || {};
   // Set when the item is being added from Returns > Stock Adjusted (Vector):
   // that write-off is then marked dismissed in the same transaction as the
   // return item insert, so it can't be left behind on the list or added twice.
   const adjId = Number(stockadjustid) > 0 ? Number(stockadjustid) : null;
+  // Set when the item is being added from Returns > Warehouse Damages: that
+  // WAREHOUSE_DAMAGE_LOGS row (and its photos, via ON DELETE CASCADE) is
+  // deleted in the same transaction as the return item insert, so it can't
+  // be left behind on the Damaged List or added twice.
+  const damageId = Number(damage_id) > 0 ? Number(damage_id) : null;
   // Optional: send it straight to Charity/Bin instead of the supplier's
   // pending list, chosen up front in the same modal as qty/reason (rather
   // than the older two-step add-then-move). Still lands in RETURNS_ITEMS
@@ -8276,7 +8281,7 @@ app.post('/api/returns/scan-add', async (req, res) => {
           moved_at: { val: dest ? new Date() : null, type: oracledb.DATE },
           out_id: { dir: oracledb.BIND_OUT, type: oracledb.NUMBER }
         },
-        { autoCommit: !adjId }   // with a write-off attached, commit only after it is dismissed below
+        { autoCommit: !(adjId || damageId) }   // with a write-off/damage entry attached, commit only after it is cleared below
       );
       const newItemId = itemResult.outBinds.out_id[0];
       if (adjId) {
@@ -8287,6 +8292,26 @@ app.post('/api/returns/scan-add', async (req, res) => {
              WHERE STOCKADJUSTID = :adj_id AND DISMISSED = 'N'`,
             { item_id: newItemId, adj_id: adjId },
             { autoCommit: true }   // commits the item insert above and this update together
+          );
+        } catch (e) {
+          await conn.rollback();
+          throw e;
+        }
+      }
+      if (damageId) {
+        try {
+          // Hard delete, unlike the soft-dismiss used for STOCK_ADJUSTMENTS —
+          // this table isn't fed by an external sync that needs to be told
+          // "already seen", so nothing is lost by removing the row outright.
+          // ON DELETE CASCADE on WAREHOUSE_DAMAGE_IMAGES takes its photos
+          // with it — safe because the client already fetched this entry's
+          // photos into memory before confirming, and uploads them onto the
+          // new return item (POST /api/returns/items/:id/images) in a
+          // follow-up call right after this response comes back.
+          await conn.execute(
+            `DELETE FROM WAREHOUSE_DAMAGE_LOGS WHERE DAMAGE_ID = :damage_id`,
+            { damage_id: damageId },
+            { autoCommit: true }   // commits the item insert above and this delete together
           );
         } catch (e) {
           await conn.rollback();
@@ -8769,6 +8794,211 @@ app.post('/api/returns/stock-adjustments/:id/dismiss', async (req, res) => {
 });
 
 /* ---------------------------------------------------------
+   WAREHOUSE LIST > DAMAGE LOGS
+
+   Staff-logged damage found in the warehouse — separate from
+   STOCK_ADJUSTMENTS above (that's write-offs synced from Vector). A
+   barcode/name-search lookup creates an entry with quantity, reason and
+   photos; entries sit on the Damaged List until edited/deleted there, or
+   picked up from Returns > Warehouse Damages, which turns one into a
+   supplier return (or Charity/Bin) and deletes the entry (and its photos,
+   via ON DELETE CASCADE) in the same transaction — see damageId handling
+   inside /api/returns/scan-add above.
+   --------------------------------------------------------- */
+
+// ---- Scan a barcode for a Damage Log entry — just the product, no supplier
+//      list needed (unlike /api/returns/scan-lookup) since this doesn't pick
+//      a supplier until it's later turned into a return from Warehouse
+//      Damages). ----
+app.get('/api/warehouse/damage-scan-lookup/:code', async (req, res) => {
+  const code = (req.params.code || '').trim();
+  if (!code) return res.json({ item: null });
+  try {
+    const item = await withConnection(async conn => {
+      const result = await conn.execute(
+        `SELECT s.STOCKID, s.NAME, b.BARCODE
+         FROM VEBARCODES b JOIN VESTOCK s ON s.STOCKID = b.STOCKID
+         WHERE b.BARCODE = :code`,
+        { code }
+      );
+      const rows = lower(result.rows);
+      return rows.length ? rows[0] : null;
+    });
+    res.json({ item });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Every damage log entry, newest first, with a photo count for the
+//      Damaged List's "Photos" column. Used both by the Warehouse List side
+//      (Damaged List / hub count) and by Returns > Warehouse Damages, which
+//      reads the exact same rows. ----
+app.get('/api/warehouse/damage-logs', async (req, res) => {
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT d.DAMAGE_ID, d.STOCKID, d.ITEM_NAME, d.BARCODE, d.QUANTITY, d.REASON, d.CREATED_BY,
+              TO_CHAR(d.CREATED_AT, 'DD Mon YYYY HH24:MI') AS CREATED_AT_TXT,
+              (SELECT COUNT(*) FROM WAREHOUSE_DAMAGE_IMAGES wi WHERE wi.DAMAGE_ID = d.DAMAGE_ID) AS IMAGE_COUNT
+       FROM WAREHOUSE_DAMAGE_LOGS d
+       ORDER BY d.CREATED_AT DESC
+       FETCH FIRST 1000 ROWS ONLY`
+    ));
+    res.json({ items: lower(result.rows) });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Returns > Warehouse Damages reads through this alias so its client
+//      code lives alongside the rest of Returns (same reasoning as the
+//      /api/returns/ prefix on /api/returns/stock-adjustments above) — same
+//      underlying table and shape as /api/warehouse/damage-logs. ----
+app.get('/api/returns/warehouse-damages', async (req, res) => {
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT d.DAMAGE_ID, d.STOCKID, d.ITEM_NAME, d.BARCODE, d.QUANTITY, d.REASON,
+              TO_CHAR(d.CREATED_AT, 'DD Mon YYYY HH24:MI') AS CREATED_AT_TXT,
+              (SELECT COUNT(*) FROM WAREHOUSE_DAMAGE_IMAGES wi WHERE wi.DAMAGE_ID = d.DAMAGE_ID) AS IMAGE_COUNT
+       FROM WAREHOUSE_DAMAGE_LOGS d
+       ORDER BY d.CREATED_AT DESC
+       FETCH FIRST 500 ROWS ONLY`
+    ));
+    res.json({ items: lower(result.rows) });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Create a damage log entry — scanned or name-searched product plus
+//      quantity and reason. Photos (if any) are uploaded separately right
+//      after, via the images endpoint below, once this returns damage_id. ----
+app.post('/api/warehouse/damage-logs', async (req, res) => {
+  const { stockid, item_name, barcode, quantity, reason, created_by } = req.body || {};
+  if (!item_name) return res.status(400).json({ error: 'item_name is required' });
+  try {
+    const damageId = await withConnection(async conn => {
+      const result = await conn.execute(
+        `INSERT INTO WAREHOUSE_DAMAGE_LOGS (STOCKID, ITEM_NAME, BARCODE, QUANTITY, REASON, CREATED_BY)
+         VALUES (:stockid, :item_name, :barcode, :quantity, :reason, :created_by)
+         RETURNING DAMAGE_ID INTO :out_id`,
+        {
+          stockid: { val: stockid === undefined || stockid === null ? null : Number(stockid), type: oracledb.NUMBER },
+          item_name: String(item_name).slice(0, 300),
+          barcode: { val: barcode ? String(barcode).slice(0, 100) : null, type: oracledb.STRING },
+          quantity: { val: Number(quantity) > 0 ? Number(quantity) : 1, type: oracledb.NUMBER },
+          reason: { val: reason ? String(reason).slice(0, 200) : null, type: oracledb.STRING },
+          created_by: { val: created_by || null, type: oracledb.STRING },
+          out_id: { dir: oracledb.BIND_OUT, type: oracledb.NUMBER }
+        },
+        { autoCommit: true }
+      );
+      return result.outBinds.out_id[0];
+    });
+    res.json({ damage_id: damageId });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Edit quantity/reason from the Damaged List ----
+app.put('/api/warehouse/damage-logs/:id', async (req, res) => {
+  const { quantity, reason } = req.body || {};
+  try {
+    await withConnection(conn => conn.execute(
+      `UPDATE WAREHOUSE_DAMAGE_LOGS SET QUANTITY = :quantity, REASON = :reason WHERE DAMAGE_ID = :id`,
+      {
+        quantity: { val: Number(quantity) > 0 ? Number(quantity) : 1, type: oracledb.NUMBER },
+        reason: { val: reason ? String(reason).slice(0, 200) : null, type: oracledb.STRING },
+        id: req.params.id
+      },
+      { autoCommit: true }
+    ));
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Delete a damage log entry outright — from the ✕ on the Damaged List,
+//      the ✕ on Returns > Warehouse Damages, or (with ON DELETE CASCADE
+//      taking its images) as part of turning it into a return — see
+//      damageId handling inside /api/returns/scan-add above. ----
+app.delete('/api/warehouse/damage-logs/:id', async (req, res) => {
+  try {
+    await withConnection(conn => conn.execute(
+      `DELETE FROM WAREHOUSE_DAMAGE_LOGS WHERE DAMAGE_ID = :id`, { id: req.params.id }, { autoCommit: true }
+    ));
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Photos on a damage log entry — same data-URL-in-a-CLOB pattern, and
+//      the same client-side downscale/compress before upload, as
+//      RETURNS_ITEM_IMAGES above. ----
+app.get('/api/warehouse/damage-logs/:id/images', async (req, res) => {
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT IMAGE_ID, FILENAME, IMAGE_DATA, CREATED_AT FROM WAREHOUSE_DAMAGE_IMAGES WHERE DAMAGE_ID = :id ORDER BY CREATED_AT`,
+      { id: req.params.id }
+    ));
+    const rows = lower(result.rows);
+    const images = await Promise.all(rows.map(async r => ({
+      image_id: r.image_id,
+      filename: r.filename,
+      created_at: r.created_at,
+      data: await clobToString(r.image_data)
+    })));
+    res.json({ images });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/warehouse/damage-logs/:id/images', async (req, res) => {
+  const damageId = Number(req.params.id);
+  const images = Array.isArray(req.body && req.body.images) ? req.body.images : [];
+  if (!damageId) return res.status(400).json({ error: 'invalid damage log id' });
+  if (!images.length) return res.status(400).json({ error: 'No photos supplied' });
+  if (images.length > RETURNS_IMAGE_MAX_PER_UPLOAD) {
+    return res.status(400).json({ error: 'Up to ' + RETURNS_IMAGE_MAX_PER_UPLOAD + ' photos at a time' });
+  }
+  try {
+    const created = await withConnection(async conn => {
+      const check = await conn.execute(`SELECT 1 FROM WAREHOUSE_DAMAGE_LOGS WHERE DAMAGE_ID = :id`, { id: damageId });
+      if (!check.rows.length) throw Object.assign(new Error('Damage log entry not found'), { status: 404 });
+      const out = [];
+      for (const img of images) {
+        const dataUrl = img && img.data;
+        if (typeof dataUrl !== 'string' || !RETURNS_IMAGE_DATA_URL_RE.test(dataUrl)) {
+          throw Object.assign(new Error('One of the photos was not a valid image'), { status: 400 });
+        }
+        const approxBytes = Math.ceil((dataUrl.length - dataUrl.indexOf(',') - 1) * 3 / 4);
+        if (approxBytes > RETURNS_IMAGE_MAX_BYTES) {
+          throw Object.assign(new Error('One of the photos is too large'), { status: 400 });
+        }
+        const filename = img.filename ? String(img.filename).slice(0, 300) : null;
+        const result = await conn.execute(
+          `INSERT INTO WAREHOUSE_DAMAGE_IMAGES (DAMAGE_ID, IMAGE_DATA, FILENAME)
+           VALUES (:damage_id, :image_data, :filename)
+           RETURNING IMAGE_ID INTO :out_id`,
+          {
+            damage_id: damageId,
+            image_data: { val: dataUrl, type: oracledb.CLOB },
+            filename,
+            out_id: { dir: oracledb.BIND_OUT, type: oracledb.NUMBER }
+          },
+          { autoCommit: true }
+        );
+        out.push({ image_id: result.outBinds.out_id[0], filename });
+      }
+      return out;
+    });
+    res.json({ images: created });
+  } catch (e) {
+    console.error(e);
+    res.status(e.status || 500).json({ error: e.message });
+  }
+});
+
+app.delete('/api/warehouse/damage-images/:imageId', async (req, res) => {
+  try {
+    await withConnection(conn => conn.execute(
+      `DELETE FROM WAREHOUSE_DAMAGE_IMAGES WHERE IMAGE_ID = :id`, { id: req.params.imageId }, { autoCommit: true }
+    ));
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+/* ---------------------------------------------------------
    STARTUP
    --------------------------------------------------------- */
 
@@ -8885,6 +9115,48 @@ async function ensureStockAdjustmentsTable() {
   });
 }
 
+// Creates the Warehouse List > Damage Logs tables if they're not there yet.
+// Same pattern as ensureReturnsTables: ORA-00955 ("name is already used")
+// just means an earlier boot already made it.
+async function ensureWarehouseDamageTables() {
+  const statements = [
+    `CREATE TABLE WAREHOUSE_DAMAGE_LOGS (
+       DAMAGE_ID   NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+       STOCKID     NUMBER,
+       ITEM_NAME   VARCHAR2(300) NOT NULL,
+       BARCODE     VARCHAR2(100),
+       QUANTITY    NUMBER DEFAULT 1,
+       REASON      VARCHAR2(200),
+       CREATED_BY  VARCHAR2(200),
+       CREATED_AT  TIMESTAMP DEFAULT SYSTIMESTAMP
+     )`,
+    `CREATE INDEX WAREHOUSE_DAMAGE_LOGS_AT_IX ON WAREHOUSE_DAMAGE_LOGS (CREATED_AT)`,
+    // Evidence photos for a damage log entry — same data-URL-in-a-CLOB
+    // pattern as RETURNS_ITEM_IMAGES. ON DELETE CASCADE means turning an
+    // entry into a return (or just deleting it from the Damaged List) never
+    // leaves orphaned photo rows behind.
+    `CREATE TABLE WAREHOUSE_DAMAGE_IMAGES (
+       IMAGE_ID    NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+       DAMAGE_ID   NUMBER NOT NULL REFERENCES WAREHOUSE_DAMAGE_LOGS(DAMAGE_ID) ON DELETE CASCADE,
+       IMAGE_DATA  CLOB NOT NULL,
+       FILENAME    VARCHAR2(300),
+       CREATED_AT  TIMESTAMP DEFAULT SYSTIMESTAMP
+     )`,
+    `CREATE INDEX WAREHOUSE_DAMAGE_IMAGES_DMG_IX ON WAREHOUSE_DAMAGE_IMAGES (DAMAGE_ID)`
+  ];
+  await withConnection(async conn => {
+    for (const sql of statements) {
+      try {
+        await conn.execute(sql, {}, { autoCommit: true });
+        console.log('[warehouse-damage] applied:', sql.trim().split(/\s+/).slice(0, 3).join(' '));
+      } catch (e) {
+        // 955 = object already exists (table/index made on an earlier boot)
+        if (e.errorNum !== 955) console.error('[warehouse-damage] schema error:', e.message);
+      }
+    }
+  });
+}
+
 // Adds the CHANNEL column to WHATSAPP_INBOUND (which number — 'api' or
 // 'coex' — a reply came in on) if it isn't there yet. Runs on every boot,
 // same pattern as ensureReturnsTables above: ORA-01430 ("column already
@@ -8911,6 +9183,7 @@ initPool()
   .then(async () => {
     await ensureReturnsTables();
     await ensureStockAdjustmentsTable();
+    await ensureWarehouseDamageTables();
     await ensureWhatsappInboundChannelColumn();
     await ensureWholesaleWhatsappScheduleTable();
     await ensureWholesaleFlyerWebpageScheduleTable();
