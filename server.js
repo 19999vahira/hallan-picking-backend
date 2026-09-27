@@ -1,11 +1,5 @@
 const express = require('express');
 const cors = require('cors');
-// compression is an optional dependency, wrapped in try/catch on purpose: if
-// it's not in package.json yet (or Render's install step failed to pick it
-// up), the whole server would otherwise refuse to start over one missing
-// package for a "nice to have" speed optimization. This falls back to no
-// compression instead of crashing — see the console.warn below for what to
-// do to actually get the speed benefit.
 let compression;
 try {
   compression = require('compression');
@@ -13,9 +7,6 @@ try {
   console.warn('compression package not installed — responses will not be gzipped. Run: npm install compression');
   compression = null;
 }
-// Email is sent via Brevo's HTTPS API (see sendMail() below) rather than
-// nodemailer/SMTP, so nodemailer is no longer a dependency — removed from
-// package.json too. Node 18+'s built-in fetch() is all that's needed.
 const oracledb = require('oracledb');
 const fs = require('fs');
 const path = require('path');
@@ -24,14 +15,7 @@ const AdmZip = require('adm-zip');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 
-// Used to build full public URLs (e.g. the PDF library's shareable links)
-// that need to work when fetched by something outside the browser — Meta's
-// servers loading a WhatsApp button link, for instance — which can't
-// resolve a relative path the way a browser tab on the portal can.
-// Render sets RENDER_EXTERNAL_URL automatically to this service's own
-// https://xxx.onrender.com address, so this needs no manual setup in the
-// normal case; WHATSAPP_PUBLIC_BASE_URL is only there as a manual override
-// (e.g. if this ever sits behind a custom domain instead of *.onrender.com).
+
 const PORTAL_PUBLIC_BASE_URL = (process.env.WHATSAPP_PUBLIC_BASE_URL || process.env.RENDER_EXTERNAL_URL || 'https://hallan-picking-backend.onrender.com').replace(/\/$/, '');
 
 // ---- Restaurant order XML export (pull-based) ----
@@ -8836,6 +8820,7 @@ app.get('/api/warehouse/damage-logs', async (req, res) => {
   try {
     const result = await withConnection(conn => conn.execute(
       `SELECT d.DAMAGE_ID, d.STOCKID, d.ITEM_NAME, d.BARCODE, d.QUANTITY, d.REASON, d.CREATED_BY,
+              d.REDUCED_PRICE, d.CURRENT_PRICE,
               TO_CHAR(d.CREATED_AT, 'DD Mon YYYY HH24:MI') AS CREATED_AT_TXT,
               (SELECT COUNT(*) FROM WAREHOUSE_DAMAGE_IMAGES wi WHERE wi.DAMAGE_ID = d.DAMAGE_ID) AS IMAGE_COUNT
        FROM WAREHOUSE_DAMAGE_LOGS d
@@ -8849,11 +8834,16 @@ app.get('/api/warehouse/damage-logs', async (req, res) => {
 // ---- Returns > Warehouse Damages reads through this alias so its client
 //      code lives alongside the rest of Returns (same reasoning as the
 //      /api/returns/ prefix on /api/returns/stock-adjustments above) — same
-//      underlying table and shape as /api/warehouse/damage-logs. ----
+//      underlying table and shape as /api/warehouse/damage-logs.
+//      REDUCED_PRICE/CURRENT_PRICE: set via PUT .../reduced-price below when
+//      staff choose "Reduced Price" instead of "Return to Supplier" — the
+//      entry stays in this same list, just with the price it was marked
+//      down to (and what it was reduced from) shown alongside it. ----
 app.get('/api/returns/warehouse-damages', async (req, res) => {
   try {
     const result = await withConnection(conn => conn.execute(
       `SELECT d.DAMAGE_ID, d.STOCKID, d.ITEM_NAME, d.BARCODE, d.QUANTITY, d.REASON,
+              d.REDUCED_PRICE, d.CURRENT_PRICE,
               TO_CHAR(d.CREATED_AT, 'DD Mon YYYY HH24:MI') AS CREATED_AT_TXT,
               (SELECT COUNT(*) FROM WAREHOUSE_DAMAGE_IMAGES wi WHERE wi.DAMAGE_ID = d.DAMAGE_ID) AS IMAGE_COUNT
        FROM WAREHOUSE_DAMAGE_LOGS d
@@ -8861,6 +8851,33 @@ app.get('/api/returns/warehouse-damages', async (req, res) => {
        FETCH FIRST 500 ROWS ONLY`
     ));
     res.json({ items: lower(result.rows) });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Set (or clear) the reduced price on a Warehouse Damages entry — the
+//      "Reduced Price" alternative to "Return to Supplier": rather than
+//      moving to a supplier's return list, the entry just stays here with
+//      REDUCED_PRICE/CURRENT_PRICE recorded so the list can show what it was
+//      marked down to. CURRENT_PRICE is a snapshot of the retail price at
+//      the moment it was reduced (client fetches it from
+//      /api/stock/:stockid/retail-price), not a live lookup, so the "was
+//      £X" note stays accurate even if the retail price changes later. ----
+app.put('/api/warehouse/damage-logs/:id/reduced-price', async (req, res) => {
+  const { reduced_price, current_price } = req.body || {};
+  if (reduced_price === undefined || reduced_price === null || reduced_price === '' || isNaN(Number(reduced_price))) {
+    return res.status(400).json({ error: 'reduced_price is required' });
+  }
+  try {
+    await withConnection(conn => conn.execute(
+      `UPDATE WAREHOUSE_DAMAGE_LOGS SET REDUCED_PRICE = :reduced_price, CURRENT_PRICE = :current_price WHERE DAMAGE_ID = :id`,
+      {
+        reduced_price: Number(reduced_price),
+        current_price: { val: (current_price === undefined || current_price === null || current_price === '') ? null : Number(current_price), type: oracledb.NUMBER },
+        id: req.params.id
+      },
+      { autoCommit: true }
+    ));
+    res.json({ ok: true });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
@@ -9157,6 +9174,26 @@ async function ensureWarehouseDamageTables() {
   });
 }
 
+// Adds REDUCED_PRICE / CURRENT_PRICE to WAREHOUSE_DAMAGE_LOGS — used by
+// Returns > Warehouse Damages' "Reduced Price" option (as an alternative to
+// "Return to Supplier"): the entry stays on the Warehouse Damages list
+// rather than being turned into a return, just carrying the price it was
+// marked down to (and the price it was reduced from, for display). Same
+// ORA-01430 ("column already exists") pattern as ensureWhatsappInboundChannelColumn.
+async function ensureWarehouseDamagePriceColumns() {
+  try {
+    await withConnection(conn => conn.execute(
+      `ALTER TABLE WAREHOUSE_DAMAGE_LOGS ADD (REDUCED_PRICE NUMBER, CURRENT_PRICE NUMBER)`,
+      {},
+      { autoCommit: true }
+    ));
+    console.log('[warehouse-damage] added REDUCED_PRICE/CURRENT_PRICE columns to WAREHOUSE_DAMAGE_LOGS');
+  } catch (e) {
+    // 1430 = column already exists (migration already applied on an earlier boot)
+    if (e.errorNum !== 1430) console.error('[warehouse-damage] price column migration error:', e.message);
+  }
+}
+
 // Adds the CHANNEL column to WHATSAPP_INBOUND (which number — 'api' or
 // 'coex' — a reply came in on) if it isn't there yet. Runs on every boot,
 // same pattern as ensureReturnsTables above: ORA-01430 ("column already
@@ -9184,6 +9221,7 @@ initPool()
     await ensureReturnsTables();
     await ensureStockAdjustmentsTable();
     await ensureWarehouseDamageTables();
+    await ensureWarehouseDamagePriceColumns();
     await ensureWhatsappInboundChannelColumn();
     await ensureWholesaleWhatsappScheduleTable();
     await ensureWholesaleFlyerWebpageScheduleTable();
