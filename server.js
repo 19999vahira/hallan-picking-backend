@@ -8210,7 +8210,7 @@ app.get('/api/returns/stock-suppliers/:stockid', async (req, res) => {
 //      the item into it in the same call — the scanner screen never has to
 //      juggle a separate "create list" step. ----
 app.post('/api/returns/scan-add', async (req, res) => {
-  const { suppid, supplier_name, stockid, item_name, barcode, cost_price, is_vat, quantity, return_reason, created_by, stockadjustid, damage_id, destination } = req.body || {};
+  const { suppid, supplier_name, stockid, item_name, barcode, cost_price, is_vat, quantity, return_reason, created_by, stockadjustid, damage_id, destination, location } = req.body || {};
   // Set when the item is being added from Returns > Stock Adjusted (Vector):
   // that write-off is then marked dismissed in the same transaction as the
   // return item insert, so it can't be left behind on the list or added twice.
@@ -8261,8 +8261,8 @@ app.post('/api/returns/scan-add', async (req, res) => {
         returnId = created.outBinds.out_id[0];
       }
       const itemResult = await conn.execute(
-        `INSERT INTO RETURNS_ITEMS (RETURN_ID, STOCKID, ITEM_NAME, BARCODE, COST_PRICE, IS_VAT, QUANTITY, RETURN_REASON, DESTINATION, MOVED_AT)
-         VALUES (:return_id, :stockid, :item_name, :barcode, :cost_price, :is_vat, :quantity, :return_reason, :destination, :moved_at)
+        `INSERT INTO RETURNS_ITEMS (RETURN_ID, STOCKID, ITEM_NAME, BARCODE, COST_PRICE, IS_VAT, QUANTITY, RETURN_REASON, DESTINATION, MOVED_AT, LOCATION)
+         VALUES (:return_id, :stockid, :item_name, :barcode, :cost_price, :is_vat, :quantity, :return_reason, :destination, :moved_at, :location)
          RETURNING ITEM_ID INTO :out_id`,
         {
           return_id: returnId,
@@ -8275,6 +8275,7 @@ app.post('/api/returns/scan-add', async (req, res) => {
           return_reason: { val: return_reason ? String(return_reason).slice(0, 200) : null, type: oracledb.STRING },
           destination: { val: dest, type: oracledb.STRING },
           moved_at: { val: dest ? new Date() : null, type: oracledb.DATE },
+          location: { val: location ? String(location).slice(0, 300) : null, type: oracledb.STRING },
           out_id: { dir: oracledb.BIND_OUT, type: oracledb.NUMBER }
         },
         { autoCommit: !(adjId || damageId) }   // with a write-off/damage entry attached, commit only after it is cleared below
@@ -8832,7 +8833,7 @@ app.get('/api/warehouse/damage-logs', async (req, res) => {
   try {
     const result = await withConnection(conn => conn.execute(
       `SELECT d.DAMAGE_ID, d.STOCKID, d.ITEM_NAME, d.BARCODE, d.QUANTITY, d.REASON, d.CREATED_BY,
-              d.REDUCED_PRICE, d.CURRENT_PRICE,
+              d.REDUCED_PRICE, d.CURRENT_PRICE, d.LOCATION,
               TO_CHAR(d.CREATED_AT, 'DD Mon YYYY HH24:MI') AS CREATED_AT_TXT,
               (SELECT COUNT(*) FROM WAREHOUSE_DAMAGE_IMAGES wi WHERE wi.DAMAGE_ID = d.DAMAGE_ID) AS IMAGE_COUNT
        FROM WAREHOUSE_DAMAGE_LOGS d
@@ -8855,7 +8856,7 @@ app.get('/api/returns/warehouse-damages', async (req, res) => {
   try {
     const result = await withConnection(conn => conn.execute(
       `SELECT d.DAMAGE_ID, d.STOCKID, d.ITEM_NAME, d.BARCODE, d.QUANTITY, d.REASON,
-              d.REDUCED_PRICE, d.CURRENT_PRICE,
+              d.REDUCED_PRICE, d.CURRENT_PRICE, d.LOCATION,
               TO_CHAR(d.CREATED_AT, 'DD Mon YYYY HH24:MI') AS CREATED_AT_TXT,
               (SELECT COUNT(*) FROM WAREHOUSE_DAMAGE_IMAGES wi WHERE wi.DAMAGE_ID = d.DAMAGE_ID) AS IMAGE_COUNT
        FROM WAREHOUSE_DAMAGE_LOGS d
@@ -8897,13 +8898,13 @@ app.put('/api/warehouse/damage-logs/:id/reduced-price', async (req, res) => {
 //      quantity and reason. Photos (if any) are uploaded separately right
 //      after, via the images endpoint below, once this returns damage_id. ----
 app.post('/api/warehouse/damage-logs', async (req, res) => {
-  const { stockid, item_name, barcode, quantity, reason, created_by } = req.body || {};
+  const { stockid, item_name, barcode, quantity, reason, created_by, location } = req.body || {};
   if (!item_name) return res.status(400).json({ error: 'item_name is required' });
   try {
     const damageId = await withConnection(async conn => {
       const result = await conn.execute(
-        `INSERT INTO WAREHOUSE_DAMAGE_LOGS (STOCKID, ITEM_NAME, BARCODE, QUANTITY, REASON, CREATED_BY)
-         VALUES (:stockid, :item_name, :barcode, :quantity, :reason, :created_by)
+        `INSERT INTO WAREHOUSE_DAMAGE_LOGS (STOCKID, ITEM_NAME, BARCODE, QUANTITY, REASON, CREATED_BY, LOCATION)
+         VALUES (:stockid, :item_name, :barcode, :quantity, :reason, :created_by, :location)
          RETURNING DAMAGE_ID INTO :out_id`,
         {
           stockid: { val: stockid === undefined || stockid === null ? null : Number(stockid), type: oracledb.NUMBER },
@@ -8912,6 +8913,7 @@ app.post('/api/warehouse/damage-logs', async (req, res) => {
           quantity: { val: Number(quantity) > 0 ? Number(quantity) : 1, type: oracledb.NUMBER },
           reason: { val: reason ? String(reason).slice(0, 200) : null, type: oracledb.STRING },
           created_by: { val: created_by || null, type: oracledb.STRING },
+          location: { val: location ? String(location).slice(0, 300) : null, type: oracledb.STRING },
           out_id: { dir: oracledb.BIND_OUT, type: oracledb.NUMBER }
         },
         { autoCommit: true }
@@ -8924,13 +8926,19 @@ app.post('/api/warehouse/damage-logs', async (req, res) => {
 
 // ---- Edit quantity/reason from the Damaged List ----
 app.put('/api/warehouse/damage-logs/:id', async (req, res) => {
-  const { quantity, reason } = req.body || {};
+  const { quantity, reason, location } = req.body || {};
+  const hasLocation = Object.prototype.hasOwnProperty.call(req.body || {}, 'location');
   try {
     await withConnection(conn => conn.execute(
-      `UPDATE WAREHOUSE_DAMAGE_LOGS SET QUANTITY = :quantity, REASON = :reason WHERE DAMAGE_ID = :id`,
+      `UPDATE WAREHOUSE_DAMAGE_LOGS
+       SET QUANTITY = :quantity, REASON = :reason,
+           LOCATION = CASE WHEN :has_location = 1 THEN :location ELSE LOCATION END
+       WHERE DAMAGE_ID = :id`,
       {
         quantity: { val: Number(quantity) > 0 ? Number(quantity) : 1, type: oracledb.NUMBER },
         reason: { val: reason ? String(reason).slice(0, 200) : null, type: oracledb.STRING },
+        has_location: { val: hasLocation ? 1 : 0, type: oracledb.NUMBER },
+        location: { val: location ? String(location).slice(0, 300) : null, type: oracledb.STRING },
         id: req.params.id
       },
       { autoCommit: true }
@@ -9206,6 +9214,24 @@ async function ensureWarehouseDamagePriceColumns() {
   }
 }
 
+// Adds LOCATION to WAREHOUSE_DAMAGE_LOGS — where the damaged stock is sitting,
+// entered (typed or scanned) right after the product is scanned. It carries
+// across onto the return item when a damage entry is added to a supplier
+// return. Same ORA-01430 ("column already exists") pattern as above.
+async function ensureWarehouseDamageLocationColumn() {
+  try {
+    await withConnection(conn => conn.execute(
+      `ALTER TABLE WAREHOUSE_DAMAGE_LOGS ADD (LOCATION VARCHAR2(300))`,
+      {},
+      { autoCommit: true }
+    ));
+    console.log('[warehouse-damage] added LOCATION column to WAREHOUSE_DAMAGE_LOGS');
+  } catch (e) {
+    // 1430 = column already exists (migration already applied on an earlier boot)
+    if (e.errorNum !== 1430) console.error('[warehouse-damage] location column migration error:', e.message);
+  }
+}
+
 // Adds the CHANNEL column to WHATSAPP_INBOUND (which number — 'api' or
 // 'coex' — a reply came in on) if it isn't there yet. Runs on every boot,
 // same pattern as ensureReturnsTables above: ORA-01430 ("column already
@@ -9234,6 +9260,7 @@ initPool()
     await ensureStockAdjustmentsTable();
     await ensureWarehouseDamageTables();
     await ensureWarehouseDamagePriceColumns();
+    await ensureWarehouseDamageLocationColumn();
     await ensureWhatsappInboundChannelColumn();
     await ensureWholesaleWhatsappScheduleTable();
     await ensureWholesaleFlyerWebpageScheduleTable();
