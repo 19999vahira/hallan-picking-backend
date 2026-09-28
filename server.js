@@ -5089,38 +5089,50 @@ app.post('/api/invoices/ocr-extract', async (req, res) => {
       }))
     ];
 
-    // FIX: the previous model name here — "gemini-3.6-flash" — does not exist
-    // in Google's lineup, so every single call failed (wrapped below as a 502
-    // with whatever status Google returned, typically 404/503). Use the
-    // current GA model; if Google retires this one too, swap the constant —
-    // see https://ai.google.dev/gemini-api/docs/models for the live list.
-    const GEMINI_MODEL = 'gemini-3.5-flash';
-    const GEMINI_URL = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${process.env.GEMINI_API_KEY}`;
+    // Model list is env-configurable so a retired/over-quota model can be
+    // swapped without a code change. Comma-separated, tried in order.
+    // e.g. GEMINI_MODELS=gemini-3.5-flash,gemini-3.5-flash-lite
+    // Free-tier quota is tracked PER MODEL, so falling through to a second
+    // model gives extra daily requests. Check
+    // https://ai.google.dev/gemini-api/docs/models for current model names.
+    const GEMINI_MODELS = (process.env.GEMINI_MODELS || 'gemini-3.5-flash')
+      .split(',').map(m => m.trim()).filter(Boolean);
     const geminiBody = JSON.stringify({
       contents: [{ role: 'user', parts }],
       generationConfig: { temperature: 0, responseMimeType: 'application/json' }
     });
 
-    // Gemini's free tier occasionally returns a transient 503 ("model
-    // overloaded") even when the model name and request are both fine — a
-    // couple of quick retries with backoff clears most of those without the
-    // user needing to notice or re-click Create & Extract. A genuinely wrong
-    // model name or bad request fails with a different status (e.g. 404) and
-    // is NOT retried, since retrying won't help.
-    let geminiRes, errText;
-    for (let attempt = 1; attempt <= 3; attempt++) {
-      geminiRes = await fetch(GEMINI_URL, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: geminiBody
-      });
-      if (geminiRes.ok) break;
-      errText = await geminiRes.text();
-      console.error(`Gemini API error (attempt ${attempt}/3):`, geminiRes.status, errText);
-      if (geminiRes.status !== 503 || attempt === 3) {
-        return res.status(502).json({ error: 'Gemini API request failed (' + geminiRes.status + ')' });
+    // 503 (model overloaded): retry the same model with short backoff.
+    // 429 (quota): a per-DAY quota will not clear by waiting 40s, so move on
+    // to the next model in the list instead of retrying. Anything else
+    // (400/404 etc.) will not be fixed by retrying, so fail straight away.
+    let geminiRes, quotaHit = false, lastStatus = 0;
+    modelLoop:
+    for (const model of GEMINI_MODELS) {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${process.env.GEMINI_API_KEY}`;
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        geminiRes = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: geminiBody
+        });
+        if (geminiRes.ok) break modelLoop;
+        const errText = await geminiRes.text();
+        lastStatus = geminiRes.status;
+        console.error(`Gemini API error (${model}, attempt ${attempt}/3):`, geminiRes.status, errText);
+        if (geminiRes.status === 429) { quotaHit = true; continue modelLoop; }
+        if (geminiRes.status !== 503 || attempt === 3) {
+          if (geminiRes.status === 503) continue modelLoop;
+          return res.status(502).json({ error: 'Gemini API request failed (' + geminiRes.status + ')' });
+        }
+        await new Promise(r => setTimeout(r, attempt * 3000)); // 3s, then 6s
       }
-      await new Promise(r => setTimeout(r, attempt * 1000)); // 1s, then 2s
+    }
+    if (!geminiRes || !geminiRes.ok) {
+      if (quotaHit) {
+        return res.status(429).json({ error: 'Invoice reading is temporarily unavailable: the Gemini API daily quota has been used up. Try again tomorrow or ask an admin to enable billing on the Gemini API key.' });
+      }
+      return res.status(502).json({ error: 'Gemini API request failed (' + lastStatus + ')' });
     }
     const geminiData = await geminiRes.json();
     const rawText = (geminiData?.candidates?.[0]?.content?.parts || [])
