@@ -8076,7 +8076,13 @@ app.post('/api/whatsapp/send', async (req, res) => {
 /* ---------------------------------------------------------
    RETURNS (supplier returns — scan a product in, pick which
    supplier it's going back to, track it through Pending for
-   Return -> Awaiting Credit Note -> Returned Goods).
+   Return -> Closed List -> Awaiting Credit Note -> Returned Goods).
+
+   STATUS FLOW:  PENDING (open list — every scan for that supplier is added
+   straight into it) -> CLOSED_LIST ("Close List": no more scanning into it,
+   the next scan starts a fresh PENDING list) -> AWAITING_CREDIT ("Items
+   Returned", which also records Returned by / Accepted by / date / signature)
+   -> RETURNED ("Credit Notes Received") -> CLOSED (archived).
 
    One RETURNS_LISTS row is the "batch" that's returned to a
    supplier together. Only ever one PENDING batch per supplier
@@ -8337,6 +8343,7 @@ app.get('/api/returns/suppliers', async (req, res) => {
               SUM(CASE WHEN l.STATUS = 'PENDING' THEN
                 (SELECT COUNT(*) FROM RETURNS_ITEMS i WHERE i.RETURN_ID = l.RETURN_ID AND i.DESTINATION IS NULL)
                 ELSE 0 END) AS PENDING_ITEMS,
+              SUM(CASE WHEN l.STATUS = 'CLOSED_LIST' THEN 1 ELSE 0 END) AS CLOSED_LISTS,
               SUM(CASE WHEN l.STATUS = 'AWAITING_CREDIT' THEN 1 ELSE 0 END) AS AWAITING_LISTS,
               SUM(CASE WHEN l.STATUS = 'RETURNED' THEN 1 ELSE 0 END) AS RETURNED_LISTS
        FROM RETURNS_LISTS l
@@ -8356,7 +8363,7 @@ app.get('/api/returns/lists', async (req, res) => {
   try {
     const result = await withConnection(conn => conn.execute(
       `SELECT l.RETURN_ID, l.SUPPID, l.SUPPLIER_NAME, l.STATUS, l.CREATED_BY,
-              l.CREATED_AT, l.RETURNED_AT, l.CREDIT_NOTE_AT,
+              l.CREATED_AT, l.CLOSED_AT, l.RETURNED_AT, l.CREDIT_NOTE_AT,
               (SELECT COUNT(*) FROM RETURNS_ITEMS i WHERE i.RETURN_ID = l.RETURN_ID AND i.DESTINATION IS NULL) AS ITEM_COUNT
        FROM RETURNS_LISTS l
        WHERE ${suppid ? 'l.SUPPID = :key' : 'l.SUPPLIER_NAME = :key'}
@@ -8374,11 +8381,14 @@ app.get('/api/returns/lists/:id', async (req, res) => {
   try {
     const data = await withConnection(async conn => {
       const listResult = await conn.execute(
-        `SELECT RETURN_ID, SUPPID, SUPPLIER_NAME, STATUS, CREATED_BY, CREATED_AT, RETURNED_AT, CREDIT_NOTE_AT
+        `SELECT RETURN_ID, SUPPID, SUPPLIER_NAME, STATUS, CREATED_BY, CREATED_AT, CLOSED_AT, RETURNED_AT, CREDIT_NOTE_AT,
+                RETURNED_BY, ACCEPTED_BY, TO_CHAR(SIGNOFF_DATE, 'YYYY-MM-DD') AS SIGNOFF_DATE, SIGNATURE
          FROM RETURNS_LISTS WHERE RETURN_ID = :id`,
         { id: req.params.id }
       );
       const list = lower(listResult.rows)[0] || null;
+      // SIGNATURE is a CLOB (PNG data URL) — same handling as the item photos.
+      if (list) list.signature = list.signature ? await clobToString(list.signature) : null;
       const itemsResult = await conn.execute(
         `SELECT i.ITEM_ID, i.RETURN_ID, i.STOCKID, i.ITEM_NAME, i.BARCODE, i.COST_PRICE, i.IS_VAT, i.QUANTITY, i.LOCATION, i.RETURN_REASON, i.ADDED_AT,
                 (SELECT COUNT(*) FROM RETURNS_ITEM_IMAGES ri WHERE ri.ITEM_ID = i.ITEM_ID) AS IMAGE_COUNT
@@ -8572,14 +8582,94 @@ app.delete('/api/returns/item-images/:imageId', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
-// ---- "Items Returned": locks the batch and moves it to Awaiting Credit Note ----
-app.post('/api/returns/lists/:id/items-returned', async (req, res) => {
+// ---- "Close List": ends the open (PENDING) list for a supplier. From here
+//      on scanning for that supplier starts a brand new PENDING list, and this
+//      one sits in "Closed Lists" (between Pending for Return and Awaiting
+//      Credit Note) until "Items Returned" is tapped. An empty list can't be
+//      closed — there'd be nothing to send back. ----
+app.post('/api/returns/lists/:id/close-list', async (req, res) => {
   try {
-    await withConnection(conn => conn.execute(
-      `UPDATE RETURNS_LISTS SET STATUS = 'AWAITING_CREDIT', RETURNED_AT = SYSTIMESTAMP WHERE RETURN_ID = :id AND STATUS = 'PENDING'`,
-      { id: req.params.id },
+    const out = await withConnection(async conn => {
+      const cnt = await conn.execute(
+        `SELECT COUNT(*) AS N FROM RETURNS_ITEMS WHERE RETURN_ID = :id AND DESTINATION IS NULL`,
+        { id: req.params.id }
+      );
+      if (!Number(lower(cnt.rows)[0].n)) {
+        throw Object.assign(new Error('This list has no items — add at least one before closing it'), { status: 400 });
+      }
+      const r = await conn.execute(
+        `UPDATE RETURNS_LISTS SET STATUS = 'CLOSED_LIST', CLOSED_AT = SYSTIMESTAMP WHERE RETURN_ID = :id AND STATUS = 'PENDING'`,
+        { id: req.params.id },
+        { autoCommit: true }
+      );
+      if (!r.rowsAffected) throw Object.assign(new Error('Only an open list can be closed'), { status: 409 });
+      return { ok: true };
+    });
+    res.json(out);
+  } catch (e) { console.error(e); res.status(e.status || 500).json({ error: e.message }); }
+});
+
+// ---- "Reopen list": undo a mis-tapped Close List. Only allowed while the
+//      supplier has no other open list (there is only ever one PENDING list
+//      per supplier at a time). ----
+app.post('/api/returns/lists/:id/reopen', async (req, res) => {
+  try {
+    const out = await withConnection(async conn => {
+      const cur = await conn.execute(
+        `SELECT SUPPID, SUPPLIER_NAME FROM RETURNS_LISTS WHERE RETURN_ID = :id AND STATUS = 'CLOSED_LIST'`,
+        { id: req.params.id }
+      );
+      const row = lower(cur.rows)[0];
+      if (!row) throw Object.assign(new Error('Only a closed list can be reopened'), { status: 409 });
+      const clash = row.suppid !== null && row.suppid !== undefined
+        ? await conn.execute(`SELECT 1 FROM RETURNS_LISTS WHERE STATUS = 'PENDING' AND SUPPID = :k`, { k: row.suppid })
+        : await conn.execute(`SELECT 1 FROM RETURNS_LISTS WHERE STATUS = 'PENDING' AND SUPPID IS NULL AND SUPPLIER_NAME = :k`, { k: row.supplier_name });
+      if (clash.rows.length) {
+        throw Object.assign(new Error('This supplier already has an open list — close or finish that one first'), { status: 409 });
+      }
+      await conn.execute(
+        `UPDATE RETURNS_LISTS SET STATUS = 'PENDING', CLOSED_AT = NULL WHERE RETURN_ID = :id AND STATUS = 'CLOSED_LIST'`,
+        { id: req.params.id },
+        { autoCommit: true }
+      );
+      return { ok: true };
+    });
+    res.json(out);
+  } catch (e) { console.error(e); res.status(e.status || 500).json({ error: e.message }); }
+});
+
+// ---- "Items Returned": only for a CLOSED_LIST. Records who returned the
+//      goods, who accepted them, the date, and the acceptor's signature (PNG
+//      data URL drawn on screen), then moves the list to Awaiting Credit Note. ----
+const RETURNS_SIGNATURE_MAX_BYTES = 2 * 1024 * 1024;
+app.post('/api/returns/lists/:id/items-returned', async (req, res) => {
+  const b = req.body || {};
+  const returnedBy = String(b.returned_by || '').trim().slice(0, 200);
+  const acceptedBy = String(b.accepted_by || '').trim().slice(0, 200);
+  const signoffDate = /^\d{4}-\d{2}-\d{2}$/.test(String(b.signoff_date || '')) ? String(b.signoff_date) : null;
+  const signature = typeof b.signature === 'string' ? b.signature : '';
+  if (!returnedBy) return res.status(400).json({ error: 'Enter who returned the goods' });
+  if (!acceptedBy) return res.status(400).json({ error: 'Enter who accepted the goods' });
+  if (!signoffDate) return res.status(400).json({ error: 'Enter the date' });
+  if (!/^data:image\/png;base64,/i.test(signature)) return res.status(400).json({ error: 'A signature is required' });
+  if (signature.length * 3 / 4 > RETURNS_SIGNATURE_MAX_BYTES) return res.status(400).json({ error: 'Signature image is too large' });
+  try {
+    const r = await withConnection(conn => conn.execute(
+      `UPDATE RETURNS_LISTS
+          SET STATUS = 'AWAITING_CREDIT', RETURNED_AT = SYSTIMESTAMP,
+              RETURNED_BY = :returned_by, ACCEPTED_BY = :accepted_by,
+              SIGNOFF_DATE = TO_DATE(:signoff_date, 'YYYY-MM-DD'), SIGNATURE = :signature
+        WHERE RETURN_ID = :id AND STATUS = 'CLOSED_LIST'`,
+      {
+        returned_by: returnedBy,
+        accepted_by: acceptedBy,
+        signoff_date: signoffDate,
+        signature: { val: signature, type: oracledb.CLOB },
+        id: req.params.id
+      },
       { autoCommit: true }
     ));
+    if (!r.rowsAffected) return res.status(409).json({ error: 'Close the list first — only a closed list can be marked as returned' });
     res.json({ ok: true });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
@@ -8692,8 +8782,8 @@ app.get('/api/returns/analytics', async (req, res) => {
     // statuses/destinations exist — every key is always present, zeroed if
     // there's no data for it yet.
     const empty = () => ({ item_count: 0, total_qty: 0, net_value: 0, vat_value: 0, gross_value: 0 });
-    const named = { bin: empty(), charity: empty(), pending: empty(), awaiting_credit: empty(), returned: empty(), closed: empty() };
-    const keyFor = b => ({ BIN: 'bin', CHARITY: 'charity', PENDING: 'pending', AWAITING_CREDIT: 'awaiting_credit', RETURNED: 'returned', CLOSED: 'closed' }[b]);
+    const named = { bin: empty(), charity: empty(), pending: empty(), closed_list: empty(), awaiting_credit: empty(), returned: empty(), closed: empty() };
+    const keyFor = b => ({ BIN: 'bin', CHARITY: 'charity', PENDING: 'pending', CLOSED_LIST: 'closed_list', AWAITING_CREDIT: 'awaiting_credit', RETURNED: 'returned', CLOSED: 'closed' }[b]);
     for (const row of data.buckets) {
       const key = keyFor(row.bucket);
       if (!key) continue;
@@ -8714,10 +8804,10 @@ app.get('/api/returns/analytics', async (req, res) => {
       item_count: named.bin.item_count + named.charity.item_count
     };
     const backToSupplier = {
-      net_value: named.pending.net_value + named.awaiting_credit.net_value + named.returned.net_value + named.closed.net_value,
-      vat_value: named.pending.vat_value + named.awaiting_credit.vat_value + named.returned.vat_value + named.closed.vat_value,
-      gross_value: named.pending.gross_value + named.awaiting_credit.gross_value + named.returned.gross_value + named.closed.gross_value,
-      item_count: named.pending.item_count + named.awaiting_credit.item_count + named.returned.item_count + named.closed.item_count
+      net_value: named.pending.net_value + named.closed_list.net_value + named.awaiting_credit.net_value + named.returned.net_value + named.closed.net_value,
+      vat_value: named.pending.vat_value + named.closed_list.vat_value + named.awaiting_credit.vat_value + named.returned.vat_value + named.closed.vat_value,
+      gross_value: named.pending.gross_value + named.closed_list.gross_value + named.awaiting_credit.gross_value + named.returned.gross_value + named.closed.gross_value,
+      item_count: named.pending.item_count + named.closed_list.item_count + named.awaiting_credit.item_count + named.returned.item_count + named.closed.item_count
     };
     const topItems = data.topItems.map(r => {
       const net = Number(r.net_value) || 0, vat = Number(r.vat_value) || 0;
@@ -9100,7 +9190,16 @@ async function ensureReturnsTables() {
        FILENAME    VARCHAR2(300),
        CREATED_AT  TIMESTAMP DEFAULT SYSTIMESTAMP
      )`,
-    `CREATE INDEX RETURNS_ITEM_IMAGES_ITEM_IX ON RETURNS_ITEM_IMAGES (ITEM_ID)`
+    `CREATE INDEX RETURNS_ITEM_IMAGES_ITEM_IX ON RETURNS_ITEM_IMAGES (ITEM_ID)`,
+    // "Close List" + sign-off support. CLOSED_AT is set when a list moves
+    // PENDING -> CLOSED_LIST. RETURNED_BY / ACCEPTED_BY / SIGNOFF_DATE /
+    // SIGNATURE are filled in when "Items Returned" is tapped (signature is
+    // a PNG data URL held in a CLOB, same pattern as the item photos).
+    `ALTER TABLE RETURNS_LISTS ADD (CLOSED_AT TIMESTAMP)`,
+    `ALTER TABLE RETURNS_LISTS ADD (RETURNED_BY VARCHAR2(200))`,
+    `ALTER TABLE RETURNS_LISTS ADD (ACCEPTED_BY VARCHAR2(200))`,
+    `ALTER TABLE RETURNS_LISTS ADD (SIGNOFF_DATE DATE)`,
+    `ALTER TABLE RETURNS_LISTS ADD (SIGNATURE CLOB)`
   ];
   await withConnection(async conn => {
     for (const sql of statements) {
