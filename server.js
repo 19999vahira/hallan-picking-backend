@@ -8287,15 +8287,39 @@ app.post('/api/returns/scan-add', async (req, res) => {
         { autoCommit: !(adjId || damageId) }   // with a write-off/damage entry attached, commit only after it is cleared below
       );
       const newItemId = itemResult.outBinds.out_id[0];
+      let remainingQty = null;   // set when only part of a write-off / damage entry was sent on
+      const sentQty = Number(quantity) > 0 ? Number(quantity) : 1;
       if (adjId) {
         try {
-          await conn.execute(
-            `UPDATE STOCK_ADJUSTMENTS
-             SET DISMISSED = 'Y', DISMISSED_AT = SYSTIMESTAMP, DISMISSED_ACTION = 'ADDED_TO_RETURN', RETURN_ITEM_ID = :item_id
-             WHERE STOCKADJUSTID = :adj_id AND DISMISSED = 'N'`,
-            { item_id: newItemId, adj_id: adjId },
-            { autoCommit: true }   // commits the item insert above and this update together
+          // Partial send: if fewer units were sent on than the write-off holds,
+          // the write-off stays on the Stock Adjusted list with what's left
+          // (ADJUST_QTY keeps its sign, only the size shrinks). Only when
+          // everything has gone is it dismissed, same as before.
+          const cur = await conn.execute(
+            `SELECT ADJUST_QTY FROM STOCK_ADJUSTMENTS WHERE STOCKADJUSTID = :adj_id AND DISMISSED = 'N'`,
+            { adj_id: adjId }
           );
+          const curRow = lower(cur.rows)[0];
+          const curAbs = curRow ? Math.abs(Number(curRow.adjust_qty)) : 0;
+          const left = Math.round((curAbs - sentQty) * 10000) / 10000;
+          if (curRow && left > 0.0001) {
+            const sign = Number(curRow.adjust_qty) < 0 ? -1 : 1;
+            await conn.execute(
+              `UPDATE STOCK_ADJUSTMENTS SET ADJUST_QTY = :new_qty WHERE STOCKADJUSTID = :adj_id AND DISMISSED = 'N'`,
+              { new_qty: sign * left, adj_id: adjId },
+              { autoCommit: true }   // commits the item insert above and this update together
+            );
+            remainingQty = left;
+          } else {
+            await conn.execute(
+              `UPDATE STOCK_ADJUSTMENTS
+               SET DISMISSED = 'Y', DISMISSED_AT = SYSTIMESTAMP, DISMISSED_ACTION = 'ADDED_TO_RETURN', RETURN_ITEM_ID = :item_id
+               WHERE STOCKADJUSTID = :adj_id AND DISMISSED = 'N'`,
+              { item_id: newItemId, adj_id: adjId },
+              { autoCommit: true }   // commits the item insert above and this update together
+            );
+            remainingQty = 0;
+          }
         } catch (e) {
           await conn.rollback();
           throw e;
@@ -8303,25 +8327,39 @@ app.post('/api/returns/scan-add', async (req, res) => {
       }
       if (damageId) {
         try {
-          // Hard delete, unlike the soft-dismiss used for STOCK_ADJUSTMENTS —
-          // this table isn't fed by an external sync that needs to be told
-          // "already seen", so nothing is lost by removing the row outright.
-          // ON DELETE CASCADE on WAREHOUSE_DAMAGE_IMAGES takes its photos
-          // with it — safe because the client already fetched this entry's
-          // photos into memory before confirming, and uploads them onto the
-          // new return item (POST /api/returns/items/:id/images) in a
-          // follow-up call right after this response comes back.
-          await conn.execute(
-            `DELETE FROM WAREHOUSE_DAMAGE_LOGS WHERE DAMAGE_ID = :damage_id`,
-            { damage_id: damageId },
-            { autoCommit: true }   // commits the item insert above and this delete together
+          // Partial send: if fewer units were sent on than were logged, the
+          // damage entry (and its photos) stays on the Warehouse Damages list
+          // with the remainder. Only when everything has gone is the row
+          // deleted outright (ON DELETE CASCADE takes its photos with it —
+          // the client has already copied them onto the new return item).
+          const cur = await conn.execute(
+            `SELECT QUANTITY FROM WAREHOUSE_DAMAGE_LOGS WHERE DAMAGE_ID = :damage_id`,
+            { damage_id: damageId }
           );
+          const curRow = lower(cur.rows)[0];
+          const curQty = curRow ? Number(curRow.quantity) : 0;
+          const left = Math.round((curQty - sentQty) * 10000) / 10000;
+          if (curRow && left > 0.0001) {
+            await conn.execute(
+              `UPDATE WAREHOUSE_DAMAGE_LOGS SET QUANTITY = :new_qty WHERE DAMAGE_ID = :damage_id`,
+              { new_qty: left, damage_id: damageId },
+              { autoCommit: true }
+            );
+            remainingQty = left;
+          } else {
+            await conn.execute(
+              `DELETE FROM WAREHOUSE_DAMAGE_LOGS WHERE DAMAGE_ID = :damage_id`,
+              { damage_id: damageId },
+              { autoCommit: true }   // commits the item insert above and this delete together
+            );
+            remainingQty = 0;
+          }
         } catch (e) {
           await conn.rollback();
           throw e;
         }
       }
-      return { return_id: returnId, item_id: newItemId };
+      return { return_id: returnId, item_id: newItemId, remaining_qty: remainingQty };
     });
     res.json(out);
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
@@ -8473,7 +8511,7 @@ app.get('/api/returns/bin-charity/:destination', async (req, res) => {
               i.LOCATION, i.RETURN_REASON, i.MOVED_AT, l.SUPPLIER_NAME,
               (SELECT COUNT(*) FROM RETURNS_ITEM_IMAGES ri WHERE ri.ITEM_ID = i.ITEM_ID) AS IMAGE_COUNT
        FROM RETURNS_ITEMS i JOIN RETURNS_LISTS l ON l.RETURN_ID = i.RETURN_ID
-       WHERE i.DESTINATION = :destination
+       WHERE i.DESTINATION = :destination AND i.DISPOSAL_CLOSE_ID IS NULL
        ORDER BY i.MOVED_AT DESC`,
       { destination }
     ));
@@ -8481,11 +8519,106 @@ app.get('/api/returns/bin-charity/:destination', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
+// ---- Close the current Bin List / Charity List: everything on it right now is
+//      stamped into a closed batch (DISPOSAL_CLOSURES) and the open list
+//      starts again empty. Items keep DESTINATION, so Analytics still counts
+//      them — they just stop showing on the open list and can be looked up
+//      again under "View closed lists". ----
+app.post('/api/returns/bin-charity/:destination/close', async (req, res) => {
+  const destination = (req.params.destination || '').toUpperCase();
+  if (destination !== 'BIN' && destination !== 'CHARITY') {
+    return res.status(400).json({ error: 'destination must be BIN or CHARITY' });
+  }
+  const closedBy = String((req.body && req.body.closed_by) || '').slice(0, 200) || null;
+  try {
+    const out = await withConnection(async conn => {
+      const cnt = await conn.execute(
+        `SELECT COUNT(*) AS N FROM RETURNS_ITEMS WHERE DESTINATION = :destination AND DISPOSAL_CLOSE_ID IS NULL`,
+        { destination }
+      );
+      if (!Number(lower(cnt.rows)[0].n)) {
+        throw Object.assign(new Error('This list has no items to close'), { status: 400 });
+      }
+      try {
+        const created = await conn.execute(
+          `INSERT INTO DISPOSAL_CLOSURES (DESTINATION, CLOSED_BY) VALUES (:destination, :closed_by)
+           RETURNING CLOSE_ID INTO :out_id`,
+          {
+            destination,
+            closed_by: { val: closedBy, type: oracledb.STRING },
+            out_id: { dir: oracledb.BIND_OUT, type: oracledb.NUMBER }
+          }
+        );
+        const closeId = created.outBinds.out_id[0];
+        await conn.execute(
+          `UPDATE RETURNS_ITEMS SET DISPOSAL_CLOSE_ID = :close_id
+           WHERE DESTINATION = :destination AND DISPOSAL_CLOSE_ID IS NULL`,
+          { close_id: closeId, destination },
+          { autoCommit: true }   // commits the closure row and the item stamp together
+        );
+        return { ok: true, close_id: closeId };
+      } catch (e) {
+        await conn.rollback();
+        throw e;
+      }
+    });
+    res.json(out);
+  } catch (e) { console.error(e); res.status(e.status || 500).json({ error: e.message }); }
+});
+
+// ---- Every closed Bin / Charity list, newest first, with item count and value. ----
+app.get('/api/returns/bin-charity/:destination/closed', async (req, res) => {
+  const destination = (req.params.destination || '').toUpperCase();
+  if (destination !== 'BIN' && destination !== 'CHARITY') {
+    return res.status(400).json({ error: 'destination must be BIN or CHARITY' });
+  }
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT c.CLOSE_ID, c.DESTINATION, c.CLOSED_AT, c.CLOSED_BY,
+              COUNT(i.ITEM_ID) AS ITEM_COUNT,
+              NVL(SUM(i.QUANTITY), 0) AS TOTAL_QTY,
+              NVL(SUM(NVL(i.COST_PRICE,0) * i.QUANTITY), 0) AS NET_VALUE,
+              NVL(SUM(CASE WHEN i.IS_VAT = 1 THEN NVL(i.COST_PRICE,0) * i.QUANTITY * :vatRate ELSE 0 END), 0) AS VAT_VALUE
+       FROM DISPOSAL_CLOSURES c LEFT JOIN RETURNS_ITEMS i ON i.DISPOSAL_CLOSE_ID = c.CLOSE_ID
+       WHERE c.DESTINATION = :destination
+       GROUP BY c.CLOSE_ID, c.DESTINATION, c.CLOSED_AT, c.CLOSED_BY
+       ORDER BY c.CLOSED_AT DESC`,
+      { destination, vatRate: RETURNS_VAT_RATE }
+    ));
+    res.json({ lists: lower(result.rows) });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- One closed Bin / Charity list with its items. ----
+app.get('/api/returns/bin-charity-closed/:id', async (req, res) => {
+  try {
+    const data = await withConnection(async conn => {
+      const c = await conn.execute(
+        `SELECT CLOSE_ID, DESTINATION, CLOSED_AT, CLOSED_BY FROM DISPOSAL_CLOSURES WHERE CLOSE_ID = :id`,
+        { id: req.params.id }
+      );
+      const closure = lower(c.rows)[0] || null;
+      if (!closure) throw Object.assign(new Error('Closed list not found'), { status: 404 });
+      const items = await conn.execute(
+        `SELECT i.ITEM_ID, i.RETURN_ID, i.STOCKID, i.ITEM_NAME, i.BARCODE, i.COST_PRICE, i.IS_VAT, i.QUANTITY,
+                i.LOCATION, i.RETURN_REASON, i.MOVED_AT, l.SUPPLIER_NAME,
+                (SELECT COUNT(*) FROM RETURNS_ITEM_IMAGES ri WHERE ri.ITEM_ID = i.ITEM_ID) AS IMAGE_COUNT
+         FROM RETURNS_ITEMS i JOIN RETURNS_LISTS l ON l.RETURN_ID = i.RETURN_ID
+         WHERE i.DISPOSAL_CLOSE_ID = :id
+         ORDER BY i.MOVED_AT DESC`,
+        { id: req.params.id }
+      );
+      return { closure, items: lower(items.rows) };
+    });
+    res.json(data);
+  } catch (e) { console.error(e); res.status(e.status || 500).json({ error: e.message }); }
+});
+
 // ---- Move an item back out of Bin/Charity (undo a mis-tap) ----
 app.post('/api/returns/items/:id/unmove', async (req, res) => {
   try {
     await withConnection(conn => conn.execute(
-      `UPDATE RETURNS_ITEMS SET DESTINATION = NULL, MOVED_AT = NULL WHERE ITEM_ID = :id`,
+      `UPDATE RETURNS_ITEMS SET DESTINATION = NULL, MOVED_AT = NULL WHERE ITEM_ID = :id AND DISPOSAL_CLOSE_ID IS NULL`,
       { id: req.params.id },
       { autoCommit: true }
     ));
@@ -8648,23 +8781,23 @@ app.post('/api/returns/lists/:id/items-returned', async (req, res) => {
   const acceptedBy = String(b.accepted_by || '').trim().slice(0, 200);
   const signoffDate = /^\d{4}-\d{2}-\d{2}$/.test(String(b.signoff_date || '')) ? String(b.signoff_date) : null;
   const signature = typeof b.signature === 'string' ? b.signature : '';
-  if (!returnedBy) return res.status(400).json({ error: 'Enter who returned the goods' });
-  if (!acceptedBy) return res.status(400).json({ error: 'Enter who accepted the goods' });
-  if (!signoffDate) return res.status(400).json({ error: 'Enter the date' });
-  if (!/^data:image\/png;base64,/i.test(signature)) return res.status(400).json({ error: 'A signature is required' });
-  if (signature.length * 3 / 4 > RETURNS_SIGNATURE_MAX_BYTES) return res.status(400).json({ error: 'Signature image is too large' });
+  // Sign-off details are optional — "Items Returned" goes through with or
+  // without names / date / signature. If a signature IS sent it must be a
+  // PNG data URL of a sensible size.
+  if (signature && !/^data:image\/png;base64,/i.test(signature)) return res.status(400).json({ error: 'Signature must be a PNG image' });
+  if (signature && signature.length * 3 / 4 > RETURNS_SIGNATURE_MAX_BYTES) return res.status(400).json({ error: 'Signature image is too large' });
   try {
     const r = await withConnection(conn => conn.execute(
       `UPDATE RETURNS_LISTS
           SET STATUS = 'AWAITING_CREDIT', RETURNED_AT = SYSTIMESTAMP,
               RETURNED_BY = :returned_by, ACCEPTED_BY = :accepted_by,
-              SIGNOFF_DATE = TO_DATE(:signoff_date, 'YYYY-MM-DD'), SIGNATURE = :signature
+              SIGNOFF_DATE = CASE WHEN :signoff_date IS NULL THEN NULL ELSE TO_DATE(:signoff_date, 'YYYY-MM-DD') END, SIGNATURE = :signature
         WHERE RETURN_ID = :id AND STATUS = 'CLOSED_LIST'`,
       {
-        returned_by: returnedBy,
-        accepted_by: acceptedBy,
-        signoff_date: signoffDate,
-        signature: { val: signature, type: oracledb.CLOB },
+        returned_by: { val: returnedBy || null, type: oracledb.STRING },
+        accepted_by: { val: acceptedBy || null, type: oracledb.STRING },
+        signoff_date: { val: signoffDate, type: oracledb.STRING },
+        signature: { val: signature || null, type: oracledb.CLOB },
         id: req.params.id
       },
       { autoCommit: true }
@@ -9199,7 +9332,18 @@ async function ensureReturnsTables() {
     `ALTER TABLE RETURNS_LISTS ADD (RETURNED_BY VARCHAR2(200))`,
     `ALTER TABLE RETURNS_LISTS ADD (ACCEPTED_BY VARCHAR2(200))`,
     `ALTER TABLE RETURNS_LISTS ADD (SIGNOFF_DATE DATE)`,
-    `ALTER TABLE RETURNS_LISTS ADD (SIGNATURE CLOB)`
+    `ALTER TABLE RETURNS_LISTS ADD (SIGNATURE CLOB)`,
+    // Bin List / Charity List "Close list": each close creates a
+    // DISPOSAL_CLOSURES row and stamps the open items with its CLOSE_ID.
+    // DISPOSAL_CLOSE_ID IS NULL = still on the open list.
+    `CREATE TABLE DISPOSAL_CLOSURES (
+       CLOSE_ID    NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+       DESTINATION VARCHAR2(20) NOT NULL,
+       CLOSED_AT   TIMESTAMP DEFAULT SYSTIMESTAMP,
+       CLOSED_BY   VARCHAR2(200)
+     )`,
+    `ALTER TABLE RETURNS_ITEMS ADD (DISPOSAL_CLOSE_ID NUMBER)`,
+    `CREATE INDEX RETURNS_ITEMS_DCLOSE_IX ON RETURNS_ITEMS (DESTINATION, DISPOSAL_CLOSE_ID)`
   ];
   await withConnection(async conn => {
     for (const sql of statements) {
