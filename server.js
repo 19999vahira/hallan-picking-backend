@@ -4683,9 +4683,16 @@ app.get('/api/suppliers/:suppId/place-order-list', async (req, res) => {
       // for the quantity — Reorder Level's role here is only to decide
       // whether the item counts as "below its policy level" (for the note),
       // never to inflate or replace the sales-driven number.
-      const smartUnits = velocityUnits;
-      const smartTriggered = smartBelowReorderLevel || smartUnits > 0;
-      const smartPacks = packsFor(packSize, smartUnits);
+      //
+      // Dormant items: nothing in stock AND nothing sold across the whole
+      // sales-history window means the item has effectively been unavailable
+      // for that long (e.g. 0 stock, 0 sold for 4 weeks). The safety-stock
+      // cushion above would otherwise make these look like they need a pack,
+      // so skip them entirely — no trigger, no suggested quantity.
+      const smartDormant = inStock <= 0 && sold <= 0;
+      const smartUnits = smartDormant ? 0 : velocityUnits;
+      const smartTriggered = !smartDormant && (smartBelowReorderLevel || smartUnits > 0);
+      const smartPacks = smartDormant ? 0 : packsFor(packSize, smartUnits);
 
       return {
         stockid: r.stockid,
@@ -4704,6 +4711,7 @@ app.get('/api/suppliers/:suppId/place-order-list', async (req, res) => {
         max_stock_level_vestock: r.vestock_max_stock_level === null || r.vestock_max_stock_level === undefined ? null : r.vestock_max_stock_level,
         minmax_triggered: minmaxTriggered,
         smart_triggered: smartTriggered,
+        smart_dormant: smartDormant,
         suggestions: {
           simple: simplePacks,
           minmax: minmaxPacks,
