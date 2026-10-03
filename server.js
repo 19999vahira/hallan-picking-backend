@@ -4205,14 +4205,14 @@ app.put('/api/stock/online-data/items/:stockid', async (req, res) => {
            t.IMAGES_DONE = :img, t.DESCRIPTION_DONE = :descr, t.OTHER_DONE = :oth,
            t.IS_COMPLETE = :comp,
            t.COMPLETED_AT = CASE WHEN :comp2 = 1 THEN SYSTIMESTAMP ELSE NULL END,
-           t.UPDATED_AT = SYSTIMESTAMP, t.UPDATED_BY = :by
+           t.UPDATED_AT = SYSTIMESTAMP, t.UPDATED_BY = :updby
          WHEN NOT MATCHED THEN INSERT
            (STOCKID, IMAGES_DONE, DESCRIPTION_DONE, OTHER_DONE, IS_COMPLETE, COMPLETED_AT, UPDATED_AT, UPDATED_BY)
            VALUES (:id2, :img2, :descr2, :oth2, :comp3,
-                   CASE WHEN :comp4 = 1 THEN SYSTIMESTAMP ELSE NULL END, SYSTIMESTAMP, :by2)`,
+                   CASE WHEN :comp4 = 1 THEN SYSTIMESTAMP ELSE NULL END, SYSTIMESTAMP, :updby2)`,
         {
-          id: stockid, img: images, descr: description, oth: other, comp: complete, comp2: complete, by,
-          id2: stockid, img2: images, descr2: description, oth2: other, comp3: complete, comp4: complete, by2: by
+          id: stockid, img: images, descr: description, oth: other, comp: complete, comp2: complete, updby: by,
+          id2: stockid, img2: images, descr2: description, oth2: other, comp3: complete, comp4: complete, updby2: by
         },
         { autoCommit: true }
       );
@@ -4233,9 +4233,9 @@ app.post('/api/stock/online-data/items/:stockid/reopen', async (req, res) => {
     await withConnection(conn => conn.execute(
       `UPDATE ONLINE_DATA_CHECKS
        SET IMAGES_DONE = 0, DESCRIPTION_DONE = 0, OTHER_DONE = 0, IS_COMPLETE = 0,
-           COMPLETED_AT = NULL, UPDATED_AT = SYSTIMESTAMP, UPDATED_BY = :by
+           COMPLETED_AT = NULL, UPDATED_AT = SYSTIMESTAMP, UPDATED_BY = :updby
        WHERE STOCKID = :id`,
-      { id: stockid, by },
+      { id: stockid, updby: by },
       { autoCommit: true }
     ));
     res.json({ item: { stockid, images_done: false, description_done: false, other_done: false, is_complete: false } });
