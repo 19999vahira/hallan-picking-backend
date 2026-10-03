@@ -4077,6 +4077,35 @@ app.get('/api/stock/online-data/suppliers', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
+// ---- Suppliers that already have Online Data progress (at least one product
+//      with a tick, or completed), most recently worked on first — so the
+//      Select Supplier screen can offer "continue where you left off". ----
+app.get('/api/stock/online-data/started', async (req, res) => {
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT SUPPID, NAME, TOTAL, DONE, PARTIAL, LAST_UPDATED FROM (
+         SELECT sup.SUPPID, sup.NAME,
+                COUNT(DISTINCT ss.STOCKID) AS TOTAL,
+                COUNT(DISTINCT CASE WHEN c.IS_COMPLETE = 1 THEN ss.STOCKID END) AS DONE,
+                COUNT(DISTINCT CASE WHEN NVL(c.IS_COMPLETE, 0) = 0
+                                     AND NVL(c.IMAGES_DONE, 0) + NVL(c.DESCRIPTION_DONE, 0) + NVL(c.OTHER_DONE, 0) > 0
+                                    THEN ss.STOCKID END) AS PARTIAL,
+                MAX(c.UPDATED_AT) AS LAST_UPDATED
+         FROM SUPPLIERS sup
+         JOIN SUPPLIER_STOCK ss ON ss.SUPPID = sup.SUPPID
+         LEFT JOIN ONLINE_DATA_CHECKS c ON c.STOCKID = ss.STOCKID
+         GROUP BY sup.SUPPID, sup.NAME
+       )
+       WHERE DONE + PARTIAL > 0
+       ORDER BY LAST_UPDATED DESC NULLS LAST, NAME`
+    ));
+    res.json({ items: lower(result.rows).map(r => ({
+      suppid: r.suppid, name: r.name,
+      total: Number(r.total) || 0, complete: Number(r.done) || 0, partial: Number(r.partial) || 0
+    })) });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
 // ---- Counts for one supplier: Preferred / Non-Preferred x Incomplete / Complete ----
 app.get('/api/stock/online-data/summary', async (req, res) => {
   const suppId = Number(req.query.suppid);
