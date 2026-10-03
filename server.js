@@ -3995,6 +3995,224 @@ app.post('/api/supplier-orders/auth/change', async (req, res) => {
   }
 });
 
+/* ---------------------------------------------------------
+   STOCK INFO > ONLINE DATA > SUPPLIER
+   Tracks, per product, whether the three pieces of online-listing data
+   are done: Images, Description, Other Details. A product is "complete"
+   once all three are ticked; it can be sent back to "incomplete" (which
+   clears the three ticks so it genuinely needs doing again).
+
+   Products are grouped Preferred / Non-Preferred per supplier using the
+   same SUPPLIER_STOCK.PREFERRED flag the Supplier Orders screens use.
+   Completion is stored per PRODUCT (STOCKID), not per supplier-product,
+   because images/description/details belong to the product — if the same
+   product sits under two suppliers it only needs doing once.
+
+   Routes live under /api/stock/ on purpose, so anyone with Stock Info
+   access can use this without also needing the Supplier Orders module.
+
+   Table (created automatically on boot by ensureOnlineDataChecksTable):
+     CREATE TABLE ONLINE_DATA_CHECKS (
+       STOCKID          NUMBER PRIMARY KEY,
+       IMAGES_DONE      NUMBER(1) DEFAULT 0 NOT NULL,
+       DESCRIPTION_DONE NUMBER(1) DEFAULT 0 NOT NULL,
+       OTHER_DONE       NUMBER(1) DEFAULT 0 NOT NULL,
+       IS_COMPLETE      NUMBER(1) DEFAULT 0 NOT NULL,
+       COMPLETED_AT     TIMESTAMP,
+       UPDATED_AT       TIMESTAMP DEFAULT SYSTIMESTAMP,
+       UPDATED_BY       VARCHAR2(200)
+     );
+   --------------------------------------------------------- */
+async function ensureOnlineDataChecksTable() {
+  const statements = [
+    `CREATE TABLE ONLINE_DATA_CHECKS (
+       STOCKID          NUMBER PRIMARY KEY,
+       IMAGES_DONE      NUMBER(1) DEFAULT 0 NOT NULL,
+       DESCRIPTION_DONE NUMBER(1) DEFAULT 0 NOT NULL,
+       OTHER_DONE       NUMBER(1) DEFAULT 0 NOT NULL,
+       IS_COMPLETE      NUMBER(1) DEFAULT 0 NOT NULL,
+       COMPLETED_AT     TIMESTAMP,
+       UPDATED_AT       TIMESTAMP DEFAULT SYSTIMESTAMP,
+       UPDATED_BY       VARCHAR2(200)
+     )`,
+    `CREATE INDEX ONLINE_DATA_CHECKS_IX ON ONLINE_DATA_CHECKS (IS_COMPLETE)`
+  ];
+  await withConnection(async conn => {
+    for (const sql of statements) {
+      try {
+        await conn.execute(sql, {}, { autoCommit: true });
+        console.log('[online-data] applied:', sql.trim().split(/\s+/).slice(0, 3).join(' '));
+      } catch (e) {
+        // 955 = object already exists (made on an earlier boot) — expected.
+        if (e.errorNum !== 955) console.error('[online-data] schema error:', e.message);
+      }
+    }
+  });
+}
+
+// ---- Supplier search for the Online Data screen (same matching as
+//      /api/suppliers/search, but under /api/stock/ so the Stock Info
+//      permission is enough). ----
+app.get('/api/stock/online-data/suppliers', async (req, res) => {
+  const q = (req.query.q || '').trim();
+  if (!q) return res.json({ items: [] });
+  try {
+    const words = q.toLowerCase().split(/\s+/).filter(Boolean);
+    const binds = {};
+    const matchExprs = words.map((w, i) => {
+      binds['w' + i] = w;
+      return `CASE WHEN UPPER(NAME) LIKE '%' || UPPER(:w${i}) || '%' THEN 1 ELSE 0 END`;
+    });
+    const orClauses = words.map((w, i) => `UPPER(NAME) LIKE '%' || UPPER(:w${i}) || '%'`).join(' OR ');
+    const result = await withConnection(conn => conn.execute(
+      `SELECT SUPPID, NAME FROM (
+         SELECT SUPPID, NAME, (${matchExprs.join(' + ')}) AS MATCH_COUNT
+         FROM SUPPLIERS WHERE ${orClauses}
+       )
+       ORDER BY MATCH_COUNT DESC, NAME
+       FETCH FIRST 25 ROWS ONLY`,
+      binds
+    ));
+    res.json({ items: lower(result.rows) });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Counts for one supplier: Preferred / Non-Preferred x Incomplete / Complete ----
+app.get('/api/stock/online-data/summary', async (req, res) => {
+  const suppId = Number(req.query.suppid);
+  if (!Number.isFinite(suppId)) return res.status(400).json({ error: 'suppid is required' });
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT CASE WHEN NVL(ss.PREFERRED, 0) = 1 THEN 1 ELSE 0 END AS PREF,
+              CASE WHEN NVL(c.IS_COMPLETE, 0) = 1 THEN 1 ELSE 0 END AS DONE,
+              COUNT(*) AS CNT
+       FROM SUPPLIER_STOCK ss
+       JOIN VESTOCK s ON s.STOCKID = ss.STOCKID
+       LEFT JOIN ONLINE_DATA_CHECKS c ON c.STOCKID = ss.STOCKID
+       WHERE ss.SUPPID = :suppId
+       GROUP BY CASE WHEN NVL(ss.PREFERRED, 0) = 1 THEN 1 ELSE 0 END,
+                CASE WHEN NVL(c.IS_COMPLETE, 0) = 1 THEN 1 ELSE 0 END`,
+      { suppId }
+    ));
+    const out = {
+      preferred:     { incomplete: 0, complete: 0 },
+      non_preferred: { incomplete: 0, complete: 0 }
+    };
+    lower(result.rows).forEach(r => {
+      const group = r.pref === 1 ? out.preferred : out.non_preferred;
+      group[r.done === 1 ? 'complete' : 'incomplete'] = Number(r.cnt) || 0;
+    });
+    res.json(out);
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- The product list itself.
+//      Query params:
+//        suppid    - supplier
+//        preferred - 'yes' | 'no'
+//        status    - 'incomplete' | 'complete' ----
+app.get('/api/stock/online-data/items', async (req, res) => {
+  const suppId = Number(req.query.suppid);
+  const preferred = (req.query.preferred || '').trim().toLowerCase();
+  const status = (req.query.status || '').trim().toLowerCase();
+  if (!Number.isFinite(suppId)) return res.status(400).json({ error: 'suppid is required' });
+  if (preferred !== 'yes' && preferred !== 'no') return res.status(400).json({ error: "preferred must be 'yes' or 'no'" });
+  if (status !== 'incomplete' && status !== 'complete') return res.status(400).json({ error: "status must be 'incomplete' or 'complete'" });
+  try {
+    const preferredClause = preferred === 'yes' ? 'AND ss.PREFERRED = 1' : 'AND NVL(ss.PREFERRED, 0) != 1';
+    const statusClause = status === 'complete' ? 'AND NVL(c.IS_COMPLETE, 0) = 1' : 'AND NVL(c.IS_COMPLETE, 0) = 0';
+    const result = await withConnection(conn => conn.execute(
+      `SELECT s.STOCKID, s.NAME,
+              (SELECT LISTAGG(b.BARCODE, ', ') WITHIN GROUP (ORDER BY b.BARCODE)
+               FROM VEBARCODES b WHERE b.STOCKID = s.STOCKID) AS BARCODES,
+              NVL(c.IMAGES_DONE, 0) AS IMAGES_DONE,
+              NVL(c.DESCRIPTION_DONE, 0) AS DESCRIPTION_DONE,
+              NVL(c.OTHER_DONE, 0) AS OTHER_DONE,
+              NVL(c.IS_COMPLETE, 0) AS IS_COMPLETE
+       FROM SUPPLIER_STOCK ss
+       JOIN VESTOCK s ON s.STOCKID = ss.STOCKID
+       LEFT JOIN ONLINE_DATA_CHECKS c ON c.STOCKID = ss.STOCKID
+       WHERE ss.SUPPID = :suppId ${preferredClause} ${statusClause}
+       ORDER BY s.NAME`,
+      { suppId }
+    ));
+    const items = lower(result.rows).map(r => ({
+      stockid: r.stockid,
+      name: r.name,
+      barcodes: r.barcodes || '',
+      images_done: r.images_done === 1,
+      description_done: r.description_done === 1,
+      other_done: r.other_done === 1,
+      is_complete: r.is_complete === 1
+    }));
+    res.json({ items });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Save ticks for one product. Send any of images_done /
+//      description_done / other_done (booleans); anything left out keeps its
+//      current value. When all three end up ticked the product becomes
+//      complete, i.e. moves from the Incomplete List to the Complete List. ----
+app.put('/api/stock/online-data/items/:stockid', async (req, res) => {
+  const stockid = Number(req.params.stockid);
+  if (!Number.isFinite(stockid)) return res.status(400).json({ error: 'Invalid stock id' });
+  const body = req.body || {};
+  const by = (req.portalUser && req.portalUser.name) || null;
+  try {
+    const saved = await withConnection(async conn => {
+      const cur = lower((await conn.execute(
+        `SELECT IMAGES_DONE, DESCRIPTION_DONE, OTHER_DONE FROM ONLINE_DATA_CHECKS WHERE STOCKID = :id`,
+        { id: stockid }
+      )).rows)[0] || {};
+      const pick = (key, current) => (body[key] === undefined ? (current === 1 ? 1 : 0) : (body[key] ? 1 : 0));
+      const images = pick('images_done', cur.images_done);
+      const description = pick('description_done', cur.description_done);
+      const other = pick('other_done', cur.other_done);
+      const complete = (images && description && other) ? 1 : 0;
+      await conn.execute(
+        `MERGE INTO ONLINE_DATA_CHECKS t
+         USING (SELECT :id AS STOCKID FROM DUAL) src ON (t.STOCKID = src.STOCKID)
+         WHEN MATCHED THEN UPDATE SET
+           t.IMAGES_DONE = :img, t.DESCRIPTION_DONE = :descr, t.OTHER_DONE = :oth,
+           t.IS_COMPLETE = :comp,
+           t.COMPLETED_AT = CASE WHEN :comp2 = 1 THEN SYSTIMESTAMP ELSE NULL END,
+           t.UPDATED_AT = SYSTIMESTAMP, t.UPDATED_BY = :by
+         WHEN NOT MATCHED THEN INSERT
+           (STOCKID, IMAGES_DONE, DESCRIPTION_DONE, OTHER_DONE, IS_COMPLETE, COMPLETED_AT, UPDATED_AT, UPDATED_BY)
+           VALUES (:id2, :img2, :descr2, :oth2, :comp3,
+                   CASE WHEN :comp4 = 1 THEN SYSTIMESTAMP ELSE NULL END, SYSTIMESTAMP, :by2)`,
+        {
+          id: stockid, img: images, descr: description, oth: other, comp: complete, comp2: complete, by,
+          id2: stockid, img2: images, descr2: description, oth2: other, comp3: complete, comp4: complete, by2: by
+        },
+        { autoCommit: true }
+      );
+      return { stockid, images_done: !!images, description_done: !!description, other_done: !!other, is_complete: !!complete };
+    });
+    res.json({ item: saved });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Send a completed product back to the Incomplete List. Clears all
+//      three ticks so it genuinely needs going through again (otherwise it
+//      would instantly count as complete again). ----
+app.post('/api/stock/online-data/items/:stockid/reopen', async (req, res) => {
+  const stockid = Number(req.params.stockid);
+  if (!Number.isFinite(stockid)) return res.status(400).json({ error: 'Invalid stock id' });
+  const by = (req.portalUser && req.portalUser.name) || null;
+  try {
+    await withConnection(conn => conn.execute(
+      `UPDATE ONLINE_DATA_CHECKS
+       SET IMAGES_DONE = 0, DESCRIPTION_DONE = 0, OTHER_DONE = 0, IS_COMPLETE = 0,
+           COMPLETED_AT = NULL, UPDATED_AT = SYSTIMESTAMP, UPDATED_BY = :by
+       WHERE STOCKID = :id`,
+      { id: stockid, by },
+      { autoCommit: true }
+    ));
+    res.json({ item: { stockid, images_done: false, description_done: false, other_done: false, is_complete: false } });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
 // ---- Supplier search ----
 app.get('/api/suppliers/search', async (req, res) => {
   const q = (req.query.q || '').trim();
@@ -9509,6 +9727,7 @@ initPool()
   .then(async () => {
     await ensureReturnsTables();
     await ensureStockAdjustmentsTable();
+    await ensureOnlineDataChecksTable();
     await ensureWarehouseDamageTables();
     await ensureWarehouseDamagePriceColumns();
     await ensureWarehouseDamageLocationColumn();
