@@ -8465,6 +8465,33 @@ app.get('/api/returns/stock-suppliers/:stockid', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
+// ---- Recently received: every goods-received line for one stock item in
+//      the last 12 months (which supplier it came from, how many, and the
+//      POSTDATE it was posted), newest first. Shown under the supplier list
+//      in the Returns supplier picker so staff can see who it really came
+//      from before choosing where it goes back to. Notes that haven't been
+//      posted yet (POSTDATE IS NULL) are not counted as received. ----
+app.get('/api/returns/recent-receipts/:stockid', async (req, res) => {
+  const stockid = Number(req.params.stockid);
+  if (!stockid) return res.json({ receipts: [] });
+  try {
+    const receipts = await withConnection(async conn => {
+      const result = await conn.execute(
+        `SELECT g.SUPPID, g.SUPPLIER_NAME, g.RECNOTEREF, g.POSTDATE, g.QTY
+         FROM GOODS_RECEIVED_NOTES g
+         WHERE g.STOCKID = :stockid
+           AND g.POSTDATE IS NOT NULL
+           AND g.POSTDATE >= ADD_MONTHS(TRUNC(SYSDATE), -12)
+         ORDER BY g.POSTDATE DESC, g.RECNOTEID DESC
+         FETCH FIRST 100 ROWS ONLY`,
+        { stockid }
+      );
+      return lower(result.rows);
+    });
+    res.json({ receipts });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
 // ---- Add a scanned item straight onto a supplier's return list. Finds the
 //      supplier's current PENDING batch (creating one if this is the first
 //      item scanned for them since the last "Items Returned") and inserts
