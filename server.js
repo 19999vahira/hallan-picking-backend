@@ -8908,6 +8908,87 @@ app.post('/api/returns/items/:id/unmove', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
+// ---- Send an item back to ⏳ Pending for Return: takes one item off a
+//      Closed List / Awaiting Credit Note / Returned Goods batch and puts it
+//      onto that supplier's open PENDING list (a new one is created if the
+//      supplier has none open). Everything on the item (qty, cost, VAT,
+//      reason, location, photos) is kept — only RETURN_ID changes. If that
+//      leaves the old batch with nothing on it, the batch is archived
+//      (STATUS 'CLOSED', same as the Returned Goods "✕") so an empty list
+//      doesn't sit in Closed / Awaiting / Returned. All in one transaction. ----
+app.post('/api/returns/items/:id/send-to-pending', async (req, res) => {
+  const createdBy = String((req.body && req.body.created_by) || '').slice(0, 200) || null;
+  try {
+    const out = await withConnection(async conn => {
+      const cur = await conn.execute(
+        `SELECT i.RETURN_ID, i.DESTINATION, l.SUPPID, l.SUPPLIER_NAME, l.STATUS
+           FROM RETURNS_ITEMS i JOIN RETURNS_LISTS l ON l.RETURN_ID = i.RETURN_ID
+          WHERE i.ITEM_ID = :id`,
+        { id: req.params.id }
+      );
+      const row = lower(cur.rows)[0];
+      if (!row) throw Object.assign(new Error('Item not found'), { status: 404 });
+      if (row.destination) throw Object.assign(new Error('This item is on the Bin / Charity list — undo that first'), { status: 409 });
+      if (row.status === 'PENDING') throw Object.assign(new Error('This item is already in Pending for Return'), { status: 409 });
+      if (row.status !== 'CLOSED_LIST' && row.status !== 'AWAITING_CREDIT' && row.status !== 'RETURNED') {
+        throw Object.assign(new Error('This item belongs to an archived list and cannot be moved'), { status: 409 });
+      }
+      try {
+        const hasSuppId = row.suppid !== null && row.suppid !== undefined;
+        const existing = hasSuppId
+          ? await conn.execute(
+              `SELECT RETURN_ID FROM RETURNS_LISTS WHERE STATUS = 'PENDING' AND SUPPID = :k FETCH FIRST 1 ROWS ONLY`,
+              { k: row.suppid }
+            )
+          : await conn.execute(
+              `SELECT RETURN_ID FROM RETURNS_LISTS WHERE STATUS = 'PENDING' AND SUPPID IS NULL AND SUPPLIER_NAME = :k FETCH FIRST 1 ROWS ONLY`,
+              { k: row.supplier_name }
+            );
+        const existingRows = lower(existing.rows);
+        let pendingId;
+        if (existingRows.length) {
+          pendingId = existingRows[0].return_id;
+        } else {
+          const created = await conn.execute(
+            `INSERT INTO RETURNS_LISTS (SUPPID, SUPPLIER_NAME, STATUS, CREATED_BY)
+             VALUES (:suppid, :supplier_name, 'PENDING', :created_by)
+             RETURNING RETURN_ID INTO :out_id`,
+            {
+              suppid: { val: hasSuppId ? Number(row.suppid) : null, type: oracledb.NUMBER },
+              supplier_name: row.supplier_name,
+              created_by: { val: createdBy, type: oracledb.STRING },
+              out_id: { dir: oracledb.BIND_OUT, type: oracledb.NUMBER }
+            }
+          );
+          pendingId = created.outBinds.out_id[0];
+        }
+        await conn.execute(
+          `UPDATE RETURNS_ITEMS SET RETURN_ID = :new_id WHERE ITEM_ID = :id`,
+          { new_id: pendingId, id: req.params.id }
+        );
+        const left = await conn.execute(
+          `SELECT COUNT(*) AS N FROM RETURNS_ITEMS WHERE RETURN_ID = :old_id AND DESTINATION IS NULL`,
+          { old_id: row.return_id }
+        );
+        let archived = false;
+        if (!Number(lower(left.rows)[0].n)) {
+          await conn.execute(
+            `UPDATE RETURNS_LISTS SET STATUS = 'CLOSED' WHERE RETURN_ID = :old_id AND STATUS IN ('CLOSED_LIST','AWAITING_CREDIT','RETURNED')`,
+            { old_id: row.return_id }
+          );
+          archived = true;
+        }
+        await conn.commit();
+        return { ok: true, pending_return_id: pendingId, list_archived: archived };
+      } catch (e) {
+        await conn.rollback();
+        throw e;
+      }
+    });
+    res.json(out);
+  } catch (e) { console.error(e); res.status(e.status || 500).json({ error: e.message }); }
+});
+
 // ---- Returns item photos: evidence photos (damaged goods, out-of-date
 //      labels, etc.) attached to a RETURNS_ITEMS row. Added right when the
 //      item is created (Scan Returns and Stock Adjusted share the same
