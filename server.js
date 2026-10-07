@@ -4106,6 +4106,122 @@ app.get('/api/stock/online-data/started', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
+// ====================================================================
+//  WOOCOMMERCE WEBSITE STATUS (Online Data > Supplier > product lists)
+//  Reads every product from the WooCommerce REST API (read-only calls) and
+//  matches it to our products so each row can show Published / Draft / etc.
+//
+//  Render environment variables (Environment tab of THIS backend service):
+//    WC_SITE_URL         e.g. https://www.yourshop.co.uk   (no trailing slash needed)
+//    WC_CONSUMER_KEY     ck_xxxxxxxx   (WooCommerce > Settings > Advanced > REST API)
+//    WC_CONSUMER_SECRET  cs_xxxxxxxx
+//    WC_CACHE_MINUTES    optional, default 10 — how long the product list is cached
+//
+//  Matching: a WooCommerce product matches when its SKU (or its GTIN/UPC/EAN
+//  "global unique ID" field) equals one of our barcodes, or our supplier
+//  catalogue no. / stock no. Leading zeros and spaces are ignored.
+//  Anything with no match is reported as "not_found" (not on the website).
+// ====================================================================
+const WC_SITE_URL = (process.env.WC_SITE_URL || process.env.WOOCOMMERCE_URL || '').trim().replace(/\/+$/, '');
+const WC_KEY = (process.env.WC_CONSUMER_KEY || process.env.WOOCOMMERCE_CONSUMER_KEY || '').trim();
+const WC_SECRET = (process.env.WC_CONSUMER_SECRET || process.env.WOOCOMMERCE_CONSUMER_SECRET || '').trim();
+const WC_CACHE_MS = Math.max(1, Number(process.env.WC_CACHE_MINUTES) || 10) * 60 * 1000;
+
+const wcCache = { fetchedAt: 0, map: null, total: 0, error: null, inflight: null };
+
+function wcConfigured() { return !!(WC_SITE_URL && WC_KEY && WC_SECRET); }
+function wcNormKey(v) { return String(v == null ? '' : v).trim().toLowerCase().replace(/\s+/g, ''); }
+function wcAltKey(k) { return k.replace(/^0+/, ''); }
+
+async function wcFetchPage(page) {
+  const url = WC_SITE_URL + '/wp-json/wc/v3/products'
+    + '?per_page=100&page=' + page + '&status=any'
+    + '&_fields=id,name,sku,status,permalink,global_unique_id';
+  const auth = Buffer.from(WC_KEY + ':' + WC_SECRET).toString('base64');
+  const r = await fetch(url, {
+    headers: { Authorization: 'Basic ' + auth, Accept: 'application/json' },
+    signal: AbortSignal.timeout(45000)
+  });
+  if (!r.ok) {
+    const t = await r.text().catch(() => '');
+    throw new Error('WooCommerce API ' + r.status + ': ' + t.slice(0, 200));
+  }
+  const totalPages = Number(r.headers.get('x-wp-totalpages')) || 1;
+  const total = Number(r.headers.get('x-wp-total')) || 0;
+  const rows = await r.json();
+  return { rows: Array.isArray(rows) ? rows : [], totalPages, total };
+}
+
+async function wcLoadAllProducts() {
+  const first = await wcFetchPage(1);
+  let all = first.rows;
+  const pages = [];
+  for (let p = 2; p <= first.totalPages; p++) pages.push(p);
+  // 4 pages at a time keeps us polite to the shop's server
+  for (let i = 0; i < pages.length; i += 4) {
+    const batch = await Promise.all(pages.slice(i, i + 4).map(wcFetchPage));
+    batch.forEach(b => { all = all.concat(b.rows); });
+  }
+  const map = new Map();
+  const put = (key, p) => {
+    if (!key) return;
+    const entry = { id: p.id, status: p.status || 'unknown', permalink: p.permalink || '', name: p.name || '' };
+    if (!map.has(key)) map.set(key, entry);
+    const alt = wcAltKey(key);
+    if (alt && !map.has(alt)) map.set(alt, entry);
+  };
+  all.forEach(p => {
+    put(wcNormKey(p.sku), p);
+    put(wcNormKey(p.global_unique_id), p);
+  });
+  return { map, total: all.length };
+}
+
+// Returns { map, configured, fetchedAt, total, error }. Never throws — if the
+// website can't be reached we still return the (possibly stale) cache so the
+// page keeps working, with the error reported alongside.
+async function wcGetProducts(force) {
+  if (!wcConfigured()) return { map: null, configured: false, fetchedAt: 0, total: 0, error: null };
+  const fresh = wcCache.map && (Date.now() - wcCache.fetchedAt) < WC_CACHE_MS;
+  if (fresh && !force) {
+    return { map: wcCache.map, configured: true, fetchedAt: wcCache.fetchedAt, total: wcCache.total, error: null };
+  }
+  if (!wcCache.inflight) {
+    wcCache.inflight = wcLoadAllProducts()
+      .then(r => { wcCache.map = r.map; wcCache.total = r.total; wcCache.fetchedAt = Date.now(); wcCache.error = null; })
+      .catch(e => { wcCache.error = e.message; console.error('[woocommerce] fetch failed:', e.message); })
+      .finally(() => { wcCache.inflight = null; });
+  }
+  await wcCache.inflight;
+  return { map: wcCache.map, configured: true, fetchedAt: wcCache.fetchedAt, total: wcCache.total, error: wcCache.error };
+}
+
+// Works out the website status for one of our products.
+function wcStatusFor(map, candidates) {
+  if (!map) return { web_status: 'unknown', web_id: null, web_url: '' };
+  for (const c of candidates) {
+    const k = wcNormKey(c);
+    if (!k) continue;
+    const hit = map.get(k) || map.get(wcAltKey(k));
+    if (hit) return { web_status: hit.status, web_id: hit.id, web_url: hit.permalink };
+  }
+  return { web_status: 'not_found', web_id: null, web_url: '' };
+}
+
+// ---- Quick check that the WooCommerce connection works (handy when setting up)
+app.get('/api/stock/online-data/woo-status', async (req, res) => {
+  try {
+    const w = await wcGetProducts(req.query.refresh === '1');
+    res.json({
+      configured: w.configured,
+      ok: w.configured && !w.error && !!w.map,
+      products_on_website: w.total,
+      fetched_at: w.fetchedAt ? new Date(w.fetchedAt).toISOString() : null,
+      error: w.error
+    });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
 // ---- Counts for one supplier: Preferred / Non-Preferred x Incomplete / Complete ----
 app.get('/api/stock/online-data/summary', async (req, res) => {
   const suppId = Number(req.query.suppid);
@@ -4157,7 +4273,8 @@ app.get('/api/stock/online-data/items', async (req, res) => {
               NVL(c.IMAGES_DONE, 0) AS IMAGES_DONE,
               NVL(c.DESCRIPTION_DONE, 0) AS DESCRIPTION_DONE,
               NVL(c.OTHER_DONE, 0) AS OTHER_DONE,
-              NVL(c.IS_COMPLETE, 0) AS IS_COMPLETE
+              NVL(c.IS_COMPLETE, 0) AS IS_COMPLETE,
+              ss.CATNO, ss.STOCKNO
        FROM SUPPLIER_STOCK ss
        JOIN VESTOCK s ON s.STOCKID = ss.STOCKID
        LEFT JOIN ONLINE_DATA_CHECKS c ON c.STOCKID = ss.STOCKID
@@ -4165,16 +4282,35 @@ app.get('/api/stock/online-data/items', async (req, res) => {
        ORDER BY s.NAME`,
       { suppId }
     ));
-    const items = lower(result.rows).map(r => ({
-      stockid: r.stockid,
-      name: r.name,
-      barcodes: r.barcodes || '',
-      images_done: r.images_done === 1,
-      description_done: r.description_done === 1,
-      other_done: r.other_done === 1,
-      is_complete: r.is_complete === 1
-    }));
-    res.json({ items });
+    // Website (WooCommerce) status — cached, so this is instant after the first load.
+    // ?refresh=1 forces a fresh pull from the website.
+    const web = await wcGetProducts(req.query.refresh === '1');
+    const items = lower(result.rows).map(r => {
+      const barcodeList = (r.barcodes || '').split(',').map(b => b.trim()).filter(Boolean);
+      const w = wcStatusFor(web.map, [...barcodeList, r.catno, r.stockno]);
+      return {
+        stockid: r.stockid,
+        name: r.name,
+        barcodes: r.barcodes || '',
+        images_done: r.images_done === 1,
+        description_done: r.description_done === 1,
+        other_done: r.other_done === 1,
+        is_complete: r.is_complete === 1,
+        web_status: w.web_status,   // publish | draft | pending | private | future | not_found | unknown
+        web_id: w.web_id,
+        web_url: w.web_url
+      };
+    });
+    res.json({
+      items,
+      web: {
+        configured: web.configured,
+        ok: web.configured && !web.error && !!web.map,
+        error: web.error,
+        total: web.total,
+        fetched_at: web.fetchedAt ? new Date(web.fetchedAt).toISOString() : null
+      }
+    });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
