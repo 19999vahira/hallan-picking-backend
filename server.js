@@ -4125,8 +4125,6 @@ app.get('/api/stock/online-data/started', async (req, res) => {
 const WC_SITE_URL = (process.env.WC_URL || process.env.WC_SITE_URL || process.env.WOOCOMMERCE_URL || '').trim().replace(/\/+$/, '');
 const WC_KEY = (process.env.WC_KEY || process.env.WC_CONSUMER_KEY || process.env.WOOCOMMERCE_CONSUMER_KEY || '').trim();
 const WC_SECRET = (process.env.WC_SECRET || process.env.WC_CONSUMER_SECRET || process.env.WOOCOMMERCE_CONSUMER_SECRET || '').trim();
-// Optional: set WC_USER_AGENT on Render to override what we call ourselves, e.g. copy the one your PowerShell call sends.
-const WC_USER_AGENT = (process.env.WC_USER_AGENT || '').trim() || ('HallanPortal-WooSync/1.0 (+' + PORTAL_PUBLIC_BASE_URL + ')');
 const WC_EXTRA_HEADER = (process.env.WC_EXTRA_HEADER || '').trim();
 const WC_CACHE_MS = Math.max(1, Number(process.env.WC_CACHE_MINUTES) || 10) * 60 * 1000;
 
@@ -4144,7 +4142,7 @@ async function wcFetchPage(page) {
   const headers = {
     Authorization: 'Basic ' + auth,
     Accept: 'application/json',
-    'User-Agent': WC_USER_AGENT
+    'User-Agent': 'HallanPortal-WooSync/1.0 (+' + PORTAL_PUBLIC_BASE_URL + ')'
   };
   // Optional: lets a Cloudflare rule recognise (and allow) this server.
   // Set WC_EXTRA_HEADER on Render as   Header-Name:value   e.g.  X-Hallan-Sync:abc123secret
