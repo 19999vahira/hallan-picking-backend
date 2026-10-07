@@ -4112,9 +4112,9 @@ app.get('/api/stock/online-data/started', async (req, res) => {
 //  matches it to our products so each row can show Published / Draft / etc.
 //
 //  Render environment variables (Environment tab of THIS backend service):
-//    WC_SITE_URL         e.g. https://www.yourshop.co.uk   (no trailing slash needed)
-//    WC_CONSUMER_KEY     ck_xxxxxxxx   (WooCommerce > Settings > Advanced > REST API)
-//    WC_CONSUMER_SECRET  cs_xxxxxxxx
+//    WC_URL              e.g. https://www.yourshop.co.uk   (no trailing slash needed)
+//    WC_KEY              ck_xxxxxxxx   (WooCommerce > Settings > Advanced > REST API)
+//    WC_SECRET           cs_xxxxxxxx
 //    WC_CACHE_MINUTES    optional, default 10 — how long the product list is cached
 //
 //  Matching: a WooCommerce product matches when its SKU (or its GTIN/UPC/EAN
@@ -4122,9 +4122,10 @@ app.get('/api/stock/online-data/started', async (req, res) => {
 //  catalogue no. / stock no. Leading zeros and spaces are ignored.
 //  Anything with no match is reported as "not_found" (not on the website).
 // ====================================================================
-const WC_SITE_URL = (process.env.WC_SITE_URL || process.env.WOOCOMMERCE_URL || '').trim().replace(/\/+$/, '');
-const WC_KEY = (process.env.WC_CONSUMER_KEY || process.env.WOOCOMMERCE_CONSUMER_KEY || '').trim();
-const WC_SECRET = (process.env.WC_CONSUMER_SECRET || process.env.WOOCOMMERCE_CONSUMER_SECRET || '').trim();
+const WC_SITE_URL = (process.env.WC_URL || process.env.WC_SITE_URL || process.env.WOOCOMMERCE_URL || '').trim().replace(/\/+$/, '');
+const WC_KEY = (process.env.WC_KEY || process.env.WC_CONSUMER_KEY || process.env.WOOCOMMERCE_CONSUMER_KEY || '').trim();
+const WC_SECRET = (process.env.WC_SECRET || process.env.WC_CONSUMER_SECRET || process.env.WOOCOMMERCE_CONSUMER_SECRET || '').trim();
+const WC_EXTRA_HEADER = (process.env.WC_EXTRA_HEADER || '').trim();
 const WC_CACHE_MS = Math.max(1, Number(process.env.WC_CACHE_MINUTES) || 10) * 60 * 1000;
 
 const wcCache = { fetchedAt: 0, map: null, total: 0, error: null, inflight: null };
@@ -4138,13 +4139,24 @@ async function wcFetchPage(page) {
     + '?per_page=100&page=' + page + '&status=any'
     + '&_fields=id,name,sku,status,permalink,global_unique_id';
   const auth = Buffer.from(WC_KEY + ':' + WC_SECRET).toString('base64');
-  const r = await fetch(url, {
-    headers: { Authorization: 'Basic ' + auth, Accept: 'application/json' },
-    signal: AbortSignal.timeout(45000)
-  });
+  const headers = {
+    Authorization: 'Basic ' + auth,
+    Accept: 'application/json',
+    'User-Agent': 'HallanPortal-WooSync/1.0 (+' + PORTAL_PUBLIC_BASE_URL + ')'
+  };
+  // Optional: lets a Cloudflare rule recognise (and allow) this server.
+  // Set WC_EXTRA_HEADER on Render as   Header-Name:value   e.g.  X-Hallan-Sync:abc123secret
+  if (WC_EXTRA_HEADER.includes(':')) {
+    const i = WC_EXTRA_HEADER.indexOf(':');
+    headers[WC_EXTRA_HEADER.slice(0, i).trim()] = WC_EXTRA_HEADER.slice(i + 1).trim();
+  }
+  const r = await fetch(url, { headers, signal: AbortSignal.timeout(45000) });
   if (!r.ok) {
     const t = await r.text().catch(() => '');
-    throw new Error('WooCommerce API ' + r.status + ': ' + t.slice(0, 200));
+    const blocked = /just a moment|cf-chl|cloudflare/i.test(t);
+    throw new Error('WooCommerce API ' + r.status + (blocked
+      ? ': blocked by Cloudflare bot protection — allow this server in Cloudflare (see setup notes)'
+      : ': ' + t.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200)));
   }
   const totalPages = Number(r.headers.get('x-wp-totalpages')) || 1;
   const total = Number(r.headers.get('x-wp-total')) || 0;
