@@ -8563,7 +8563,7 @@ app.get('/api/returns/scan-lookup/:code', async (req, res) => {
   try {
     const item = await withConnection(async conn => {
       const stockResult = await conn.execute(
-        `SELECT s.STOCKID, s.NAME, s.VATID, b.BARCODE
+        `SELECT s.STOCKID, s.NAME, s.VATID, s.QUANTITY, b.BARCODE
          FROM VEBARCODES b JOIN VESTOCK s ON s.STOCKID = b.STOCKID
          WHERE b.BARCODE = :code`,
         { code }
@@ -8604,10 +8604,10 @@ app.get('/api/returns/stock-suppliers/:stockid', async (req, res) => {
       // Name search and Stock Adjusted (Vector) both land here with only a
       // stockid in hand — look up VATID directly off VESTOCK the same way
       // the barcode-scan path does.
-      const vatResult = await conn.execute(`SELECT VATID FROM VESTOCK WHERE STOCKID = :stockid`, { stockid });
+      const vatResult = await conn.execute(`SELECT VATID, QUANTITY FROM VESTOCK WHERE STOCKID = :stockid`, { stockid });
       const vatRows = lower(vatResult.rows);
       const defaultVat = returnsDefaultVatFromVatid(vatRows.length ? vatRows[0].vatid : null);
-      return { suppliers: lower(result.rows), default_vat: defaultVat };
+      return { suppliers: lower(result.rows), default_vat: defaultVat, quantity: vatRows.length ? vatRows[0].quantity : null };
     });
     res.json(out);
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
