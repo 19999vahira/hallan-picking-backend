@@ -484,6 +484,16 @@ function isPortalFullyExempt(req) {
   if (req.path === '/api/portal/login/verify') return true;
   if (req.path.startsWith('/api/staff/')) return true;
   if (req.path.startsWith('/api/management/')) return true;
+  // Restaurant customer flow: customers sign in with their own passcode and
+  // carry a separate 'restaurant' JWT, which the portal (staff) auth below
+  // would reject as the wrong token type -> instant "Session expired".
+  // These routes are protected by restaurantAuthMiddleware instead. The
+  // admin routes (/api/restaurant/admin/*) are NOT exempt and stay behind
+  // the normal staff login.
+  if (req.path === '/api/restaurant/login') return true;
+  if (req.path.startsWith('/api/restaurant/order/')) return true;
+  // Product photos are used as plain <img src> (no Authorization header possible)
+  if (req.method === 'GET' && /^\/api\/stock-images\/[^/]+$/.test(req.path)) return true;
   if (req.path === '/api/restaurant/orders/pending-xml') return true;
   if (/^\/api\/restaurant\/orders\/[^/]+\/mark-exported$/.test(req.path)) return true;
   if (req.path === '/api/vector-import/next') return true;
