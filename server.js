@@ -4136,7 +4136,13 @@ const WC_SITE_URL = (process.env.WC_URL || process.env.WC_SITE_URL || process.en
 const WC_KEY = (process.env.WC_KEY || process.env.WC_CONSUMER_KEY || process.env.WOOCOMMERCE_CONSUMER_KEY || '').trim();
 const WC_SECRET = (process.env.WC_SECRET || process.env.WC_CONSUMER_SECRET || process.env.WOOCOMMERCE_CONSUMER_SECRET || '').trim();
 const WC_EXTRA_HEADER = (process.env.WC_EXTRA_HEADER || '').trim();
+// This is the User-Agent DCS Digital's Cloudflare rule looks for.
+// It is the default, so the env vars no longer have to carry it.
+// Override with WC_USER_AGENT on Render only if Scott changes the rule.
+const WC_USER_AGENT = (process.env.WC_USER_AGENT || 'X-Hallan-Sync').trim();
 const WC_CACHE_MS = Math.max(1, Number(process.env.WC_CACHE_MINUTES) || 10) * 60 * 1000;
+const WC_PAGE_CONCURRENCY = 2;   // pages fetched at once (gentle on Cloudflare / the host)
+const WC_MAX_ATTEMPTS = 4;       // tries per page before giving up
 
 const wcCache = { fetchedAt: 0, map: null, total: 0, error: null, inflight: null };
 
@@ -4144,30 +4150,61 @@ function wcConfigured() { return !!(WC_SITE_URL && WC_KEY && WC_SECRET); }
 function wcNormKey(v) { return String(v == null ? '' : v).trim().toLowerCase().replace(/\s+/g, ''); }
 function wcAltKey(k) { return k.replace(/^0+/, ''); }
 
-async function wcFetchPage(page) {
-  const url = WC_SITE_URL + '/wp-json/wc/v3/products'
-    + '?per_page=100&page=' + page + '&status=any'
-    + '&_fields=id,name,sku,status,permalink,global_unique_id';
+function wcBuildHeaders() {
   const auth = Buffer.from(WC_KEY + ':' + WC_SECRET).toString('base64');
   const headers = {
     Authorization: 'Basic ' + auth,
     Accept: 'application/json',
-    'User-Agent': 'HallanPortal-WooSync/1.0 (+' + PORTAL_PUBLIC_BASE_URL + ')'
+    'User-Agent': WC_USER_AGENT
   };
-  // Optional: lets a Cloudflare rule recognise (and allow) this server.
-  // Set WC_EXTRA_HEADER on Render as   Header-Name:value   e.g.  X-Hallan-Sync:abc123secret
+  // Optional extra header, format  Header-Name:value
+  // (If it is  User-Agent:something  it overrides the default above.)
   if (WC_EXTRA_HEADER.includes(':')) {
     const i = WC_EXTRA_HEADER.indexOf(':');
-    headers[WC_EXTRA_HEADER.slice(0, i).trim()] = WC_EXTRA_HEADER.slice(i + 1).trim();
+    const name = WC_EXTRA_HEADER.slice(0, i).trim();
+    const value = WC_EXTRA_HEADER.slice(i + 1).trim();
+    if (name && value) headers[name] = value;
   }
-  const r = await fetch(url, { headers, signal: AbortSignal.timeout(45000) });
+  return headers;
+}
+
+async function wcFetchPage(page, attempt = 1) {
+  const url = WC_SITE_URL + '/wp-json/wc/v3/products'
+    + '?per_page=100&page=' + page + '&status=any'
+    + '&_fields=id,name,sku,status,permalink,global_unique_id';
+  const headers = wcBuildHeaders();
+
+  let r;
+  try {
+    r = await fetch(url, { headers, signal: AbortSignal.timeout(45000) });
+  } catch (netErr) {
+    // timeout / connection reset: retry
+    if (attempt < WC_MAX_ATTEMPTS) {
+      await new Promise(res => setTimeout(res, attempt * 1500));
+      return wcFetchPage(page, attempt + 1);
+    }
+    throw new Error('WooCommerce page ' + page + ' network error: ' + netErr.message);
+  }
+
   if (!r.ok) {
+    // Transient block, rate limit or server error: wait and retry
+    if ([403, 429, 500, 502, 503, 504].includes(r.status) && attempt < WC_MAX_ATTEMPTS) {
+      await new Promise(res => setTimeout(res, attempt * 1500));
+      return wcFetchPage(page, attempt + 1);
+    }
     const t = await r.text().catch(() => '');
-    const blocked = /just a moment|cf-chl|cloudflare/i.test(t);
-    throw new Error('WooCommerce API ' + r.status + (blocked
-      ? ': blocked by Cloudflare bot protection — allow this server in Cloudflare (see setup notes)'
-      : ': ' + t.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200)));
+    const cfMitigated = r.headers.get('cf-mitigated') || 'none';
+    const looksLikeCloudflare = cfMitigated !== 'none' || /just a moment|cf-chl|attention required/i.test(t);
+    throw new Error(
+      'WooCommerce API ' + r.status + ' on page ' + page
+      + (looksLikeCloudflare ? ' (Cloudflare challenge)' : '')
+      + ' | UA sent: ' + headers['User-Agent']
+      + ' | cf-mitigated: ' + cfMitigated
+      + ' | cf-ray: ' + (r.headers.get('cf-ray') || 'none')
+      + ' | ' + t.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 150)
+    );
   }
+
   const totalPages = Number(r.headers.get('x-wp-totalpages')) || 1;
   const total = Number(r.headers.get('x-wp-total')) || 0;
   const rows = await r.json();
@@ -4179,10 +4216,10 @@ async function wcLoadAllProducts() {
   let all = first.rows;
   const pages = [];
   for (let p = 2; p <= first.totalPages; p++) pages.push(p);
-  // 4 pages at a time keeps us polite to the shop's server
-  for (let i = 0; i < pages.length; i += 4) {
-    const batch = await Promise.all(pages.slice(i, i + 4).map(wcFetchPage));
+  for (let i = 0; i < pages.length; i += WC_PAGE_CONCURRENCY) {
+    const batch = await Promise.all(pages.slice(i, i + WC_PAGE_CONCURRENCY).map(p => wcFetchPage(p)));
     batch.forEach(b => { all = all.concat(b.rows); });
+    await new Promise(res => setTimeout(res, 150)); // short breather between batches
   }
   const map = new Map();
   const put = (key, p) => {
@@ -4199,9 +4236,9 @@ async function wcLoadAllProducts() {
   return { map, total: all.length };
 }
 
-// Returns { map, configured, fetchedAt, total, error }. Never throws — if the
-// website can't be reached we still return the (possibly stale) cache so the
-// page keeps working, with the error reported alongside.
+// Returns { map, configured, fetchedAt, total, error }. Never throws: if the
+// website can't be reached the (possibly stale) cache is returned with the
+// error alongside, so the page keeps working.
 async function wcGetProducts(force) {
   if (!wcConfigured()) return { map: null, configured: false, fetchedAt: 0, total: 0, error: null };
   const fresh = wcCache.map && (Date.now() - wcCache.fetchedAt) < WC_CACHE_MS;
