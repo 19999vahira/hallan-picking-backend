@@ -5858,6 +5858,85 @@ app.post('/api/invoices/match-items', async (req, res) => {
 });
  
 /* ---------------------------------------------------------
+   SUPPLIER FILE CHECK — SAVED STATE
+   Backs the Save / reopen / Refresh buttons on the Received-note
+   "Supplier Check" screen (Automated Check -> CSV / Excel). One saved
+   check per note (SUPPID + RECNOTEID); the whole screen state (parsed
+   invoice lines, tick/cross decisions, edited prices, manual entries) is
+   stored as JSON. Table is created automatically on boot by
+   ensureInvoiceSupplierChecksTable:
+     CREATE TABLE INVOICE_SUPPLIER_CHECKS (
+       SUPPID NUMBER NOT NULL, RECNOTEID VARCHAR2(200) NOT NULL,
+       STATE_JSON CLOB NOT NULL, UPDATED_AT TIMESTAMP DEFAULT SYSTIMESTAMP,
+       UPDATED_BY VARCHAR2(200), PRIMARY KEY (SUPPID, RECNOTEID))
+   --------------------------------------------------------- */
+async function ensureInvoiceSupplierChecksTable() {
+  await withConnection(async conn => {
+    try {
+      await conn.execute(
+        `CREATE TABLE INVOICE_SUPPLIER_CHECKS (
+           SUPPID      NUMBER NOT NULL,
+           RECNOTEID   VARCHAR2(200) NOT NULL,
+           STATE_JSON  CLOB NOT NULL,
+           UPDATED_AT  TIMESTAMP DEFAULT SYSTIMESTAMP,
+           UPDATED_BY  VARCHAR2(200),
+           CONSTRAINT INVOICE_SUPPLIER_CHECKS_PK PRIMARY KEY (SUPPID, RECNOTEID)
+         )`, {}, { autoCommit: true });
+      console.log('[supplier-check] table created');
+    } catch (e) {
+      if (e.errorNum !== 955) console.error('[supplier-check] schema error:', e.message);
+    }
+  });
+}
+
+app.get('/api/invoices/supplier-check/:suppid/:recnoteid', async (req, res) => {
+  try {
+    const row = await withConnection(async conn => {
+      const r = await conn.execute(
+        `SELECT STATE_JSON, UPDATED_AT, UPDATED_BY FROM INVOICE_SUPPLIER_CHECKS
+         WHERE SUPPID = :suppid AND RECNOTEID = :recnoteid`,
+        { suppid: req.params.suppid, recnoteid: String(req.params.recnoteid) }
+      );
+      return lower(r.rows)[0] || null;
+    });
+    if (!row) return res.json({ saved: false });
+    const json = await clobToString(row.state_json);
+    res.json({ saved: true, state: JSON.parse(json), updated_at: row.updated_at, updated_by: row.updated_by });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.put('/api/invoices/supplier-check/:suppid/:recnoteid', async (req, res) => {
+  const { state, updated_by } = req.body || {};
+  if (!state || typeof state !== 'object') return res.status(400).json({ error: 'state is required' });
+  try {
+    await withConnection(conn => conn.execute(
+      `MERGE INTO INVOICE_SUPPLIER_CHECKS t
+       USING (SELECT :suppid AS SUPPID, :recnoteid AS RECNOTEID FROM DUAL) s
+       ON (t.SUPPID = s.SUPPID AND t.RECNOTEID = s.RECNOTEID)
+       WHEN MATCHED THEN UPDATE SET t.STATE_JSON = :json, t.UPDATED_AT = SYSTIMESTAMP, t.UPDATED_BY = :by
+       WHEN NOT MATCHED THEN INSERT (SUPPID, RECNOTEID, STATE_JSON, UPDATED_BY)
+         VALUES (:suppid, :recnoteid, :json, :by)`,
+      {
+        suppid: req.params.suppid, recnoteid: String(req.params.recnoteid),
+        json: { val: JSON.stringify(state), type: oracledb.CLOB },
+        by: updated_by || null
+      },
+      { autoCommit: true }
+    ));
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.delete('/api/invoices/supplier-check/:suppid/:recnoteid', async (req, res) => {
+  try {
+    await withConnection(conn => conn.execute(
+      `DELETE FROM INVOICE_SUPPLIER_CHECKS WHERE SUPPID = :suppid AND RECNOTEID = :recnoteid`,
+      { suppid: req.params.suppid, recnoteid: String(req.params.recnoteid) }, { autoCommit: true }));
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+/* ---------------------------------------------------------
    RETAIL LISTS (Making List + Picking List workflow)
    Requires RETAIL_LISTS and RETAIL_LIST_ITEMS tables — see retail_schema.sql
    RETAIL_LIST_ITEMS now also needs a QTY_PICKED column — see the
@@ -10066,6 +10145,7 @@ initPool()
     await ensureReturnsTables();
     await ensureStockAdjustmentsTable();
     await ensureOnlineDataChecksTable();
+    await ensureInvoiceSupplierChecksTable();
     await ensureWarehouseDamageTables();
     await ensureWarehouseDamagePriceColumns();
     await ensureWarehouseDamageLocationColumn();
