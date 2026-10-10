@@ -5416,7 +5416,11 @@ app.get('/api/invoices/notes/:suppid/:recnoteid/items', async (req, res) => {
   try {
     const result = await withConnection(conn => conn.execute(
       `SELECT g.STOCKID, g.STOCK_NAME, g.QTY, g.NET_VALUE, g.VAT_VALUE, g.RETAIL_PRICE, g.ONLINE_PRICE,
-              g.PACK_SIZE, g.VATID, d.NAME AS DEPARTMENT_NAME, d.MIN_MARGIN_PCT AS DEPT_MIN_MARGIN_PCT
+              g.PACK_SIZE, g.VATID, d.NAME AS DEPARTMENT_NAME, d.MIN_MARGIN_PCT AS DEPT_MIN_MARGIN_PCT,
+              (SELECT MAX(ss.CATNO) FROM SUPPLIER_STOCK ss
+                WHERE ss.STOCKID = g.STOCKID AND ss.SUPPID = g.SUPPID) AS CATNO,
+              (SELECT LISTAGG(b.BARCODE, ', ') WITHIN GROUP (ORDER BY b.BARCODE)
+                 FROM VEBARCODES b WHERE b.STOCKID = g.STOCKID) AS BARCODE
        FROM GOODS_RECEIVED_NOTES g
        LEFT JOIN VESTOCK s ON s.STOCKID = g.STOCKID
        LEFT JOIN VEDEPTS d ON d.DEPTID = s.DEPTID
@@ -5435,6 +5439,8 @@ app.get('/api/invoices/notes/:suppid/:recnoteid/items', async (req, res) => {
       online_price: r.online_price,
       pack_size: r.pack_size,
       vatid: r.vatid,
+      catno: r.catno || '',
+      barcode: r.barcode || '',
       department_name: r.department_name || 'Other',
       min_margin_pct: r.dept_min_margin_pct !== null && r.dept_min_margin_pct !== undefined
         ? Number(r.dept_min_margin_pct) : 38
