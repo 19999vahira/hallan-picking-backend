@@ -4462,6 +4462,16 @@ app.post('/api/stock/online-data/items/:stockid/reopen', async (req, res) => {
 //    SHOPIFY_SYNC_STOCK       1 = also push stock quantity (needs SHOPIFY_LOCATION_ID + write_inventory scope)
 //    SHOPIFY_LOCATION_ID      numeric location id (Shopify admin > Settings > Locations > click the location > number in the URL)
 //    SHOPIFY_CACHE_MINUTES    default 10 — how long the Shopify product list is cached
+//    SHOPIFY_STOCK_SYNC_MINUTES   default 5 — how often changed stock is pushed to Shopify in the
+//                                 background (only runs when SHOPIFY_SYNC_STOCK=1 and SHOPIFY_LOCATION_ID is set).
+//                                 0 = background sync off (stock then only goes out when a product is pushed)
+//    SHOPIFY_STOCK_FULL_SYNC_HOURS  default 6 — every this many hours ALL linked products are re-sent, not just
+//                                 the changed ones, to correct any drift (0 = never)
+//
+//  CONTINUOUS STOCK SYNC: every SHOPIFY_STOCK_SYNC_MINUTES the server compares each linked product's EPOS
+//  quantity (VESTOCK.QUANTITY) with the quantity last sent (SHOPIFY_SYNC.LAST_QTY) and sends only the
+//  differences to Shopify. Products not yet sent to Shopify (no row in SHOPIFY_SYNC) are not touched.
+//  Status + manual trigger: GET /api/stock/shopify/stock-sync/status, POST /api/stock/shopify/stock-sync/run (admin).
 //
 //  What gets sent:  title (new products only), SKU, barcode, price, product type
 //  (= our department), optionally stock quantity.  On an UPDATE only price,
@@ -4507,6 +4517,17 @@ const SHOPIFY_LOCATION_GID = (() => {
 })();
 const SH_CACHE_MS = Math.max(1, Number(process.env.SHOPIFY_CACHE_MINUTES) || 10) * 60 * 1000;
 const SH_MAX_PUSH_PER_REQUEST = 25;
+const SH_STOCK_SYNC_MS = (() => {
+  const raw = process.env.SHOPIFY_STOCK_SYNC_MINUTES;
+  const n = (raw === undefined || raw === '') ? 5 : Number(raw);
+  return isFinite(n) && n > 0 ? Math.max(1, n) * 60 * 1000 : 0;
+})();
+const SH_STOCK_FULL_SYNC_MS = (() => {
+  const raw = process.env.SHOPIFY_STOCK_FULL_SYNC_HOURS;
+  const n = (raw === undefined || raw === '') ? 6 : Number(raw);
+  return isFinite(n) && n > 0 ? n * 3600 * 1000 : 0;
+})();
+const SH_STOCK_BATCH = 100;   // inventorySetQuantities accepts up to 250 per call
 
 const shToken = { value: '', expiresAt: 0, inflight: null };
 const shCache = { fetchedAt: 0, map: null, byVariant: null, total: 0, error: null, inflight: null };
@@ -4535,6 +4556,11 @@ async function ensureShopifySyncTable() {
        LAST_ACTION               VARCHAR2(20)
      )`
   ];
+  // Added for the continuous stock sync: the quantity last sent to Shopify, and when.
+  const columns = [
+    `ALTER TABLE SHOPIFY_SYNC ADD (LAST_QTY NUMBER)`,
+    `ALTER TABLE SHOPIFY_SYNC ADD (LAST_QTY_AT TIMESTAMP)`
+  ];
   await withConnection(async conn => {
     for (const sql of statements) {
       try {
@@ -4543,6 +4569,15 @@ async function ensureShopifySyncTable() {
       } catch (e) {
         // 955 = object already exists (made on an earlier boot) — expected.
         if (e.errorNum !== 955) console.error('[shopify] schema error:', e.message);
+      }
+    }
+    for (const sql of columns) {
+      try {
+        await conn.execute(sql, {}, { autoCommit: true });
+        console.log('[shopify] applied:', sql.trim());
+      } catch (e) {
+        // 1430 = column already exists (made on an earlier boot) — expected.
+        if (e.errorNum !== 1430) console.error('[shopify] schema error:', e.message);
       }
     }
   });
@@ -4794,16 +4829,19 @@ async function shSaveLink(stockid, ids, by, action) {
   await withConnection(async conn => {
     const up = await conn.execute(
       `UPDATE SHOPIFY_SYNC SET SHOPIFY_PRODUCT_ID = :pid, SHOPIFY_VARIANT_ID = :vid, SHOPIFY_INVENTORY_ITEM_ID = :iid,
-              SKU = :sku, LAST_PUSHED_AT = SYSTIMESTAMP, LAST_PUSHED_BY = :byu, LAST_ACTION = :act
+              SKU = :sku, LAST_PUSHED_AT = SYSTIMESTAMP, LAST_PUSHED_BY = :byu, LAST_ACTION = :act,
+              LAST_QTY = NVL(:qty, LAST_QTY), LAST_QTY_AT = CASE WHEN :qty2 IS NULL THEN LAST_QTY_AT ELSE SYSTIMESTAMP END
        WHERE STOCKID = :id`,
-      { pid: ids.productId, vid: ids.variantId, iid: ids.inventoryItemId || null, sku: ids.sku || null, byu: by, act: action, id: stockid },
+      { pid: ids.productId, vid: ids.variantId, iid: ids.inventoryItemId || null, sku: ids.sku || null, byu: by, act: action,
+        qty: ids.qty === undefined ? null : ids.qty, qty2: ids.qty === undefined ? null : ids.qty, id: stockid },
       { autoCommit: true }
     );
     if (!up.rowsAffected) {
       await conn.execute(
-        `INSERT INTO SHOPIFY_SYNC (STOCKID, SHOPIFY_PRODUCT_ID, SHOPIFY_VARIANT_ID, SHOPIFY_INVENTORY_ITEM_ID, SKU, LAST_PUSHED_AT, LAST_PUSHED_BY, LAST_ACTION)
-         VALUES (:id, :pid, :vid, :iid, :sku, SYSTIMESTAMP, :byu, :act)`,
-        { id: stockid, pid: ids.productId, vid: ids.variantId, iid: ids.inventoryItemId || null, sku: ids.sku || null, byu: by, act: action },
+        `INSERT INTO SHOPIFY_SYNC (STOCKID, SHOPIFY_PRODUCT_ID, SHOPIFY_VARIANT_ID, SHOPIFY_INVENTORY_ITEM_ID, SKU, LAST_PUSHED_AT, LAST_PUSHED_BY, LAST_ACTION, LAST_QTY, LAST_QTY_AT)
+         VALUES (:id, :pid, :vid, :iid, :sku, SYSTIMESTAMP, :byu, :act, :qty, CASE WHEN :qty2 IS NULL THEN NULL ELSE SYSTIMESTAMP END)`,
+        { id: stockid, pid: ids.productId, vid: ids.variantId, iid: ids.inventoryItemId || null, sku: ids.sku || null, byu: by, act: action,
+          qty: ids.qty === undefined ? null : ids.qty, qty2: ids.qty === undefined ? null : ids.qty },
         { autoCommit: true }
       );
     }
@@ -4855,6 +4893,7 @@ async function shPushOne(r, by) {
   if (upd.userErrors && upd.userErrors.length) throw new Error(shUserErrors(upd.userErrors));
 
   // 3) Stock quantity (optional)
+  let qtySent;   // stays undefined unless Shopify accepted the quantity, so LAST_QTY is only set for real
   if (SHOPIFY_SYNC_STOCK) {
     if (!SHOPIFY_LOCATION_GID) warning = 'Stock not sent: SHOPIFY_LOCATION_ID is not set';
     else if (!inventoryItemId) warning = 'Stock not sent: Shopify returned no inventory item';
@@ -4865,14 +4904,181 @@ async function shPushOne(r, by) {
           quantities: [{ inventoryItemId, locationId: SHOPIFY_LOCATION_GID, quantity: p.qty }]
         } })).inventorySetQuantities;
         if (inv.userErrors && inv.userErrors.length) warning = 'Stock not sent: ' + shUserErrors(inv.userErrors);
+        else qtySent = p.qty;
       } catch (e) { warning = 'Stock not sent: ' + e.message; }
     }
   }
 
-  await shSaveLink(p.stockid, { productId, variantId, inventoryItemId, sku: p.sku }, by, action);
+  await shSaveLink(p.stockid, { productId, variantId, inventoryItemId, sku: p.sku, qty: qtySent }, by, action);
   shCachePut([p.sku, ...p.candidates], { productId, variantId, status, url, adminUrl: shAdminUrl(productId) });
   return { action, status, url, price: p.price, warning };
 }
+
+// ====================================================================
+//  CONTINUOUS STOCK SYNC (EPOS quantity -> Shopify available quantity)
+//  Runs in the background every SHOPIFY_STOCK_SYNC_MINUTES. Only products that
+//  have already been sent to Shopify (rows in SHOPIFY_SYNC) are touched, and
+//  only those whose quantity differs from LAST_QTY (the last quantity we sent)
+//  — plus everything every SHOPIFY_STOCK_FULL_SYNC_HOURS to correct drift.
+// ====================================================================
+const shStockSync = {
+  enabled: false, running: false,
+  lastStartedAt: null, lastFinishedAt: null, lastDurationMs: null, lastMode: null,
+  lastChecked: 0, lastChanged: 0, lastSent: 0, lastFailed: 0, lastError: null, lastFailures: [],
+  lastFullAt: 0, totalSent: 0, failedUntil: new Map()   // stockid -> time before which we don't retry a failing product
+};
+const SH_STOCK_RETRY_FAILED_MS = 60 * 60 * 1000;
+
+const SH_INVENTORY_ITEM_TRACK = `mutation($id:ID!,$input:InventoryItemInput!){
+  inventoryItemUpdate(id:$id, input:$input){ inventoryItem{ id tracked } userErrors{ field message } }
+}`;
+const SH_INVENTORY_ACTIVATE = `mutation($itemId:ID!,$locationId:ID!){
+  inventoryActivate(inventoryItemId:$itemId, locationId:$locationId){ inventoryLevel{ id } userErrors{ field message } }
+}`;
+
+function shSetQuantitiesInput(items) {
+  return { name: 'available', reason: 'correction', ignoreCompareQuantity: true,
+           quantities: items.map(i => ({ inventoryItemId: i.iid, locationId: SHOPIFY_LOCATION_GID, quantity: i.qty })) };
+}
+
+// Sends one batch. Returns { ok: [items], failed: [{item, error}] }. If a batch is rejected as a whole
+// (one bad product spoils it), each product is retried on its own so the good ones still go through.
+async function shSendStockBatch(items) {
+  try {
+    const inv = (await shGraphQL(SH_INVENTORY_SET, { input: shSetQuantitiesInput(items) })).inventorySetQuantities;
+    if (!(inv.userErrors && inv.userErrors.length)) return { ok: items, failed: [] };
+    if (items.length === 1) return { ok: [], failed: [{ item: items[0], error: shUserErrors(inv.userErrors), fixable: true }] };
+  } catch (e) {
+    if (items.length === 1) return { ok: [], failed: [{ item: items[0], error: e.message, fixable: false }] };
+  }
+  const ok = [], failed = [];
+  for (const it of items) {
+    const r = await shSendStockBatch([it]);
+    ok.push(...r.ok); failed.push(...r.failed);
+  }
+  return { ok, failed };
+}
+
+// A product that Shopify refuses to take stock for is usually "not tracked" or "not stocked at this
+// location" (e.g. created before stock sync was switched on). Fix both once, then try again.
+async function shMakeStockable(item) {
+  const t = (await shGraphQL(SH_INVENTORY_ITEM_TRACK, { id: item.iid, input: { tracked: true } })).inventoryItemUpdate;
+  if (t.userErrors && t.userErrors.length) throw new Error(shUserErrors(t.userErrors));
+  const a = (await shGraphQL(SH_INVENTORY_ACTIVATE, { itemId: item.iid, locationId: SHOPIFY_LOCATION_GID })).inventoryActivate;
+  if (a.userErrors && a.userErrors.length) throw new Error(shUserErrors(a.userErrors));
+}
+
+async function shSyncStockOnce(opts) {
+  opts = opts || {};
+  if (!SHOPIFY_SYNC_STOCK || !SHOPIFY_LOCATION_GID || !shConfigured()) return { skipped: 'not enabled' };
+  if (shStockSync.running) return { skipped: 'already running' };
+  shStockSync.running = true;
+  const started = Date.now();
+  shStockSync.lastStartedAt = new Date(started).toISOString();
+  try {
+    const full = !!opts.full || (SH_STOCK_FULL_SYNC_MS > 0 && started - shStockSync.lastFullAt >= SH_STOCK_FULL_SYNC_MS);
+    const rows = lower((await withConnection(conn => conn.execute(
+      `SELECT l.STOCKID, l.SHOPIFY_INVENTORY_ITEM_ID, l.LAST_QTY, s.QUANTITY
+         FROM SHOPIFY_SYNC l JOIN VESTOCK s ON s.STOCKID = l.STOCKID
+        WHERE l.SHOPIFY_INVENTORY_ITEM_ID IS NOT NULL`
+    ))).rows);
+
+    const todo = [];
+    for (const r of rows) {
+      const qty = Math.max(0, Math.floor(Number(r.quantity) || 0));
+      const last = (r.last_qty === null || r.last_qty === undefined) ? null : Number(r.last_qty);
+      if (!full && last !== null && last === qty) continue;
+      const blockedUntil = shStockSync.failedUntil.get(Number(r.stockid));
+      if (blockedUntil && blockedUntil > started && !full) continue;
+      todo.push({ stockid: Number(r.stockid), iid: r.shopify_inventory_item_id, qty });
+    }
+
+    const okItems = [], failures = [];
+    for (let i = 0; i < todo.length; i += SH_STOCK_BATCH) {
+      const res = await shSendStockBatch(todo.slice(i, i + SH_STOCK_BATCH));
+      okItems.push(...res.ok);
+      for (const f of res.failed) {
+        let err = f.error;
+        if (f.fixable) {   // one repair attempt: track + activate at the location, then resend
+          try {
+            await shMakeStockable(f.item);
+            const retry = await shSendStockBatch([f.item]);
+            if (retry.ok.length) { okItems.push(f.item); continue; }
+            err = retry.failed[0] ? retry.failed[0].error : err;
+          } catch (e) { err = err + ' (repair failed: ' + e.message + ')'; }
+        }
+        failures.push({ stockid: f.item.stockid, error: err });
+        shStockSync.failedUntil.set(f.item.stockid, Date.now() + SH_STOCK_RETRY_FAILED_MS);
+      }
+    }
+
+    if (okItems.length) {
+      await withConnection(conn => conn.executeMany(
+        `UPDATE SHOPIFY_SYNC SET LAST_QTY = :q, LAST_QTY_AT = SYSTIMESTAMP WHERE STOCKID = :id`,
+        okItems.map(i => ({ q: i.qty, id: i.stockid })),
+        { autoCommit: true }
+      ));
+      okItems.forEach(i => shStockSync.failedUntil.delete(i.stockid));
+    }
+
+    if (full) shStockSync.lastFullAt = started;
+    shStockSync.lastMode = full ? 'full' : 'changes';
+    shStockSync.lastChecked = rows.length;
+    shStockSync.lastChanged = todo.length;
+    shStockSync.lastSent = okItems.length;
+    shStockSync.lastFailed = failures.length;
+    shStockSync.lastFailures = failures.slice(0, 20);
+    shStockSync.lastError = null;
+    shStockSync.totalSent += okItems.length;
+    if (todo.length || failures.length) {
+      console.log('[shopify] stock sync (' + shStockSync.lastMode + '): checked ' + rows.length + ', sent ' + okItems.length + ', failed ' + failures.length);
+      failures.slice(0, 5).forEach(f => console.error('[shopify] stock sync failed for stock ' + f.stockid + ':', f.error));
+    }
+    return { mode: shStockSync.lastMode, checked: rows.length, sent: okItems.length, failed: failures.length };
+  } catch (e) {
+    shStockSync.lastError = e.message;
+    console.error('[shopify] stock sync error:', e.message);
+    return { error: e.message };
+  } finally {
+    shStockSync.running = false;
+    shStockSync.lastFinishedAt = new Date().toISOString();
+    shStockSync.lastDurationMs = Date.now() - started;
+  }
+}
+
+// Called once from the boot sequence. Never throws; never blocks startup.
+function startShopifyStockSync() {
+  if (!shConfigured()) return console.log('[shopify] stock sync not started: Shopify is not configured');
+  if (!SHOPIFY_SYNC_STOCK) return console.log('[shopify] stock sync not started: SHOPIFY_SYNC_STOCK is not 1');
+  if (!SHOPIFY_LOCATION_GID) return console.log('[shopify] stock sync not started: SHOPIFY_LOCATION_ID is not set');
+  if (!SH_STOCK_SYNC_MS) return console.log('[shopify] stock sync not started: SHOPIFY_STOCK_SYNC_MINUTES is 0');
+  shStockSync.enabled = true;
+  console.log('[shopify] stock sync every ' + (SH_STOCK_SYNC_MS / 60000) + ' min'
+    + (SH_STOCK_FULL_SYNC_MS ? ', full re-send every ' + (SH_STOCK_FULL_SYNC_MS / 3600000) + ' h' : ''));
+  setTimeout(() => shSyncStockOnce().catch(() => {}), 30 * 1000);   // first pass shortly after boot
+  setInterval(() => shSyncStockOnce().catch(() => {}), SH_STOCK_SYNC_MS);
+}
+
+app.get('/api/stock/shopify/stock-sync/status', (req, res) => {
+  res.json({
+    enabled: shStockSync.enabled, running: shStockSync.running,
+    every_minutes: SH_STOCK_SYNC_MS / 60000, full_resync_hours: SH_STOCK_FULL_SYNC_MS / 3600000,
+    last_started_at: shStockSync.lastStartedAt, last_finished_at: shStockSync.lastFinishedAt,
+    last_duration_ms: shStockSync.lastDurationMs, last_mode: shStockSync.lastMode,
+    last_checked: shStockSync.lastChecked, last_changed: shStockSync.lastChanged,
+    last_sent: shStockSync.lastSent, last_failed: shStockSync.lastFailed,
+    last_failures: shStockSync.lastFailures, last_error: shStockSync.lastError,
+    total_sent_since_boot: shStockSync.totalSent,
+    blocked_products: shStockSync.failedUntil.size
+  });
+});
+
+// Run a pass right now. Body: { full: true } re-sends every linked product, not just the changed ones.
+app.post('/api/stock/shopify/stock-sync/run', requirePortalAdmin, async (req, res) => {
+  if (!shConfigured()) return res.status(400).json({ error: 'Shopify is not set up yet' });
+  if (!SHOPIFY_SYNC_STOCK || !SHOPIFY_LOCATION_GID) return res.status(400).json({ error: 'Set SHOPIFY_SYNC_STOCK=1 and SHOPIFY_LOCATION_ID first' });
+  res.json(await shSyncStockOnce({ full: !!(req.body && req.body.full) }));
+});
 
 // ---- Connection check (handy when setting up): who are we connected to, and what are we allowed to do? ----
 app.get('/api/stock/shopify/status', async (req, res) => {
@@ -10948,6 +11154,8 @@ initPool()
     setInterval(pollWholesaleWhatsappSchedules, WHOLESALE_WA_SCHEDULE_POLL_MS);
     // Wholesale flyer webpage publish schedule runner — same reasoning as above.
     setInterval(pollWholesaleFlyerWebpageSchedules, WHOLESALE_FLYER_WEB_SCHEDULE_POLL_MS);
+    // Shopify continuous stock sync (EPOS quantity -> Shopify). Needs SHOPIFY_SYNC_STOCK=1 + SHOPIFY_LOCATION_ID.
+    startShopifyStockSync();
   })
   .catch(err => {
     console.error('Failed to create Oracle pool:', err);
