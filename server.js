@@ -1,4 +1,3 @@
-require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
 let compression;
@@ -5938,6 +5937,256 @@ app.delete('/api/invoices/supplier-check/:suppid/:recnoteid', async (req, res) =
 });
 
 /* ---------------------------------------------------------
+   NEW ITEMS (Invoices > New Items) — saved lists + send to Vector.
+   Each list is a named bundle of brand-new products (not yet in Vector).
+   "Update" validates every item against the live Vector-synced data,
+   builds ONE CSV in a fixed column order and queues it as IMPORT_TYPE
+   'NEWITEM' through the same VECTOR_IMPORT_QUEUE the other imports use,
+   so the till's poller + watcher pick it up exactly like Create Invoice.
+
+   NEWITEM CSV COLUMN ORDER (this is what File Import Settings must be
+   set to on the till, for this import only — columns 1-7 are identical
+   to the existing RETAIL/WHOLESALE layout, so nothing existing moves):
+     1 Stock Description   2 Pack Size      3 Cost Price (NET)
+     4 Retail Price (inc VAT)  5 EAN Barcode   6 Department Name
+     7 Supplier Name       8 Catalogue No.  9 Size    10 VAT Rate
+     End Field or Column = 11
+   Requires NEW_ITEM_LISTS (created automatically on boot).
+   --------------------------------------------------------- */
+const NEW_ITEM_IMPORT_FILE_NAME = 'hallan_new_items_import.csv'; // fixed name — the till's watcher looks for this exact filename
+const NEW_ITEM_STANDARD_VAT = 0.20;
+const NEW_ITEM_VAT_NAMES = ['Zero Rate', 'Standard Rate'];
+
+async function ensureNewItemListsTable() {
+  await withConnection(async conn => {
+    try {
+      await conn.execute(
+        `CREATE TABLE NEW_ITEM_LISTS (
+           LIST_ID     NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+           LIST_NAME   VARCHAR2(200) NOT NULL,
+           ITEMS_JSON  CLOB,
+           ITEM_COUNT  NUMBER DEFAULT 0 NOT NULL,
+           STATUS      VARCHAR2(20) DEFAULT 'OPEN' NOT NULL,
+           QUEUE_ID    NUMBER,
+           SENT_AT     TIMESTAMP,
+           CREATED_BY  VARCHAR2(200),
+           UPDATED_BY  VARCHAR2(200),
+           CREATED_AT  TIMESTAMP DEFAULT SYSTIMESTAMP,
+           UPDATED_AT  TIMESTAMP DEFAULT SYSTIMESTAMP
+         )`, {}, { autoCommit: true });
+      console.log('[new-items] table created');
+    } catch (e) {
+      if (e.errorNum !== 955) console.error('[new-items] schema error:', e.message);
+    }
+  });
+}
+
+function newItemText(v, max) {
+  return String(v === undefined || v === null ? '' : v).replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
+}
+function newItemNum(v) {
+  if (v === undefined || v === null || v === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+function newItemCleanItems(raw) {
+  if (!Array.isArray(raw)) return [];
+  return raw.slice(0, 500).map((r, i) => {
+    r = r || {};
+    return {
+      uid: newItemText(r.uid, 40) || ('n' + i),
+      description: newItemText(r.description, 200),
+      barcode: newItemText(r.barcode, 30).replace(/\s+/g, ''),
+      size: newItemText(r.size, 50),
+      department: newItemText(r.department, 200),
+      vat: newItemText(r.vat, 20),
+      supplier: newItemText(r.supplier, 200),
+      catalogue_no: newItemText(r.catalogue_no, 60),
+      pack_size: newItemNum(r.pack_size),
+      cost_net: newItemNum(r.cost_net),
+      retail_inc: newItemNum(r.retail_inc),
+      margin: newItemNum(r.margin),
+      markup: newItemNum(r.markup),
+      quantity: newItemNum(r.quantity),
+      driver: ['retail', 'margin', 'markup'].includes(r.driver) ? r.driver : 'retail'
+    };
+  });
+}
+function newItemMoney(n) {
+  const r2 = Math.round(n * 100) / 100;
+  return Math.abs(r2 - n) < 1e-9 ? r2.toFixed(2) : String(Number(n.toFixed(4)));
+}
+function newItemInClause(prefix, values, binds) {
+  return values.map((v, i) => { binds[prefix + i] = v; return ':' + prefix + i; }).join(',');
+}
+
+app.get('/api/invoices/new-item-lists', async (req, res) => {
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT LIST_ID, LIST_NAME, ITEM_COUNT, STATUS, SENT_AT, UPDATED_AT, UPDATED_BY
+       FROM NEW_ITEM_LISTS ORDER BY UPDATED_AT DESC FETCH FIRST 200 ROWS ONLY`));
+    res.json({ lists: lower(result.rows) });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.get('/api/invoices/new-item-lists/:id', async (req, res) => {
+  const id = Number(req.params.id);
+  if (!id) return res.status(400).json({ error: 'valid list id is required' });
+  try {
+    const row = await withConnection(async conn => {
+      const r = await conn.execute(
+        `SELECT LIST_ID, LIST_NAME, ITEMS_JSON, STATUS, SENT_AT, UPDATED_AT FROM NEW_ITEM_LISTS WHERE LIST_ID = :id`, { id });
+      return lower(r.rows)[0] || null;
+    });
+    if (!row) return res.status(404).json({ error: 'List not found' });
+    const json = row.items_json ? await clobToString(row.items_json) : '[]';
+    let items = [];
+    try { items = JSON.parse(json || '[]'); } catch (e) { items = []; }
+    res.json({ list_id: row.list_id, list_name: row.list_name, status: row.status, sent_at: row.sent_at, updated_at: row.updated_at, items });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/invoices/new-item-lists', async (req, res) => {
+  const name = newItemText((req.body || {}).name, 200);
+  if (!name) return res.status(400).json({ error: 'A list name is required' });
+  const items = newItemCleanItems((req.body || {}).items);
+  const by = (req.portalUser && req.portalUser.name) || null;
+  try {
+    const id = await withConnection(async conn => {
+      const r = await conn.execute(
+        `INSERT INTO NEW_ITEM_LISTS (LIST_NAME, ITEMS_JSON, ITEM_COUNT, CREATED_BY, UPDATED_BY)
+         VALUES (:name, :json, :cnt, :by, :by)
+         RETURNING LIST_ID INTO :id`,
+        { name, json: { val: JSON.stringify(items), type: oracledb.CLOB }, cnt: items.length, by,
+          id: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT } },
+        { autoCommit: true });
+      return r.outBinds.id[0];
+    });
+    res.json({ ok: true, list_id: id, item_count: items.length });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.put('/api/invoices/new-item-lists/:id', async (req, res) => {
+  const id = Number(req.params.id);
+  if (!id) return res.status(400).json({ error: 'valid list id is required' });
+  const name = newItemText((req.body || {}).name, 200);
+  if (!name) return res.status(400).json({ error: 'A list name is required' });
+  const items = newItemCleanItems((req.body || {}).items);
+  const by = (req.portalUser && req.portalUser.name) || null;
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `UPDATE NEW_ITEM_LISTS SET LIST_NAME = :name, ITEMS_JSON = :json, ITEM_COUNT = :cnt,
+              UPDATED_BY = :by, UPDATED_AT = SYSTIMESTAMP WHERE LIST_ID = :id`,
+      { name, json: { val: JSON.stringify(items), type: oracledb.CLOB }, cnt: items.length, by, id },
+      { autoCommit: true }));
+    if (!result.rowsAffected) return res.status(404).json({ error: 'List not found' });
+    res.json({ ok: true, item_count: items.length });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// Validates the SAVED list, builds the NEWITEM CSV and queues it. Always
+// re-reads the list from the database (never trusts the browser's copy), and
+// checks department / supplier names against the real Vector-synced tables so
+// a typo can't silently create a stray department or supplier on import.
+app.post('/api/invoices/new-item-lists/:id/send', async (req, res) => {
+  const id = Number(req.params.id);
+  if (!id) return res.status(400).json({ error: 'valid list id is required' });
+  const force = !!(req.body && req.body.force);
+  try {
+    const row = await withConnection(async conn => {
+      const r = await conn.execute(
+        `SELECT LIST_NAME, ITEMS_JSON, STATUS, SENT_AT FROM NEW_ITEM_LISTS WHERE LIST_ID = :id`, { id });
+      return lower(r.rows)[0] || null;
+    });
+    if (!row) return res.status(404).json({ error: 'List not found' });
+    if (row.status === 'SENT' && !force) {
+      return res.status(409).json({ error: 'This list has already been sent to Vector', already_sent: true, sent_at: row.sent_at });
+    }
+    let items = [];
+    try { items = newItemCleanItems(JSON.parse(await clobToString(row.items_json) || '[]')); } catch (e) { items = []; }
+    if (items.length === 0) return res.status(400).json({ error: 'The list has no items' });
+
+    const [deptRows, suppRows] = await withConnection(async conn => {
+      const d = await conn.execute(`SELECT NAME FROM VEDEPTS`);
+      const s = await conn.execute(`SELECT NAME FROM SUPPLIERS`);
+      return [d, s];
+    });
+    const deptMap = new Map(lower(deptRows.rows).map(d => [String(d.name).trim().toUpperCase(), String(d.name).trim()]));
+    const suppMap = new Map(lower(suppRows.rows).map(s => [String(s.name).trim().toUpperCase(), String(s.name).trim()]));
+
+    // Barcodes / names that already exist in Vector (as last synced to Oracle)
+    const barcodes = [...new Set(items.map(i => i.barcode).filter(Boolean))];
+    const names = [...new Set(items.map(i => i.description.toUpperCase()).filter(Boolean))];
+    const existingBarcodes = new Set();
+    const existingNames = new Set();
+    await withConnection(async conn => {
+      for (let i = 0; i < barcodes.length; i += 500) {
+        const binds = {};
+        const r = await conn.execute(`SELECT BARCODE FROM VEBARCODES WHERE BARCODE IN (${newItemInClause('b', barcodes.slice(i, i + 500), binds)})`, binds);
+        lower(r.rows).forEach(x => existingBarcodes.add(String(x.barcode)));
+      }
+      for (let i = 0; i < names.length; i += 500) {
+        const binds = {};
+        const r = await conn.execute(`SELECT UPPER(TRIM(NAME)) AS NKEY FROM VESTOCK WHERE UPPER(TRIM(NAME)) IN (${newItemInClause('n', names.slice(i, i + 500), binds)})`, binds);
+        lower(r.rows).forEach(x => existingNames.add(String(x.nkey)));
+      }
+    });
+
+    const seenBarcodes = new Map();
+    const seenNames = new Map();
+    const problems = [];
+    const csvRows = [];
+    items.forEach((it, idx) => {
+      const msgs = [];
+      if (!it.description) msgs.push('Description is required');
+      if (!it.barcode) msgs.push('Barcode is required');
+      else if (!/^\d{4,14}$/.test(it.barcode)) msgs.push('Barcode must be digits only (4-14 digits)');
+      const dept = deptMap.get(it.department.toUpperCase());
+      if (!it.department) msgs.push('Department is required');
+      else if (!dept) msgs.push('Department "' + it.department + '" does not exist in Vector — pick one from the list');
+      const supp = suppMap.get(it.supplier.toUpperCase());
+      if (!it.supplier) msgs.push('Supplier is required');
+      else if (!supp) msgs.push('Supplier "' + it.supplier + '" does not exist in Vector — pick one from the list');
+      if (!NEW_ITEM_VAT_NAMES.includes(it.vat)) msgs.push('VAT Rate must be Zero Rate or Standard Rate');
+      if (!(it.pack_size > 0)) msgs.push('Pack Size must be more than 0');
+      if (it.cost_net === null || it.cost_net < 0) msgs.push('Item Cost NET is required');
+      if (it.retail_inc === null || !(it.retail_inc > 0)) msgs.push('Retail Price inc VAT is required');
+      if (it.barcode) {
+        if (existingBarcodes.has(it.barcode)) msgs.push('Barcode ' + it.barcode + ' already exists in Vector');
+        if (seenBarcodes.has(it.barcode)) msgs.push('Barcode ' + it.barcode + ' is used again on row ' + seenBarcodes.get(it.barcode));
+        else seenBarcodes.set(it.barcode, idx + 1);
+      }
+      if (it.description) {
+        const nk = it.description.toUpperCase();
+        if (existingNames.has(nk)) msgs.push('An item called "' + it.description + '" already exists in Vector');
+        if (seenNames.has(nk)) msgs.push('Same description as row ' + seenNames.get(nk));
+        else seenNames.set(nk, idx + 1);
+      }
+      if (msgs.length) { problems.push({ row: idx + 1, uid: it.uid, name: it.description, messages: msgs }); return; }
+      csvRows.push([
+        it.description, String(Number(it.pack_size)), newItemMoney(it.cost_net), newItemMoney(it.retail_inc),
+        it.barcode, dept, supp, it.catalogue_no, it.size, it.vat
+      ]);
+    });
+    if (problems.length) {
+      return res.status(422).json({ error: problems.length + ' item(s) need fixing before they can go to Vector', problems });
+    }
+
+    const headers = ['Stock Description', 'Pack Size', 'Cost Price', 'Retail Price', 'EAN Barcode', 'Department Name', 'Supplier Name', 'Catalogue No', 'Size', 'VAT Rate'];
+    const csvText = [headers.join(',')].concat(csvRows.map(r => r.map(csvEscapeField).join(','))).join('\n');
+    const by = (req.portalUser && req.portalUser.name) || null;
+    const queueId = await withConnection(async conn => {
+      const qid = await queueVectorImport(conn, { file_name: NEW_ITEM_IMPORT_FILE_NAME, csv_content: csvText, type: 'NEWITEM' });
+      await conn.execute(
+        `UPDATE NEW_ITEM_LISTS SET STATUS = 'SENT', QUEUE_ID = :qid, SENT_AT = SYSTIMESTAMP, UPDATED_BY = :by, UPDATED_AT = SYSTIMESTAMP WHERE LIST_ID = :id`,
+        { qid, by, id }, { autoCommit: true });
+      return qid;
+    });
+    res.json({ ok: true, queue_id: queueId, count: csvRows.length });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+/* ---------------------------------------------------------
    RETAIL LISTS (Making List + Picking List workflow)
    Requires RETAIL_LISTS and RETAIL_LIST_ITEMS tables — see retail_schema.sql
    RETAIL_LIST_ITEMS now also needs a QTY_PICKED column — see the
@@ -10147,6 +10396,7 @@ initPool()
     await ensureStockAdjustmentsTable();
     await ensureOnlineDataChecksTable();
     await ensureInvoiceSupplierChecksTable();
+    await ensureNewItemListsTable();
     await ensureWarehouseDamageTables();
     await ensureWarehouseDamagePriceColumns();
     await ensureWarehouseDamageLocationColumn();
