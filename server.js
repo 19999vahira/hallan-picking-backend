@@ -1,4 +1,3 @@
-require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
 let compression;
@@ -4438,6 +4437,535 @@ app.post('/api/stock/online-data/items/:stockid/reopen', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
+// ====================================================================
+//  SHOPIFY (Stock Info > Shopify)
+//  Sends product details to the Shopify store through the Admin GraphQL API
+//  and shows each product's Shopify status (Active / Draft / Archived /
+//  Not on Shopify) — the same idea as the WooCommerce status above, but
+//  this one can also WRITE: it creates or updates products.
+//
+//  Render environment variables (Environment tab of THIS backend service):
+//    SHOPIFY_STORE            yourshop.myshopify.com   (the myshopify.com address, NOT the public domain)
+//
+//    -- Authentication: use ONE of these two options --
+//    SHOPIFY_CLIENT_ID        Client ID      } Dev Dashboard app (recommended, new apps)
+//    SHOPIFY_CLIENT_SECRET    Client secret  } the server fetches + refreshes the 24h token itself
+//    SHOPIFY_ACCESS_TOKEN     shpat_xxx      (only if you already have a permanent token,
+//                                             e.g. a legacy custom app made before 1 Jan 2026)
+//
+//    -- Optional --
+//    SHOPIFY_API_VERSION      default 2026-04
+//    SHOPIFY_NEW_PRODUCT_STATUS  DRAFT (default) | ACTIVE | ARCHIVED — status given to NEW products
+//    SHOPIFY_PRICE_MODE       gross (default: adds VAT to VAT-rated items) | net (send price as stored)
+//    SHOPIFY_VAT_RATE         default 0.2
+//    SHOPIFY_VENDOR           vendor name to put on new products (blank = Shopify's default)
+//    SHOPIFY_SYNC_STOCK       1 = also push stock quantity (needs SHOPIFY_LOCATION_ID + write_inventory scope)
+//    SHOPIFY_LOCATION_ID      numeric location id (Shopify admin > Settings > Locations > click the location > number in the URL)
+//    SHOPIFY_CACHE_MINUTES    default 10 — how long the Shopify product list is cached
+//
+//  What gets sent:  title (new products only), SKU, barcode, price, product type
+//  (= our department), optionally stock quantity.  On an UPDATE only price,
+//  barcode, SKU (and stock if enabled) are changed — titles, descriptions, images
+//  and anything else edited in Shopify are never overwritten.
+//
+//  SKU used = the product's longest barcode, else stock no., else catalogue no.
+//  Every product we send is remembered in SHOPIFY_SYNC (our stock id <-> Shopify
+//  product/variant id), so the same product is never created twice.
+//
+//  Table (created automatically on boot by ensureShopifySyncTable):
+//    CREATE TABLE SHOPIFY_SYNC (
+//      STOCKID NUMBER PRIMARY KEY, SHOPIFY_PRODUCT_ID VARCHAR2(100), SHOPIFY_VARIANT_ID VARCHAR2(100),
+//      SHOPIFY_INVENTORY_ITEM_ID VARCHAR2(100), SKU VARCHAR2(200),
+//      LAST_PUSHED_AT TIMESTAMP, LAST_PUSHED_BY VARCHAR2(200), LAST_ACTION VARCHAR2(20)
+//    );
+// ====================================================================
+const SHOPIFY_STORE = (() => {
+  let s = (process.env.SHOPIFY_STORE || process.env.SHOPIFY_SHOP || '').trim()
+    .replace(/^https?:\/\//i, '').replace(/\/.*$/, '').toLowerCase();
+  if (s && !s.includes('.')) s += '.myshopify.com';
+  return s;
+})();
+const SHOPIFY_CLIENT_ID = (process.env.SHOPIFY_CLIENT_ID || '').trim();
+const SHOPIFY_CLIENT_SECRET = (process.env.SHOPIFY_CLIENT_SECRET || '').trim();
+const SHOPIFY_STATIC_TOKEN = (process.env.SHOPIFY_ACCESS_TOKEN || '').trim();
+const SHOPIFY_API_VERSION = (process.env.SHOPIFY_API_VERSION || '2026-04').trim();
+const SHOPIFY_NEW_STATUS = (() => {
+  const v = String(process.env.SHOPIFY_NEW_PRODUCT_STATUS || 'DRAFT').trim().toUpperCase();
+  return ['ACTIVE', 'DRAFT', 'ARCHIVED'].includes(v) ? v : 'DRAFT';
+})();
+const SHOPIFY_PRICE_MODE = String(process.env.SHOPIFY_PRICE_MODE || 'gross').trim().toLowerCase() === 'net' ? 'net' : 'gross';
+const SHOPIFY_VAT_RATE = (() => {
+  const n = Number(process.env.SHOPIFY_VAT_RATE);
+  return process.env.SHOPIFY_VAT_RATE && isFinite(n) && n >= 0 ? n : 0.2;
+})();
+const SHOPIFY_VENDOR = (process.env.SHOPIFY_VENDOR || '').trim();
+const SHOPIFY_SYNC_STOCK = ['1', 'true', 'yes'].includes(String(process.env.SHOPIFY_SYNC_STOCK || '').trim().toLowerCase());
+const SHOPIFY_LOCATION_GID = (() => {
+  const v = (process.env.SHOPIFY_LOCATION_ID || '').trim();
+  if (!v) return '';
+  return v.startsWith('gid://') ? v : 'gid://shopify/Location/' + v.replace(/\D/g, '');
+})();
+const SH_CACHE_MS = Math.max(1, Number(process.env.SHOPIFY_CACHE_MINUTES) || 10) * 60 * 1000;
+const SH_MAX_PUSH_PER_REQUEST = 25;
+
+const shToken = { value: '', expiresAt: 0, inflight: null };
+const shCache = { fetchedAt: 0, map: null, byVariant: null, total: 0, error: null, inflight: null };
+const shSleep = ms => new Promise(res => setTimeout(res, ms));
+
+function shConfigured() {
+  return !!(SHOPIFY_STORE && (SHOPIFY_STATIC_TOKEN || (SHOPIFY_CLIENT_ID && SHOPIFY_CLIENT_SECRET)));
+}
+function shNormKey(v) { return String(v == null ? '' : v).trim().toLowerCase().replace(/\s+/g, ''); }
+function shAltKey(k) { return k.replace(/^0+/, ''); }
+function shNumericId(gid) { return String(gid || '').split('/').pop(); }
+function shAdminUrl(productGid) {
+  return 'https://admin.shopify.com/store/' + SHOPIFY_STORE.replace(/\.myshopify\.com$/, '') + '/products/' + shNumericId(productGid);
+}
+
+async function ensureShopifySyncTable() {
+  const statements = [
+    `CREATE TABLE SHOPIFY_SYNC (
+       STOCKID                   NUMBER PRIMARY KEY,
+       SHOPIFY_PRODUCT_ID        VARCHAR2(100),
+       SHOPIFY_VARIANT_ID        VARCHAR2(100),
+       SHOPIFY_INVENTORY_ITEM_ID VARCHAR2(100),
+       SKU                       VARCHAR2(200),
+       LAST_PUSHED_AT            TIMESTAMP,
+       LAST_PUSHED_BY            VARCHAR2(200),
+       LAST_ACTION               VARCHAR2(20)
+     )`
+  ];
+  await withConnection(async conn => {
+    for (const sql of statements) {
+      try {
+        await conn.execute(sql, {}, { autoCommit: true });
+        console.log('[shopify] applied:', sql.trim().split(/\s+/).slice(0, 3).join(' '));
+      } catch (e) {
+        // 955 = object already exists (made on an earlier boot) — expected.
+        if (e.errorNum !== 955) console.error('[shopify] schema error:', e.message);
+      }
+    }
+  });
+}
+
+// ---- Access token. Static token if you have one; otherwise the Dev Dashboard
+//      "client credentials" grant: POST client id + secret, get a token that
+//      lasts 24 hours. It is cached and renewed automatically (5 min early). ----
+async function shGetToken(force) {
+  if (SHOPIFY_STATIC_TOKEN) return SHOPIFY_STATIC_TOKEN;
+  if (!force && shToken.value && Date.now() < shToken.expiresAt) return shToken.value;
+  if (!shToken.inflight) {
+    shToken.inflight = (async () => {
+      const r = await fetch('https://' + SHOPIFY_STORE + '/admin/oauth/access_token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+        body: new URLSearchParams({
+          client_id: SHOPIFY_CLIENT_ID, client_secret: SHOPIFY_CLIENT_SECRET, grant_type: 'client_credentials'
+        }).toString(),
+        signal: AbortSignal.timeout(30000)
+      });
+      const text = await r.text();
+      let j = {};
+      try { j = JSON.parse(text); } catch (_) { /* not JSON */ }
+      if (!r.ok || !j.access_token) {
+        throw new Error('Shopify token request failed (' + r.status + '): '
+          + (j.error_description || j.error || text.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200)));
+      }
+      shToken.value = j.access_token;
+      const ttl = Number(j.expires_in) || 86399;
+      shToken.expiresAt = Date.now() + Math.max(60, ttl - 300) * 1000;
+    })().finally(() => { shToken.inflight = null; });
+  }
+  await shToken.inflight;
+  return shToken.value;
+}
+
+// ---- One GraphQL call, with retries for throttling / transient errors / expired token ----
+async function shGraphQL(query, variables, attempt = 1) {
+  const token = await shGetToken(false);
+  const url = 'https://' + SHOPIFY_STORE + '/admin/api/' + SHOPIFY_API_VERSION + '/graphql.json';
+  let r;
+  try {
+    r = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-Shopify-Access-Token': token },
+      body: JSON.stringify({ query, variables: variables || {} }),
+      signal: AbortSignal.timeout(45000)
+    });
+  } catch (netErr) {
+    if (attempt < 4) { await shSleep(attempt * 1500); return shGraphQL(query, variables, attempt + 1); }
+    throw new Error('Shopify network error: ' + netErr.message);
+  }
+  if (r.status === 401 && !SHOPIFY_STATIC_TOKEN && attempt < 3) {
+    await shGetToken(true);                       // token expired/revoked: get a fresh one and retry
+    return shGraphQL(query, variables, attempt + 1);
+  }
+  if ([429, 500, 502, 503, 504].includes(r.status) && attempt < 4) {
+    await shSleep(attempt * 2000);
+    return shGraphQL(query, variables, attempt + 1);
+  }
+  const text = await r.text();
+  let j;
+  try { j = JSON.parse(text); }
+  catch (_) { throw new Error('Shopify returned a non-JSON reply (' + r.status + '): ' + text.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200)); }
+  if (!r.ok) throw new Error('Shopify API ' + r.status + ': ' + JSON.stringify(j.errors || j).slice(0, 300));
+  if (j.errors && j.errors.length) {
+    const throttled = j.errors.some(e => e.extensions && e.extensions.code === 'THROTTLED');
+    if (throttled && attempt < 6) { await shSleep(attempt * 1500); return shGraphQL(query, variables, attempt + 1); }
+    throw new Error('Shopify: ' + j.errors.map(e => e.message).join('; '));
+  }
+  return j.data;
+}
+
+function shUserErrors(errs) {
+  return (errs || []).map(e => (e.field && e.field.length ? e.field.join('.') + ': ' : '') + e.message).join('; ');
+}
+
+// ---- Reads the whole Shopify catalogue (variants + their product's status) into a lookup
+//      keyed by SKU and barcode. Cached; never throws — returns the error alongside. ----
+const SH_VARIANTS_QUERY = `query($first:Int!,$after:String){
+  productVariants(first:$first, after:$after){
+    pageInfo{ hasNextPage endCursor }
+    nodes{ id sku barcode product{ id status handle onlineStoreUrl } }
+  }
+}`;
+function shEntryFromNode(n) {
+  const p = n.product || {};
+  return {
+    productId: p.id, variantId: n.id,
+    status: String(p.status || 'unknown').toLowerCase(),
+    url: p.onlineStoreUrl || (p.id ? shAdminUrl(p.id) : ''),
+    adminUrl: p.id ? shAdminUrl(p.id) : ''
+  };
+}
+async function shLoadAllVariants() {
+  const map = new Map();
+  const byVariant = new Map();
+  let after = null, total = 0;
+  for (let page = 0; page < 400; page++) {
+    const data = await shGraphQL(SH_VARIANTS_QUERY, { first: 250, after });
+    const conn = data.productVariants;
+    (conn.nodes || []).forEach(n => {
+      total++;
+      const entry = shEntryFromNode(n);
+      byVariant.set(n.id, entry);
+      [n.sku, n.barcode].forEach(raw => {
+        const key = shNormKey(raw);
+        if (!key) return;
+        if (!map.has(key)) map.set(key, entry);
+        const alt = shAltKey(key);
+        if (alt && !map.has(alt)) map.set(alt, entry);
+      });
+    });
+    if (!conn.pageInfo.hasNextPage) break;
+    after = conn.pageInfo.endCursor;
+  }
+  return { map, byVariant, total };
+}
+async function shGetCatalogue(force) {
+  if (!shConfigured()) return { configured: false, map: null, byVariant: null, fetchedAt: 0, total: 0, error: null };
+  const fresh = shCache.map && (Date.now() - shCache.fetchedAt) < SH_CACHE_MS;
+  if (fresh && !force) {
+    return { configured: true, map: shCache.map, byVariant: shCache.byVariant, fetchedAt: shCache.fetchedAt, total: shCache.total, error: null };
+  }
+  if (!shCache.inflight) {
+    shCache.inflight = shLoadAllVariants()
+      .then(r => { shCache.map = r.map; shCache.byVariant = r.byVariant; shCache.total = r.total; shCache.fetchedAt = Date.now(); shCache.error = null; })
+      .catch(e => { shCache.error = e.message; console.error('[shopify] catalogue fetch failed:', e.message); })
+      .finally(() => { shCache.inflight = null; });
+  }
+  await shCache.inflight;
+  return { configured: true, map: shCache.map, byVariant: shCache.byVariant, fetchedAt: shCache.fetchedAt, total: shCache.total, error: shCache.error };
+}
+// Keep the cache correct straight after a push, without re-reading the whole shop.
+function shCachePut(skuKeys, entry) {
+  if (!shCache.map) return;
+  skuKeys.forEach(raw => {
+    const key = shNormKey(raw);
+    if (!key) return;
+    shCache.map.set(key, entry);
+    const alt = shAltKey(key);
+    if (alt) shCache.map.set(alt, entry);
+  });
+  if (shCache.byVariant) shCache.byVariant.set(entry.variantId, entry);
+}
+
+// ---- Product row from our database, with everything we send to Shopify ----
+const SH_STOCK_SELECT = `
+  SELECT s.STOCKID, s.NAME, s.QUANTITY, s.VATID, d.NAME AS DEPARTMENT,
+         (SELECT LISTAGG(b.BARCODE, ',') WITHIN GROUP (ORDER BY b.BARCODE)
+            FROM VEBARCODES b WHERE b.STOCKID = s.STOCKID) AS BARCODES,
+         (SELECT MAX(ss.CATNO)   FROM SUPPLIER_STOCK ss WHERE ss.STOCKID = s.STOCKID) AS CATNO,
+         (SELECT MAX(ss.STOCKNO) FROM SUPPLIER_STOCK ss WHERE ss.STOCKID = s.STOCKID) AS STOCKNO,
+         NVL(NULLIF(p3.PRICE_NET, 0), p1.PRICE_NET) AS PRICE_NET,
+         NVL(c.IS_COMPLETE, 0) AS ONLINE_COMPLETE,
+         l.SHOPIFY_PRODUCT_ID, l.SHOPIFY_VARIANT_ID, l.SHOPIFY_INVENTORY_ITEM_ID, l.LAST_PUSHED_AT
+  FROM VESTOCK s
+  LEFT JOIN VEDEPTS d ON d.DEPTID = s.DEPTID
+  LEFT JOIN STOCK_PRICES p3 ON p3.STOCKID = s.STOCKID AND p3.PRICEID = 3
+  LEFT JOIN STOCK_PRICES p1 ON p1.STOCKID = s.STOCKID AND p1.PRICEID = 1
+  LEFT JOIN ONLINE_DATA_CHECKS c ON c.STOCKID = s.STOCKID
+  LEFT JOIN SHOPIFY_SYNC l ON l.STOCKID = s.STOCKID`;
+
+function shBuildPayload(r) {
+  const barcodes = String(r.barcodes || '').split(',').map(x => x.trim()).filter(Boolean)
+    .sort((a, b) => b.length - a.length);
+  const barcode = barcodes[0] || '';
+  const stockno = String(r.stockno || '').trim();
+  const catno = String(r.catno || '').trim();
+  const sku = barcode || stockno || catno;
+  let price = (r.price_net === null || r.price_net === undefined) ? null : Number(r.price_net);
+  if (price !== null && isFinite(price) && SHOPIFY_PRICE_MODE === 'gross' && Number(r.vatid) === 1) {
+    price = price * (1 + SHOPIFY_VAT_RATE);   // VESTOCK.VATID 1 = VAT-rated (see returnsDefaultVatFromVatid)
+  }
+  const priceStr = (price === null || !isFinite(price) || price <= 0) ? null : (Math.round(price * 100) / 100).toFixed(2);
+  return {
+    stockid: r.stockid,
+    title: String(r.name || '').trim(),
+    sku, barcode,
+    price: priceStr,
+    qty: Math.max(0, Math.floor(Number(r.quantity) || 0)),
+    productType: String(r.department || '').trim(),
+    candidates: [...barcodes, stockno, catno].filter(Boolean)
+  };
+}
+// Display price for the list (same number that would be sent)
+function shDisplayPrice(r) { return shBuildPayload(r).price; }
+
+// ---- Where does this product sit on Shopify? (linked variant first, then SKU/barcode) ----
+function shStatusFor(cat, r) {
+  if (!cat.map) return { shopify_status: 'unknown', shopify_url: '' };
+  let hit = (r.shopify_variant_id && cat.byVariant && cat.byVariant.get(r.shopify_variant_id)) || null;
+  if (!hit) {
+    for (const c of shBuildPayload(r).candidates) {
+      const k = shNormKey(c);
+      if (!k) continue;
+      hit = cat.map.get(k) || cat.map.get(shAltKey(k));
+      if (hit) break;
+    }
+  }
+  return hit ? { shopify_status: hit.status, shopify_url: hit.url } : { shopify_status: 'not_found', shopify_url: '' };
+}
+
+// ---- Live lookups used while pushing (so we never rely on a stale cache to decide create vs update) ----
+const SH_VARIANT_FIELDS = `id sku barcode inventoryItem{ id } product{ id status handle onlineStoreUrl }`;
+async function shGetVariantById(gid) {
+  const data = await shGraphQL(`query($id:ID!){ productVariant(id:$id){ ${SH_VARIANT_FIELDS} } }`, { id: gid });
+  return data.productVariant || null;
+}
+async function shFindVariantLive(p) {
+  const keys = [];
+  [p.sku, ...p.candidates].forEach(k => { if (k && !keys.includes(k)) keys.push(k); });
+  for (const key of keys.slice(0, 3)) {
+    const esc = key.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+    const data = await shGraphQL(
+      `query($q:String!){ productVariants(first:10, query:$q){ nodes{ ${SH_VARIANT_FIELDS} } } }`,
+      { q: `sku:"${esc}" OR barcode:"${esc}"` }
+    );
+    const want = shNormKey(key);
+    const hit = ((data.productVariants && data.productVariants.nodes) || []).find(n =>
+      shNormKey(n.sku) === want || shNormKey(n.barcode) === want ||
+      shAltKey(shNormKey(n.sku)) === shAltKey(want) || shAltKey(shNormKey(n.barcode)) === shAltKey(want));
+    if (hit) return hit;
+  }
+  return null;
+}
+
+const SH_PRODUCT_CREATE = `mutation($product:ProductCreateInput!){
+  productCreate(product:$product){
+    product{ id status handle onlineStoreUrl variants(first:1){ nodes{ id inventoryItem{ id } } } }
+    userErrors{ field message }
+  }
+}`;
+const SH_VARIANTS_BULK_UPDATE = `mutation($productId:ID!,$variants:[ProductVariantsBulkInput!]!){
+  productVariantsBulkUpdate(productId:$productId, variants:$variants){
+    productVariants{ id sku barcode price }
+    userErrors{ field message }
+  }
+}`;
+const SH_INVENTORY_SET = `mutation($input:InventorySetQuantitiesInput!){
+  inventorySetQuantities(input:$input){
+    inventoryAdjustmentGroup{ id }
+    userErrors{ field message }
+  }
+}`;
+
+async function shSaveLink(stockid, ids, by, action) {
+  await withConnection(async conn => {
+    const up = await conn.execute(
+      `UPDATE SHOPIFY_SYNC SET SHOPIFY_PRODUCT_ID = :pid, SHOPIFY_VARIANT_ID = :vid, SHOPIFY_INVENTORY_ITEM_ID = :iid,
+              SKU = :sku, LAST_PUSHED_AT = SYSTIMESTAMP, LAST_PUSHED_BY = :byu, LAST_ACTION = :act
+       WHERE STOCKID = :id`,
+      { pid: ids.productId, vid: ids.variantId, iid: ids.inventoryItemId || null, sku: ids.sku || null, byu: by, act: action, id: stockid },
+      { autoCommit: true }
+    );
+    if (!up.rowsAffected) {
+      await conn.execute(
+        `INSERT INTO SHOPIFY_SYNC (STOCKID, SHOPIFY_PRODUCT_ID, SHOPIFY_VARIANT_ID, SHOPIFY_INVENTORY_ITEM_ID, SKU, LAST_PUSHED_AT, LAST_PUSHED_BY, LAST_ACTION)
+         VALUES (:id, :pid, :vid, :iid, :sku, SYSTIMESTAMP, :byu, :act)`,
+        { id: stockid, pid: ids.productId, vid: ids.variantId, iid: ids.inventoryItemId || null, sku: ids.sku || null, byu: by, act: action },
+        { autoCommit: true }
+      );
+    }
+  });
+}
+
+// ---- Create or update ONE product on Shopify. Throws on failure. ----
+async function shPushOne(r, by) {
+  const p = shBuildPayload(r);
+  if (!p.title) throw new Error('Product has no name');
+  if (!p.sku) throw new Error('No barcode, stock no. or catalogue no. to use as the SKU');
+
+  // 1) Is it already on Shopify? (saved link first, then a live SKU/barcode search)
+  let found = null;
+  if (r.shopify_variant_id) found = await shGetVariantById(r.shopify_variant_id);
+  if (!found) found = await shFindVariantLive(p);
+
+  let action, productId, variantId, inventoryItemId, status, url, warning = '';
+
+  if (found) {
+    action = 'updated';
+    productId = found.product.id; variantId = found.id; inventoryItemId = found.inventoryItem && found.inventoryItem.id;
+    status = String(found.product.status || '').toLowerCase();
+    url = found.product.onlineStoreUrl || shAdminUrl(productId);
+  } else {
+    if (!p.price) throw new Error('No price on file (online or retail) — cannot create it on Shopify');
+    action = 'created';
+    const productInput = { title: p.title, status: SHOPIFY_NEW_STATUS, tags: ['hallan-portal'] };
+    if (p.productType) productInput.productType = p.productType;
+    if (SHOPIFY_VENDOR) productInput.vendor = SHOPIFY_VENDOR;
+    const created = (await shGraphQL(SH_PRODUCT_CREATE, { product: productInput })).productCreate;
+    if (created.userErrors && created.userErrors.length) throw new Error(shUserErrors(created.userErrors));
+    const prod = created.product;
+    const v = prod.variants.nodes[0];
+    productId = prod.id; variantId = v.id; inventoryItemId = v.inventoryItem && v.inventoryItem.id;
+    status = String(prod.status || '').toLowerCase();
+    url = prod.onlineStoreUrl || shAdminUrl(productId);
+    // Save the link NOW: if the variant update below fails, the next attempt finds this
+    // product by its saved id instead of creating a duplicate.
+    await shSaveLink(p.stockid, { productId, variantId, inventoryItemId, sku: p.sku }, by, 'created');
+  }
+
+  // 2) Price / barcode / SKU on the variant (price skipped if we have none on an update)
+  const variantInput = { id: variantId, inventoryItem: { sku: p.sku } };
+  if (p.price) variantInput.price = p.price;
+  if (p.barcode) variantInput.barcode = p.barcode;
+  if (SHOPIFY_SYNC_STOCK) variantInput.inventoryItem.tracked = true;
+  const upd = (await shGraphQL(SH_VARIANTS_BULK_UPDATE, { productId, variants: [variantInput] })).productVariantsBulkUpdate;
+  if (upd.userErrors && upd.userErrors.length) throw new Error(shUserErrors(upd.userErrors));
+
+  // 3) Stock quantity (optional)
+  if (SHOPIFY_SYNC_STOCK) {
+    if (!SHOPIFY_LOCATION_GID) warning = 'Stock not sent: SHOPIFY_LOCATION_ID is not set';
+    else if (!inventoryItemId) warning = 'Stock not sent: Shopify returned no inventory item';
+    else {
+      try {
+        const inv = (await shGraphQL(SH_INVENTORY_SET, { input: {
+          name: 'available', reason: 'correction', ignoreCompareQuantity: true,
+          quantities: [{ inventoryItemId, locationId: SHOPIFY_LOCATION_GID, quantity: p.qty }]
+        } })).inventorySetQuantities;
+        if (inv.userErrors && inv.userErrors.length) warning = 'Stock not sent: ' + shUserErrors(inv.userErrors);
+      } catch (e) { warning = 'Stock not sent: ' + e.message; }
+    }
+  }
+
+  await shSaveLink(p.stockid, { productId, variantId, inventoryItemId, sku: p.sku }, by, action);
+  shCachePut([p.sku, ...p.candidates], { productId, variantId, status, url, adminUrl: shAdminUrl(productId) });
+  return { action, status, url, price: p.price, warning };
+}
+
+// ---- Connection check (handy when setting up): who are we connected to, and what are we allowed to do? ----
+app.get('/api/stock/shopify/status', async (req, res) => {
+  const base = { configured: shConfigured(), store: SHOPIFY_STORE, api_version: SHOPIFY_API_VERSION,
+                 auth: SHOPIFY_STATIC_TOKEN ? 'access token' : 'client credentials',
+                 new_product_status: SHOPIFY_NEW_STATUS, price_mode: SHOPIFY_PRICE_MODE, sync_stock: SHOPIFY_SYNC_STOCK };
+  if (!base.configured) return res.json({ ...base, ok: false, error: null });
+  try {
+    const data = await shGraphQL(`{ shop{ name myshopifyDomain currencyCode } currentAppInstallation{ accessScopes{ handle } } }`);
+    const scopes = ((data.currentAppInstallation && data.currentAppInstallation.accessScopes) || []).map(s => s.handle);
+    res.json({ ...base, ok: true, shop_name: data.shop.name, shop_domain: data.shop.myshopifyDomain,
+               currency: data.shop.currencyCode, scopes,
+               can_write_products: scopes.includes('write_products'),
+               can_write_inventory: scopes.includes('write_inventory'),
+               error: null });
+  } catch (e) {
+    console.error('[shopify] status check failed:', e.message);
+    res.json({ ...base, ok: false, error: e.message });
+  }
+});
+
+// ---- The product list for one supplier, each row with its Shopify status.
+//      Query params: suppid, preferred ('yes'|'no'), refresh ('1' = re-read Shopify) ----
+app.get('/api/stock/shopify/items', async (req, res) => {
+  const suppId = Number(req.query.suppid);
+  const preferred = (req.query.preferred || '').trim().toLowerCase();
+  if (!Number.isFinite(suppId)) return res.status(400).json({ error: 'suppid is required' });
+  if (preferred !== 'yes' && preferred !== 'no') return res.status(400).json({ error: "preferred must be 'yes' or 'no'" });
+  try {
+    const preferredClause = preferred === 'yes' ? 'AND ss.PREFERRED = 1' : 'AND NVL(ss.PREFERRED, 0) != 1';
+    const result = await withConnection(conn => conn.execute(
+      `${SH_STOCK_SELECT}
+       WHERE s.STOCKID IN (SELECT ss.STOCKID FROM SUPPLIER_STOCK ss WHERE ss.SUPPID = :suppId ${preferredClause})
+       ORDER BY s.NAME`,
+      { suppId }
+    ));
+    const cat = await shGetCatalogue(req.query.refresh === '1');
+    const items = lower(result.rows).map(r => {
+      const st = shStatusFor(cat, r);
+      const p = shBuildPayload(r);
+      return {
+        stockid: r.stockid, name: r.name, barcodes: r.barcodes || '',
+        sku: p.sku, price: p.price, qty: p.qty, department: r.department || '',
+        online_complete: Number(r.online_complete) === 1,
+        linked: !!r.shopify_variant_id,
+        last_pushed_at: r.last_pushed_at,
+        shopify_status: st.shopify_status, shopify_url: st.shopify_url
+      };
+    });
+    res.json({
+      items,
+      shopify: {
+        configured: cat.configured, ok: cat.configured && !cat.error && !!cat.map, error: cat.error,
+        total: cat.total, fetched_at: cat.fetchedAt ? new Date(cat.fetchedAt).toISOString() : null,
+        new_product_status: SHOPIFY_NEW_STATUS
+      }
+    });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Send products to Shopify. Body: { stockids: [1,2,3] }  (max 25 per request).
+//      Always answers 200 with one result per product, so one bad product
+//      never stops the rest. ----
+app.post('/api/stock/shopify/push', async (req, res) => {
+  if (!shConfigured()) return res.status(400).json({ error: 'Shopify is not set up yet — add the SHOPIFY_ variables on Render.' });
+  const ids = [...new Set(((req.body && req.body.stockids) || []).map(Number).filter(Number.isFinite))];
+  if (ids.length === 0) return res.status(400).json({ error: 'stockids is required' });
+  if (ids.length > SH_MAX_PUSH_PER_REQUEST) return res.status(400).json({ error: 'Send at most ' + SH_MAX_PUSH_PER_REQUEST + ' products per request' });
+  const by = (req.portalUser && req.portalUser.name) || null;
+  try {
+    const binds = {};
+    const inList = ids.map((id, i) => { binds['i' + i] = id; return ':i' + i; }).join(',');
+    const dbRows = lower((await withConnection(conn => conn.execute(
+      `${SH_STOCK_SELECT} WHERE s.STOCKID IN (${inList})`, binds
+    ))).rows);
+    const byId = new Map(dbRows.map(r => [Number(r.stockid), r]));
+    const results = [];
+    for (const id of ids) {
+      const r = byId.get(id);
+      if (!r) { results.push({ stockid: id, ok: false, error: 'Product not found' }); continue; }
+      try {
+        const out = await shPushOne(r, by);
+        results.push({ stockid: id, ok: true, action: out.action, shopify_status: out.status,
+                       shopify_url: out.url, price: out.price, warning: out.warning || '' });
+      } catch (e) {
+        console.error('[shopify] push failed for stock ' + id + ':', e.message);
+        results.push({ stockid: id, ok: false, error: e.message });
+      }
+    }
+    res.json({ results });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
 // ---- Supplier search ----
 app.get('/api/suppliers/search', async (req, res) => {
   const q = (req.query.q || '').trim();
@@ -5934,6 +6462,256 @@ app.delete('/api/invoices/supplier-check/:suppid/:recnoteid', async (req, res) =
       `DELETE FROM INVOICE_SUPPLIER_CHECKS WHERE SUPPID = :suppid AND RECNOTEID = :recnoteid`,
       { suppid: req.params.suppid, recnoteid: String(req.params.recnoteid) }, { autoCommit: true }));
     res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+/* ---------------------------------------------------------
+   NEW ITEMS (Invoices > New Items) — saved lists + send to Vector.
+   Each list is a named bundle of brand-new products (not yet in Vector).
+   "Update" validates every item against the live Vector-synced data,
+   builds ONE CSV in a fixed column order and queues it as IMPORT_TYPE
+   'NEWITEM' through the same VECTOR_IMPORT_QUEUE the other imports use,
+   so the till's poller + watcher pick it up exactly like Create Invoice.
+
+   NEWITEM CSV COLUMN ORDER (this is what File Import Settings must be
+   set to on the till, for this import only — columns 1-7 are identical
+   to the existing RETAIL/WHOLESALE layout, so nothing existing moves):
+     1 Stock Description   2 Pack Size      3 Cost Price (NET)
+     4 Retail Price (inc VAT)  5 EAN Barcode   6 Department Name
+     7 Supplier Name       8 Catalogue No.  9 Size    10 VAT Rate
+     End Field or Column = 11
+   Requires NEW_ITEM_LISTS (created automatically on boot).
+   --------------------------------------------------------- */
+const NEW_ITEM_IMPORT_FILE_NAME = 'hallan_new_items_import.csv'; // fixed name — the till's watcher looks for this exact filename
+const NEW_ITEM_STANDARD_VAT = 0.20;
+const NEW_ITEM_VAT_NAMES = ['Zero Rate', 'Standard Rate'];
+
+async function ensureNewItemListsTable() {
+  await withConnection(async conn => {
+    try {
+      await conn.execute(
+        `CREATE TABLE NEW_ITEM_LISTS (
+           LIST_ID     NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+           LIST_NAME   VARCHAR2(200) NOT NULL,
+           ITEMS_JSON  CLOB,
+           ITEM_COUNT  NUMBER DEFAULT 0 NOT NULL,
+           STATUS      VARCHAR2(20) DEFAULT 'OPEN' NOT NULL,
+           QUEUE_ID    NUMBER,
+           SENT_AT     TIMESTAMP,
+           CREATED_BY  VARCHAR2(200),
+           UPDATED_BY  VARCHAR2(200),
+           CREATED_AT  TIMESTAMP DEFAULT SYSTIMESTAMP,
+           UPDATED_AT  TIMESTAMP DEFAULT SYSTIMESTAMP
+         )`, {}, { autoCommit: true });
+      console.log('[new-items] table created');
+    } catch (e) {
+      if (e.errorNum !== 955) console.error('[new-items] schema error:', e.message);
+    }
+  });
+}
+
+function newItemText(v, max) {
+  return String(v === undefined || v === null ? '' : v).replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
+}
+function newItemNum(v) {
+  if (v === undefined || v === null || v === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+function newItemCleanItems(raw) {
+  if (!Array.isArray(raw)) return [];
+  return raw.slice(0, 500).map((r, i) => {
+    r = r || {};
+    return {
+      uid: newItemText(r.uid, 40) || ('n' + i),
+      description: newItemText(r.description, 200),
+      barcode: newItemText(r.barcode, 30).replace(/\s+/g, ''),
+      size: newItemText(r.size, 50),
+      department: newItemText(r.department, 200),
+      vat: newItemText(r.vat, 20),
+      supplier: newItemText(r.supplier, 200),
+      catalogue_no: newItemText(r.catalogue_no, 60),
+      pack_size: newItemNum(r.pack_size),
+      cost_net: newItemNum(r.cost_net),
+      retail_inc: newItemNum(r.retail_inc),
+      margin: newItemNum(r.margin),
+      markup: newItemNum(r.markup),
+      quantity: newItemNum(r.quantity),
+      driver: ['retail', 'margin', 'markup'].includes(r.driver) ? r.driver : 'retail'
+    };
+  });
+}
+function newItemMoney(n) {
+  const r2 = Math.round(n * 100) / 100;
+  return Math.abs(r2 - n) < 1e-9 ? r2.toFixed(2) : String(Number(n.toFixed(4)));
+}
+function newItemInClause(prefix, values, binds) {
+  return values.map((v, i) => { binds[prefix + i] = v; return ':' + prefix + i; }).join(',');
+}
+
+app.get('/api/invoices/new-item-lists', async (req, res) => {
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT LIST_ID, LIST_NAME, ITEM_COUNT, STATUS, SENT_AT, UPDATED_AT, UPDATED_BY
+       FROM NEW_ITEM_LISTS ORDER BY UPDATED_AT DESC FETCH FIRST 200 ROWS ONLY`));
+    res.json({ lists: lower(result.rows) });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.get('/api/invoices/new-item-lists/:id', async (req, res) => {
+  const id = Number(req.params.id);
+  if (!id) return res.status(400).json({ error: 'valid list id is required' });
+  try {
+    const row = await withConnection(async conn => {
+      const r = await conn.execute(
+        `SELECT LIST_ID, LIST_NAME, ITEMS_JSON, STATUS, SENT_AT, UPDATED_AT FROM NEW_ITEM_LISTS WHERE LIST_ID = :id`, { id });
+      return lower(r.rows)[0] || null;
+    });
+    if (!row) return res.status(404).json({ error: 'List not found' });
+    const json = row.items_json ? await clobToString(row.items_json) : '[]';
+    let items = [];
+    try { items = JSON.parse(json || '[]'); } catch (e) { items = []; }
+    res.json({ list_id: row.list_id, list_name: row.list_name, status: row.status, sent_at: row.sent_at, updated_at: row.updated_at, items });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/invoices/new-item-lists', async (req, res) => {
+  const name = newItemText((req.body || {}).name, 200);
+  if (!name) return res.status(400).json({ error: 'A list name is required' });
+  const items = newItemCleanItems((req.body || {}).items);
+  const by = (req.portalUser && req.portalUser.name) || null;
+  try {
+    const id = await withConnection(async conn => {
+      const r = await conn.execute(
+        `INSERT INTO NEW_ITEM_LISTS (LIST_NAME, ITEMS_JSON, ITEM_COUNT, CREATED_BY, UPDATED_BY)
+         VALUES (:name, :json, :cnt, :by, :by)
+         RETURNING LIST_ID INTO :id`,
+        { name, json: { val: JSON.stringify(items), type: oracledb.CLOB }, cnt: items.length, by,
+          id: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT } },
+        { autoCommit: true });
+      return r.outBinds.id[0];
+    });
+    res.json({ ok: true, list_id: id, item_count: items.length });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.put('/api/invoices/new-item-lists/:id', async (req, res) => {
+  const id = Number(req.params.id);
+  if (!id) return res.status(400).json({ error: 'valid list id is required' });
+  const name = newItemText((req.body || {}).name, 200);
+  if (!name) return res.status(400).json({ error: 'A list name is required' });
+  const items = newItemCleanItems((req.body || {}).items);
+  const by = (req.portalUser && req.portalUser.name) || null;
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `UPDATE NEW_ITEM_LISTS SET LIST_NAME = :name, ITEMS_JSON = :json, ITEM_COUNT = :cnt,
+              UPDATED_BY = :by, UPDATED_AT = SYSTIMESTAMP WHERE LIST_ID = :id`,
+      { name, json: { val: JSON.stringify(items), type: oracledb.CLOB }, cnt: items.length, by, id },
+      { autoCommit: true }));
+    if (!result.rowsAffected) return res.status(404).json({ error: 'List not found' });
+    res.json({ ok: true, item_count: items.length });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// Validates the SAVED list, builds the NEWITEM CSV and queues it. Always
+// re-reads the list from the database (never trusts the browser's copy), and
+// checks department / supplier names against the real Vector-synced tables so
+// a typo can't silently create a stray department or supplier on import.
+app.post('/api/invoices/new-item-lists/:id/send', async (req, res) => {
+  const id = Number(req.params.id);
+  if (!id) return res.status(400).json({ error: 'valid list id is required' });
+  const force = !!(req.body && req.body.force);
+  try {
+    const row = await withConnection(async conn => {
+      const r = await conn.execute(
+        `SELECT LIST_NAME, ITEMS_JSON, STATUS, SENT_AT FROM NEW_ITEM_LISTS WHERE LIST_ID = :id`, { id });
+      return lower(r.rows)[0] || null;
+    });
+    if (!row) return res.status(404).json({ error: 'List not found' });
+    if (row.status === 'SENT' && !force) {
+      return res.status(409).json({ error: 'This list has already been sent to Vector', already_sent: true, sent_at: row.sent_at });
+    }
+    let items = [];
+    try { items = newItemCleanItems(JSON.parse(await clobToString(row.items_json) || '[]')); } catch (e) { items = []; }
+    if (items.length === 0) return res.status(400).json({ error: 'The list has no items' });
+
+    const [deptRows, suppRows] = await withConnection(async conn => {
+      const d = await conn.execute(`SELECT NAME FROM VEDEPTS`);
+      const s = await conn.execute(`SELECT NAME FROM SUPPLIERS`);
+      return [d, s];
+    });
+    const deptMap = new Map(lower(deptRows.rows).map(d => [String(d.name).trim().toUpperCase(), String(d.name).trim()]));
+    const suppMap = new Map(lower(suppRows.rows).map(s => [String(s.name).trim().toUpperCase(), String(s.name).trim()]));
+
+    // Barcodes / names that already exist in Vector (as last synced to Oracle)
+    const barcodes = [...new Set(items.map(i => i.barcode).filter(Boolean))];
+    const names = [...new Set(items.map(i => i.description.toUpperCase()).filter(Boolean))];
+    const existingBarcodes = new Set();
+    const existingNames = new Set();
+    await withConnection(async conn => {
+      for (let i = 0; i < barcodes.length; i += 500) {
+        const binds = {};
+        const r = await conn.execute(`SELECT BARCODE FROM VEBARCODES WHERE BARCODE IN (${newItemInClause('b', barcodes.slice(i, i + 500), binds)})`, binds);
+        lower(r.rows).forEach(x => existingBarcodes.add(String(x.barcode)));
+      }
+      for (let i = 0; i < names.length; i += 500) {
+        const binds = {};
+        const r = await conn.execute(`SELECT UPPER(TRIM(NAME)) AS NKEY FROM VESTOCK WHERE UPPER(TRIM(NAME)) IN (${newItemInClause('n', names.slice(i, i + 500), binds)})`, binds);
+        lower(r.rows).forEach(x => existingNames.add(String(x.nkey)));
+      }
+    });
+
+    const seenBarcodes = new Map();
+    const seenNames = new Map();
+    const problems = [];
+    const csvRows = [];
+    items.forEach((it, idx) => {
+      const msgs = [];
+      if (!it.description) msgs.push('Description is required');
+      if (!it.barcode) msgs.push('Barcode is required');
+      else if (!/^\d{4,14}$/.test(it.barcode)) msgs.push('Barcode must be digits only (4-14 digits)');
+      const dept = deptMap.get(it.department.toUpperCase());
+      if (!it.department) msgs.push('Department is required');
+      else if (!dept) msgs.push('Department "' + it.department + '" does not exist in Vector — pick one from the list');
+      const supp = suppMap.get(it.supplier.toUpperCase());
+      if (!it.supplier) msgs.push('Supplier is required');
+      else if (!supp) msgs.push('Supplier "' + it.supplier + '" does not exist in Vector — pick one from the list');
+      if (!NEW_ITEM_VAT_NAMES.includes(it.vat)) msgs.push('VAT Rate must be Zero Rate or Standard Rate');
+      if (!(it.pack_size > 0)) msgs.push('Pack Size must be more than 0');
+      if (it.cost_net === null || it.cost_net < 0) msgs.push('Item Cost NET is required');
+      if (it.retail_inc === null || !(it.retail_inc > 0)) msgs.push('Retail Price inc VAT is required');
+      if (it.barcode) {
+        if (existingBarcodes.has(it.barcode)) msgs.push('Barcode ' + it.barcode + ' already exists in Vector');
+        if (seenBarcodes.has(it.barcode)) msgs.push('Barcode ' + it.barcode + ' is used again on row ' + seenBarcodes.get(it.barcode));
+        else seenBarcodes.set(it.barcode, idx + 1);
+      }
+      if (it.description) {
+        const nk = it.description.toUpperCase();
+        if (existingNames.has(nk)) msgs.push('An item called "' + it.description + '" already exists in Vector');
+        if (seenNames.has(nk)) msgs.push('Same description as row ' + seenNames.get(nk));
+        else seenNames.set(nk, idx + 1);
+      }
+      if (msgs.length) { problems.push({ row: idx + 1, uid: it.uid, name: it.description, messages: msgs }); return; }
+      csvRows.push([
+        it.description, String(Number(it.pack_size)), newItemMoney(it.cost_net), newItemMoney(it.retail_inc),
+        it.barcode, dept, supp, it.catalogue_no, it.size, it.vat
+      ]);
+    });
+    if (problems.length) {
+      return res.status(422).json({ error: problems.length + ' item(s) need fixing before they can go to Vector', problems });
+    }
+
+    const headers = ['Stock Description', 'Pack Size', 'Cost Price', 'Retail Price', 'EAN Barcode', 'Department Name', 'Supplier Name', 'Catalogue No', 'Size', 'VAT Rate'];
+    const csvText = [headers.join(',')].concat(csvRows.map(r => r.map(csvEscapeField).join(','))).join('\n');
+    const by = (req.portalUser && req.portalUser.name) || null;
+    const queueId = await withConnection(async conn => {
+      const qid = await queueVectorImport(conn, { file_name: NEW_ITEM_IMPORT_FILE_NAME, csv_content: csvText, type: 'NEWITEM' });
+      await conn.execute(
+        `UPDATE NEW_ITEM_LISTS SET STATUS = 'SENT', QUEUE_ID = :qid, SENT_AT = SYSTIMESTAMP, UPDATED_BY = :by, UPDATED_AT = SYSTIMESTAMP WHERE LIST_ID = :id`,
+        { qid, by, id }, { autoCommit: true });
+      return qid;
+    });
+    res.json({ ok: true, queue_id: queueId, count: csvRows.length });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
@@ -10146,7 +10924,9 @@ initPool()
     await ensureReturnsTables();
     await ensureStockAdjustmentsTable();
     await ensureOnlineDataChecksTable();
+    await ensureShopifySyncTable();
     await ensureInvoiceSupplierChecksTable();
+    await ensureNewItemListsTable();
     await ensureWarehouseDamageTables();
     await ensureWarehouseDamagePriceColumns();
     await ensureWarehouseDamageLocationColumn();
