@@ -4734,12 +4734,16 @@ const SH_STOCK_SELECT = `
          (SELECT MAX(ss.STOCKNO) FROM SUPPLIER_STOCK ss WHERE ss.STOCKID = s.STOCKID) AS STOCKNO,
          NVL(NULLIF(p3.PRICE_NET, 0), p1.PRICE_NET) AS PRICE_NET,
          NVL(c.IS_COMPLETE, 0) AS ONLINE_COMPLETE,
+         NVL(ct.COMPLETED, 0) AS SH_COMPLETED,
+         CASE WHEN NVL(DBMS_LOB.GETLENGTH(ct.DESCRIPTION), 0) > 0 AND NVL(DBMS_LOB.GETLENGTH(ct.IMAGE_DATA), 0) > 0 THEN 1 ELSE 0 END AS CONTENT_READY,
+         NVL(ct.NEEDS_REVIEW, 0) AS CONTENT_REVIEW,
          l.SHOPIFY_PRODUCT_ID, l.SHOPIFY_VARIANT_ID, l.SHOPIFY_INVENTORY_ITEM_ID, l.LAST_PUSHED_AT
   FROM VESTOCK s
   LEFT JOIN VEDEPTS d ON d.DEPTID = s.DEPTID
   LEFT JOIN STOCK_PRICES p3 ON p3.STOCKID = s.STOCKID AND p3.PRICEID = 3
   LEFT JOIN STOCK_PRICES p1 ON p1.STOCKID = s.STOCKID AND p1.PRICEID = 1
   LEFT JOIN ONLINE_DATA_CHECKS c ON c.STOCKID = s.STOCKID
+  LEFT JOIN SHOPIFY_CONTENT ct ON ct.STOCKID = s.STOCKID
   LEFT JOIN SHOPIFY_SYNC l ON l.STOCKID = s.STOCKID`;
 
 function shBuildPayload(r) {
@@ -4806,8 +4810,8 @@ async function shFindVariantLive(p) {
   return null;
 }
 
-const SH_PRODUCT_CREATE = `mutation($product:ProductCreateInput!){
-  productCreate(product:$product){
+const SH_PRODUCT_CREATE = `mutation($product:ProductCreateInput!,$media:[CreateMediaInput!]){
+  productCreate(product:$product, media:$media){
     product{ id status handle onlineStoreUrl variants(first:1){ nodes{ id inventoryItem{ id } } } }
     userErrors{ field message }
   }
@@ -4849,10 +4853,18 @@ async function shSaveLink(stockid, ids, by, action) {
 }
 
 // ---- Create or update ONE product on Shopify. Throws on failure. ----
-async function shPushOne(r, by) {
+async function shPushOne(r, by, opts) {
+  opts = opts || {};
   const p = shBuildPayload(r);
   if (!p.title) throw new Error('Product has no name');
   if (!p.sku) throw new Error('No barcode, stock no. or catalogue no. to use as the SKU');
+
+  // Generated content (description, ingredients, nutrition, picture) saved by "Generate", if any
+  const content = await shLoadContent(p.stockid, true);
+  if (opts.requireContent && !(content && content.description_html && content.image)) {
+    throw new Error('Content is not generated yet (description and picture are needed) — press Generate first');
+  }
+  const contentSent = { description: false, image: false };
 
   // 1) Is it already on Shopify? (saved link first, then a live SKU/barcode search)
   let found = null;
@@ -4872,7 +4884,18 @@ async function shPushOne(r, by) {
     const productInput = { title: p.title, status: SHOPIFY_NEW_STATUS, tags: ['hallan-portal'] };
     if (p.productType) productInput.productType = p.productType;
     if (SHOPIFY_VENDOR) productInput.vendor = SHOPIFY_VENDOR;
-    const created = (await shGraphQL(SH_PRODUCT_CREATE, { product: productInput })).productCreate;
+    let createMedia;
+    if (content && content.description_html) {
+      const f = shContentProductFields(content, true);
+      Object.assign(productInput, f);
+      productInput.tags = ['hallan-portal', ...(content.tags || [])].filter((t, i, a) => t && a.indexOf(t) === i).slice(0, 250);
+      contentSent.description = true;
+    }
+    if (content && content.image) {
+      createMedia = [await shMediaInput(content, p)];
+      contentSent.image = true;
+    }
+    const created = (await shGraphQL(SH_PRODUCT_CREATE, createMedia ? { product: productInput, media: createMedia } : { product: productInput })).productCreate;
     if (created.userErrors && created.userErrors.length) throw new Error(shUserErrors(created.userErrors));
     const prod = created.product;
     const v = prod.variants.nodes[0];
@@ -4909,9 +4932,19 @@ async function shPushOne(r, by) {
     }
   }
 
+  // 4) Existing Shopify products: only FILL IN what is empty (description / picture) —
+  //    anything already written or uploaded on Shopify is never overwritten.
+  if (found && content) {
+    try {
+      const applied = await shFillExistingProduct(productId, content, p);
+      contentSent.description = applied.description;
+      contentSent.image = applied.image;
+    } catch (e) { warning = (warning ? warning + ' · ' : '') + 'Content not added: ' + e.message; }
+  }
+
   await shSaveLink(p.stockid, { productId, variantId, inventoryItemId, sku: p.sku, qty: qtySent }, by, action);
   shCachePut([p.sku, ...p.candidates], { productId, variantId, status, url, adminUrl: shAdminUrl(productId) });
-  return { action, status, url, price: p.price, warning };
+  return { action, status, url, price: p.price, warning, content: contentSent };
 }
 
 // ====================================================================
@@ -5123,6 +5156,9 @@ app.get('/api/stock/shopify/items', async (req, res) => {
         stockid: r.stockid, name: r.name, barcodes: r.barcodes || '',
         sku: p.sku, price: p.price, qty: p.qty, department: r.department || '',
         online_complete: Number(r.online_complete) === 1,
+        content_ready: Number(r.content_ready) === 1,
+        content_review: Number(r.content_review) === 1,
+        sh_completed: Number(r.sh_completed) === 1,
         linked: !!r.shopify_variant_id,
         last_pushed_at: r.last_pushed_at,
         shopify_status: st.shopify_status, shopify_url: st.shopify_url
@@ -5160,15 +5196,559 @@ app.post('/api/stock/shopify/push', async (req, res) => {
       const r = byId.get(id);
       if (!r) { results.push({ stockid: id, ok: false, error: 'Product not found' }); continue; }
       try {
-        const out = await shPushOne(r, by);
+        const out = await shPushOne(r, by, { requireContent: !!(req.body && req.body.require_content) });
         results.push({ stockid: id, ok: true, action: out.action, shopify_status: out.status,
-                       shopify_url: out.url, price: out.price, warning: out.warning || '' });
+                       shopify_url: out.url, price: out.price, warning: out.warning || '', content: out.content || null });
       } catch (e) {
         console.error('[shopify] push failed for stock ' + id + ':', e.message);
         results.push({ stockid: id, ok: false, error: e.message });
       }
     }
     res.json({ results });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ====================================================================
+//  SHOPIFY PRODUCT CONTENT  (Stock Info > Shopify > "Generate")
+//  Uses the Gemini API (GEMINI_API_KEY, already set up for invoice reading) to write
+//    - short description, full description (SEO-minded), ingredients, nutritional info
+//    - a product picture
+//  Everything generated is saved in SHOPIFY_CONTENT, so a product is only ever
+//  generated ONCE (press Generate again on a ready product = no new cost). It can be
+//  viewed / edited / regenerated from the page, and is sent to Shopify with the product.
+//
+//  Optional env vars (all have sensible defaults):
+//    GEMINI_CONTENT_MODEL      default gemini-3.5-flash         (text — the "medium" Flash tier)
+//    GEMINI_IMAGE_MODEL        default gemini-3.1-flash-image   (picture — "Nano Banana 2", medium tier)
+//    GEMINI_CONTENT_GROUNDING  default 1  — lets Gemini look the product up with Google Search so
+//                              ingredients / nutrition come from the real pack, not a guess.
+//                              Set 0 to switch it off (cheaper, but less accurate).
+// ====================================================================
+const GEMINI_TEXT_MODEL = (process.env.GEMINI_CONTENT_MODEL || 'gemini-3.5-flash').trim();
+const GEMINI_IMAGE_MODEL = (process.env.GEMINI_IMAGE_MODEL || 'gemini-3.1-flash-image').trim();
+const GEMINI_CONTENT_GROUNDING = !['0', 'false', 'no', 'off'].includes(String(process.env.GEMINI_CONTENT_GROUNDING || '1').trim().toLowerCase());
+const SH_GEN_MAX_PER_REQUEST = 2;
+const shGenInFlight = new Set();
+
+async function ensureShopifyContentTable() {
+  const ddl = `CREATE TABLE SHOPIFY_CONTENT (
+       STOCKID       NUMBER PRIMARY KEY,
+       SHORT_DESC    VARCHAR2(2000),
+       DESCRIPTION   CLOB,
+       INGREDIENTS   CLOB,
+       NUTRITION     CLOB,
+       STORAGE       VARCHAR2(1000),
+       SEO_TITLE     VARCHAR2(300),
+       SEO_DESC      VARCHAR2(600),
+       TAGS          VARCHAR2(1500),
+       PACK_DESC     VARCHAR2(1000),
+       NEEDS_REVIEW  NUMBER(1) DEFAULT 0 NOT NULL,
+       REVIEW_NOTE   VARCHAR2(1000),
+       IMAGE_MIME    VARCHAR2(60),
+       IMAGE_DATA    BLOB,
+       TEXT_MODEL    VARCHAR2(100),
+       IMAGE_MODEL   VARCHAR2(100),
+       GENERATED_AT  TIMESTAMP,
+       GENERATED_BY  VARCHAR2(200),
+       COMPLETED     NUMBER(1) DEFAULT 0 NOT NULL,
+       COMPLETED_AT  TIMESTAMP,
+       COMPLETED_BY  VARCHAR2(200)
+     )`;
+  try {
+    await withConnection(conn => conn.execute(ddl, [], { autoCommit: true }));
+    console.log('[shopify] created table SHOPIFY_CONTENT');
+  } catch (e) {
+    if (e.errorNum !== 955) console.error('[shopify] SHOPIFY_CONTENT schema error:', e.message);   // 955 = already exists
+  }
+}
+
+// ---------- small helpers ----------
+function shStr(v, max) {
+  let t = (v === null || v === undefined) ? '' : String(v).replace(/\r\n/g, '\n').trim();
+  if (max && t.length > max) t = t.slice(0, max).trim();
+  return t;
+}
+function shEsc(t) {
+  return String(t === null || t === undefined ? '' : t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+// Keep only simple formatting tags (no attributes, no scripts) in the description
+function shCleanHtml(html) {
+  let t = String(html || '');
+  t = t.replace(/<(script|style|iframe|object|embed)[\s\S]*?<\/\1>/gi, '');
+  t = t.replace(/<!--[\s\S]*?-->/g, '');
+  t = t.replace(/<\/?([a-z0-9]+)([^>]*)>/gi, (m, tag) => {
+    tag = tag.toLowerCase();
+    if (!['p', 'ul', 'ol', 'li', 'strong', 'em', 'br', 'h3', 'h4'].includes(tag)) return '';
+    return m.startsWith('</') ? '</' + tag + '>' : (tag === 'br' ? '<br>' : '<' + tag + '>');
+  });
+  return t.trim();
+}
+
+const SH_NUTRI_KEYS = ['energy_kj', 'energy_kcal', 'fat', 'saturates', 'carbohydrate', 'sugars', 'fibre', 'protein', 'salt'];
+const SH_NUTRI_LABELS = {
+  energy_kj: 'Energy (kJ)', energy_kcal: 'Energy (kcal)', fat: 'Fat', saturates: 'of which saturates',
+  carbohydrate: 'Carbohydrate', sugars: 'of which sugars', fibre: 'Fibre', protein: 'Protein', salt: 'Salt'
+};
+function shNormNutrition(n) {
+  if (!n || typeof n !== 'object') return null;
+  const out = { per: shStr(n.per, 40) || 'per 100g' };
+  let any = false;
+  for (const k of SH_NUTRI_KEYS) {
+    let v = n[k];
+    if (v === null || v === undefined || v === '') { out[k] = ''; continue; }
+    if (typeof v === 'number') v = (k === 'energy_kj' ? v + ' kJ' : k === 'energy_kcal' ? v + ' kcal' : v + ' g');
+    v = shStr(v, 40);
+    if (/^(n\/?a|unknown|not available|null|-+)$/i.test(v)) v = '';
+    out[k] = v;
+    if (v) any = true;
+  }
+  return any ? out : null;
+}
+function shNutritionRows(n) {
+  if (!n) return [];
+  const rows = [];
+  const energy = [n.energy_kj, n.energy_kcal].filter(Boolean).join(' / ');
+  if (energy) rows.push(['Energy', energy]);
+  [['fat', 'Fat'], ['saturates', 'of which saturates'], ['carbohydrate', 'Carbohydrate'], ['sugars', 'of which sugars'],
+   ['fibre', 'Fibre'], ['protein', 'Protein'], ['salt', 'Salt']].forEach(([k, label]) => { if (n[k]) rows.push([label, n[k]]); });
+  return rows;
+}
+function shNutritionText(n) {
+  const rows = shNutritionRows(n);
+  if (!rows.length) return '';
+  return (n.per ? 'Typical values ' + n.per + '\n' : '') + rows.map(r => r[0] + ': ' + r[1]).join('\n');
+}
+// The whole product page body: description + ingredients + nutrition (+ storage). Works on any Shopify theme.
+function shBuildBodyHtml(c) {
+  let html = c.description_html || '';
+  if (c.ingredients) html += '<h3>Ingredients</h3><p>' + shEsc(c.ingredients).replace(/\n/g, '<br>') + '</p>';
+  const rows = shNutritionRows(c.nutrition);
+  if (rows.length) {
+    html += '<h3>Nutritional Information</h3><table><thead><tr><th>Typical values</th><th>' + shEsc((c.nutrition && c.nutrition.per) || 'per 100g') + '</th></tr></thead><tbody>'
+      + rows.map(r => '<tr><td>' + shEsc(r[0]) + '</td><td>' + shEsc(r[1]) + '</td></tr>').join('') + '</tbody></table>';
+  }
+  if (c.storage) html += '<h3>Storage</h3><p>' + shEsc(c.storage) + '</p>';
+  return html;
+}
+// Fields for productCreate / productUpdate
+function shContentProductFields(c, withMetafields) {
+  const f = { descriptionHtml: shBuildBodyHtml(c) };
+  if (c.seo_title || c.seo_description) f.seo = { title: c.seo_title || undefined, description: c.seo_description || undefined };
+  if (withMetafields) {
+    const mf = [];
+    const add = (key, value) => { if (value) mf.push({ namespace: 'custom', key, type: 'multi_line_text_field', value }); };
+    add('short_description', c.short_description);
+    add('ingredients', c.ingredients);
+    add('nutritional_information', shNutritionText(c.nutrition));
+    if (mf.length) f.metafields = mf;
+  }
+  return f;
+}
+
+// ---------- reading / writing SHOPIFY_CONTENT ----------
+async function shLoadContent(stockid, withImage) {
+  return withConnection(async conn => {
+    const res = await conn.execute(
+      `SELECT STOCKID, SHORT_DESC, DESCRIPTION, INGREDIENTS, NUTRITION, STORAGE, SEO_TITLE, SEO_DESC, TAGS, PACK_DESC,
+              NEEDS_REVIEW, REVIEW_NOTE, IMAGE_MIME, TEXT_MODEL, IMAGE_MODEL, GENERATED_AT, GENERATED_BY, COMPLETED,
+              DBMS_LOB.GETLENGTH(IMAGE_DATA) AS IMG_LEN${withImage ? ', IMAGE_DATA' : ''}
+         FROM SHOPIFY_CONTENT WHERE STOCKID = :id`,
+      { id: stockid },
+      { fetchInfo: { DESCRIPTION: { type: oracledb.STRING }, INGREDIENTS: { type: oracledb.STRING }, NUTRITION: { type: oracledb.STRING } } }
+    );
+    const r = lower(res.rows)[0];
+    if (!r) return null;
+    let nutrition = null;
+    if (r.nutrition) { try { nutrition = shNormNutrition(JSON.parse(r.nutrition)); } catch (_) { nutrition = null; } }
+    const hasImage = Number(r.img_len) > 0;
+    return {
+      stockid: Number(r.stockid),
+      short_description: r.short_desc || '',
+      description_html: r.description || '',
+      ingredients: r.ingredients || '',
+      nutrition,
+      storage: r.storage || '',
+      seo_title: r.seo_title || '',
+      seo_description: r.seo_desc || '',
+      tags: String(r.tags || '').split(',').map(t => t.trim()).filter(Boolean),
+      pack_description: r.pack_desc || '',
+      needs_review: Number(r.needs_review) === 1,
+      review_note: r.review_note || '',
+      text_model: r.text_model || '', image_model: r.image_model || '',
+      generated_at: r.generated_at, generated_by: r.generated_by || '',
+      completed: Number(r.completed) === 1,
+      has_image: hasImage,
+      image: (withImage && hasImage && r.image_data) ? { buffer: r.image_data, mime: r.image_mime || 'image/png' } : null
+    };
+  });
+}
+
+const SH_CONTENT_COLS = {
+  short_desc: 'v', description: 'c', ingredients: 'c', nutrition: 'c', storage: 'v', seo_title: 'v', seo_desc: 'v',
+  tags: 'v', pack_desc: 'v', needs_review: 'n', review_note: 'v', image_mime: 'v', image_data: 'b',
+  text_model: 'v', image_model: 'v', generated_by: 'v'
+};
+// Insert-or-update only the fields given. opts.stamp = also set GENERATED_AT.
+async function shSaveContent(stockid, fields, opts) {
+  opts = opts || {};
+  const keys = Object.keys(fields).filter(k => SH_CONTENT_COLS[k]);
+  const binds = {};
+  keys.forEach(k => {
+    const kind = SH_CONTENT_COLS[k], v = fields[k];
+    if (kind === 'c') binds[k] = { val: v === null || v === undefined ? null : String(v), type: oracledb.CLOB };
+    else if (kind === 'b') binds[k] = { val: v, type: oracledb.BLOB };
+    else binds[k] = v === undefined ? null : v;
+  });
+  await withConnection(async conn => {
+    if (keys.length || opts.stamp) {
+      const sets = keys.map(k => `${k.toUpperCase()} = :${k}`);
+      if (opts.stamp) sets.push('GENERATED_AT = SYSTIMESTAMP');
+      const up = await conn.execute(`UPDATE SHOPIFY_CONTENT SET ${sets.join(', ')} WHERE STOCKID = :id`, { ...binds, id: stockid }, { autoCommit: true });
+      if (up.rowsAffected) return;
+      const cols = ['STOCKID', ...keys.map(k => k.toUpperCase())];
+      const vals = [':id', ...keys.map(k => ':' + k)];
+      if (opts.stamp) { cols.push('GENERATED_AT'); vals.push('SYSTIMESTAMP'); }
+      await conn.execute(`INSERT INTO SHOPIFY_CONTENT (${cols.join(', ')}) VALUES (${vals.join(', ')})`, { ...binds, id: stockid }, { autoCommit: true });
+    }
+  });
+}
+
+// ---------- Gemini ----------
+async function shGeminiCall(model, body, label, timeoutMs) {
+  const key = (process.env.GEMINI_API_KEY || '').trim();
+  if (!key) throw new Error('GEMINI_API_KEY is not configured on the server');
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+  let lastErr = null;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    let r, text;
+    try {
+      r = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(timeoutMs || 90000)
+      });
+      text = await r.text();
+    } catch (e) {
+      lastErr = new Error(label + ': could not reach Gemini (' + (e.name === 'TimeoutError' ? 'timed out' : e.message) + ')');
+      console.error('[shopify] gemini', label, 'attempt', attempt, e.message);
+      await shSleep(1500 * attempt);
+      continue;
+    }
+    if (r.ok) {
+      try { return JSON.parse(text); }
+      catch (_) { throw new Error(label + ': Gemini sent back something unreadable'); }
+    }
+    console.error('[shopify] gemini', label, model, 'status', r.status, text.slice(0, 400));
+    if (r.status === 429) throw new Error(label + ': Gemini quota / rate limit reached (429) — wait a minute and try again, or check billing on the Gemini API key');
+    if (r.status === 400 || r.status === 401 || r.status === 403 || r.status === 404) {
+      let msg = ''; try { msg = JSON.parse(text).error.message; } catch (_) { msg = text.slice(0, 200); }
+      throw new Error(label + ' failed (' + r.status + '): ' + msg);
+    }
+    lastErr = new Error(label + ': Gemini is busy (' + r.status + ')');
+    await shSleep(2000 * attempt);
+  }
+  throw lastErr || new Error(label + ' failed');
+}
+function shGeminiText(data) {
+  const parts = (data && data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts) || [];
+  return parts.filter(x => typeof x.text === 'string' && !x.thought).map(x => x.text).join('');
+}
+function shParseJsonLoose(text) {
+  let t = String(text || '').trim().replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/i, '');
+  const a = t.indexOf('{'), b = t.lastIndexOf('}');
+  if (a < 0 || b <= a) throw new Error('Gemini did not return the product details in the expected format');
+  t = t.slice(a, b + 1);
+  try { return JSON.parse(t); }
+  catch (_) { throw new Error('Gemini returned product details that could not be read — please try Generate again'); }
+}
+
+function shContentPrompt(p, r) {
+  const barcodes = String(r.barcodes || '').split(',').map(x => x.trim()).filter(Boolean);
+  return `You are a senior UK e-commerce copywriter and food-data specialist for Hallan Cash & Carry (hallans.co.uk), an online grocery and wholesale store in the UK. Write the product page content for ONE product.
+
+PRODUCT
+- Name in our system: ${p.title}
+- Barcode(s) / EAN: ${barcodes.length ? barcodes.join(', ') : 'none on file'}
+- Department: ${p.productType || 'unknown'}
+
+STEP 1 - IDENTIFY THE REAL PRODUCT
+Work out the exact brand, variant and pack size. ${GEMINI_CONTENT_GROUNDING ? 'Use Google Search (search the barcode first, then the name) to find the real product and the manufacturer / retailer product page.' : 'Use the name and barcode.'}
+
+STEP 2 - FACTS (strict accuracy rules)
+- Ingredients, allergens and nutrition are legal food information. Only report them if you actually found them for THIS exact product (same brand, flavour and size). NEVER guess, average, or copy from a similar product. If you cannot verify a fact, leave it empty ("" or null) and say so in review_note.
+- Ingredients: copy the wording as printed on the pack, UK style, with allergens in UPPERCASE (e.g. WHEAT, MILK, SOYA).
+- Nutrition: typical values per 100g (or per 100ml for drinks), as strings with units (e.g. "1.2 g", "1250 kJ", "295 kcal"). Use "" for any value you cannot verify.
+- If the product is NOT food or drink (household, health & beauty, etc.), set is_food to false and leave ingredients and nutrition empty unless the pack genuinely lists ingredients (for example cosmetics INCI).
+
+STEP 3 - WRITE (UK English, SEO-minded but natural, no keyword stuffing)
+- short_description: plain text, 140-200 characters, 1-2 sentences, starts with the main search phrase (brand + product + size).
+- description_html: 120-220 words using ONLY these HTML tags: <p>, <ul>, <li>, <strong>. Open with a sentence containing brand + product name + pack size. Then: what it is and how it is used, taste / texture / quality points that are true for this product, and a short bullet list (<ul>) of key features. Work in the phrases UK shoppers actually search for (for example "buy ... online UK", the product type, the main use) once or twice each, naturally. Never invent claims (no "organic", "halal", "vegan", "gluten free" or health claims unless verified on the pack). No prices, no offers, no competitor names, no superlatives like "best in the world".
+- storage: storage and use-by advice from the pack, or "".
+- seo_title: max 60 characters, brand + product + size + a short benefit, e.g. "Brand Product 500g | Buy Online UK | Hallan".
+- seo_description: max 155 characters, a clear sentence with a reason to click.
+- tags: 5-8 lowercase search tags (brand, product type, category, key use).
+- pack_description: one sentence describing what the real pack looks like (container type - bag, tin, box, bottle, jar, tub, sachet - and its main colours / label style), used to draw a picture.
+- brand: the brand name.
+
+OUTPUT: reply with ONE JSON object and nothing else (no markdown fences), exactly these keys:
+{"is_food": true|false, "verified": true|false, "confidence": "high"|"medium"|"low", "review_note": "", "brand": "", "short_description": "", "description_html": "", "ingredients": "", "nutrition": {"per": "per 100g", "energy_kj": "", "energy_kcal": "", "fat": "", "saturates": "", "carbohydrate": "", "sugars": "", "fibre": "", "protein": "", "salt": ""}, "storage": "", "seo_title": "", "seo_description": "", "tags": [], "pack_description": ""}
+"verified" = true only if the exact product was found and the ingredients / nutrition (where food) come from its real pack or manufacturer data.`;
+}
+
+async function shGenText(p, r) {
+  const body = {
+    contents: [{ role: 'user', parts: [{ text: shContentPrompt(p, r) }] }],
+    generationConfig: { temperature: 0.3, maxOutputTokens: 8192 }
+  };
+  if (GEMINI_CONTENT_GROUNDING) body.tools = [{ google_search: {} }];
+  else body.generationConfig.responseMimeType = 'application/json';
+  const data = await shGeminiCall(GEMINI_TEXT_MODEL, body, 'Writing the description', 120000);
+  const text = shGeminiText(data);
+  if (!text) {
+    const why = data && data.candidates && data.candidates[0] && data.candidates[0].finishReason;
+    throw new Error('Gemini returned no text' + (why ? ' (' + why + ')' : ''));
+  }
+  const j = shParseJsonLoose(text);
+  const out = {
+    short_description: shStr(j.short_description, 400),
+    description_html: shCleanHtml(j.description_html),
+    ingredients: shStr(j.ingredients, 4000),
+    nutrition: shNormNutrition(j.nutrition),
+    storage: shStr(j.storage, 600),
+    seo_title: shStr(j.seo_title, 70),
+    seo_description: shStr(j.seo_description, 170),
+    tags: (Array.isArray(j.tags) ? j.tags : String(j.tags || '').split(','))
+      .map(t => shStr(t, 40).toLowerCase()).filter(Boolean).filter((t, i, a) => a.indexOf(t) === i).slice(0, 8),
+    pack_description: shStr(j.pack_description, 400),
+    brand: shStr(j.brand, 80)
+  };
+  if (!out.short_description || !out.description_html) throw new Error('Gemini returned an incomplete description — please try Generate again');
+
+  // Anything we could not confirm is flagged for a human check before it is trusted
+  const isFood = j.is_food !== false;
+  const notes = [];
+  if (shStr(j.review_note, 400)) notes.push(shStr(j.review_note, 400));
+  let review = false;
+  if (j.verified !== true) { review = true; if (!notes.length) notes.push('Product could not be fully verified — check the details against the pack.'); }
+  if (isFood && !out.ingredients) { review = true; notes.push('Ingredients not found — add them from the pack.'); }
+  if (isFood && !out.nutrition) { review = true; notes.push('Nutrition values not found — add them from the pack.'); }
+  if (String(j.confidence || '').toLowerCase() === 'low') review = true;
+  out.needs_review = review;
+  out.review_note = shStr(notes.join(' '), 900);
+  return out;
+}
+
+async function shGenImage(p, facts) {
+  const brand = shStr(facts.brand, 80);
+  const named = (brand && !p.title.toLowerCase().includes(brand.toLowerCase())) ? brand + ' ' + p.title : p.title;
+  const pack = shStr(facts.pack_description, 400);
+  const prompt = `Professional e-commerce product photograph (packshot) of "${named}"${pack ? ', ' + pack : ''}.
+Show ONE retail pack only, centred, front-facing and straight-on (no tilt), filling about 80% of a square frame, on a pure white seamless background (#FFFFFF) with soft, even studio lighting and a faint natural contact shadow under the pack. Sharp focus, high resolution, true-to-life colours, realistic materials and printing.
+Rules: the pack must look like a genuine, real shop-bought pack of this product. Do not add props, ingredients, people, hands, decorations, price tags, badges, stickers, watermarks or any text outside the pack. Keep the lettering on the pack limited to the brand and product name, spelled exactly: "${named}". Square 1:1 image.`;
+  const body = {
+    contents: [{ role: 'user', parts: [{ text: prompt }] }],
+    generationConfig: { responseModalities: ['TEXT', 'IMAGE'], imageConfig: { aspectRatio: '1:1' } }
+  };
+  let lastWhy = '';
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const data = await shGeminiCall(GEMINI_IMAGE_MODEL, body, 'Creating the picture', 150000);
+    const cand = data && data.candidates && data.candidates[0];
+    const parts = (cand && cand.content && cand.content.parts) || [];
+    for (const part of parts) {
+      const inl = part.inlineData || part.inline_data;
+      if (inl && inl.data) {
+        const mime = inl.mimeType || inl.mime_type || 'image/png';
+        const buffer = Buffer.from(inl.data, 'base64');
+        if (buffer.length > 2000) return { buffer, mime };
+      }
+    }
+    lastWhy = (cand && cand.finishReason) || (data && data.promptFeedback && data.promptFeedback.blockReason) || 'no image in the reply';
+    console.error('[shopify] gemini image attempt', attempt, 'gave no image:', lastWhy);
+    await shSleep(1500);
+  }
+  throw new Error('Gemini did not return a picture (' + lastWhy + ')');
+}
+
+// Generate whatever is missing for one product (or redo a part when forced).
+// part: 'all' | 'text' | 'image'
+async function shGenerateOne(r, by, force, part) {
+  const p = shBuildPayload(r);
+  if (shGenInFlight.has(p.stockid)) throw new Error('This product is already being generated');
+  shGenInFlight.add(p.stockid);
+  try {
+    const existing = await shLoadContent(p.stockid, false);
+    const haveText = !!(existing && existing.description_html);
+    const haveImage = !!(existing && existing.has_image);
+    const doText = (force && (part === 'all' || part === 'text')) || !haveText;
+    const doImage = (force && (part === 'all' || part === 'image')) || !haveImage;
+    if (!doText && !doImage) return { status: 'cached', needs_review: !!(existing && existing.needs_review) };
+
+    let facts = existing || {};
+    let needsReview = !!(existing && existing.needs_review);
+    if (doText) {
+      const t = await shGenText(p, r);
+      await shSaveContent(p.stockid, {
+        short_desc: t.short_description, description: t.description_html, ingredients: t.ingredients,
+        nutrition: t.nutrition ? JSON.stringify(t.nutrition) : null, storage: t.storage,
+        seo_title: t.seo_title, seo_desc: t.seo_description, tags: t.tags.join(', '), pack_desc: t.pack_description,
+        needs_review: t.needs_review ? 1 : 0, review_note: t.review_note, text_model: GEMINI_TEXT_MODEL, generated_by: by || null
+      }, { stamp: true });
+      facts = t; needsReview = t.needs_review;
+    }
+    if (doImage) {
+      let img;
+      try { img = await shGenImage(p, { brand: facts.brand || '', pack_description: facts.pack_description || '' }); }
+      catch (e) { throw new Error((doText ? 'Description saved, but the picture failed: ' : '') + e.message); }
+      await shSaveContent(p.stockid, { image_mime: img.mime, image_data: img.buffer, image_model: GEMINI_IMAGE_MODEL }, { stamp: true });
+    }
+    return { status: 'generated', needs_review: needsReview };
+  } finally {
+    shGenInFlight.delete(p.stockid);
+  }
+}
+
+// ---------- Shopify: picture upload + filling existing products ----------
+async function shUploadImage(buffer, mime, filename) {
+  const data = await shGraphQL(
+    `mutation($input:[StagedUploadInput!]!){ stagedUploadsCreate(input:$input){ stagedTargets{ url resourceUrl parameters{ name value } } userErrors{ field message } } }`,
+    { input: [{ resource: 'IMAGE', filename, mimeType: mime, httpMethod: 'POST' }] }
+  );
+  const res = data.stagedUploadsCreate;
+  if (res.userErrors && res.userErrors.length) throw new Error('Picture upload: ' + shUserErrors(res.userErrors));
+  const target = res.stagedTargets && res.stagedTargets[0];
+  if (!target) throw new Error('Picture upload: Shopify gave no upload address');
+  const form = new FormData();
+  (target.parameters || []).forEach(pm => form.append(pm.name, pm.value));
+  form.append('file', new Blob([buffer], { type: mime }), filename);
+  const up = await fetch(target.url, { method: 'POST', body: form });
+  if (!up.ok) throw new Error('Picture upload failed (' + up.status + '): ' + (await up.text()).replace(/<[^>]+>/g, ' ').slice(0, 160));
+  return target.resourceUrl;
+}
+async function shMediaInput(content, p) {
+  const mime = content.image.mime || 'image/png';
+  const ext = /jpe?g/i.test(mime) ? 'jpg' : /webp/i.test(mime) ? 'webp' : 'png';
+  const safe = String(p.sku || p.stockid).replace(/[^A-Za-z0-9_-]+/g, '-').slice(0, 60) || 'product';
+  const resourceUrl = await shUploadImage(content.image.buffer, mime, safe + '.' + ext);
+  return { originalSource: resourceUrl, mediaContentType: 'IMAGE', alt: p.title };
+}
+async function shFillExistingProduct(productId, content, p) {
+  const cur = (await shGraphQL(
+    `query($id:ID!){ product(id:$id){ descriptionHtml media(first:1){ nodes{ id } } } }`, { id: productId }
+  )).product;
+  const applied = { description: false, image: false };
+  if (!cur) return applied;
+  const input = { id: productId };
+  let media;
+  const hasDesc = String(cur.descriptionHtml || '').replace(/<[^>]*>/g, '').trim().length > 0;
+  if (!hasDesc && content.description_html) {
+    Object.assign(input, shContentProductFields(content, true));
+    applied.description = true;
+  }
+  const hasMedia = !!(cur.media && cur.media.nodes && cur.media.nodes.length);
+  if (!hasMedia && content.image) {
+    media = [await shMediaInput(content, p)];
+    applied.image = true;
+  }
+  if (applied.description || applied.image) {
+    const upd = (await shGraphQL(
+      `mutation($product:ProductUpdateInput!,$media:[CreateMediaInput!]){ productUpdate(product:$product, media:$media){ product{ id } userErrors{ field message } } }`,
+      media ? { product: input, media } : { product: input }
+    )).productUpdate;
+    if (upd.userErrors && upd.userErrors.length) throw new Error(shUserErrors(upd.userErrors));
+  }
+  return applied;
+}
+
+// ---------- Routes ----------
+// Generate content. Body: { stockids:[..] (max 2), force?:bool, part?:'all'|'text'|'image' }
+// Products that already have everything are skipped for free ("cached"), unless force is set.
+app.post('/api/stock/shopify/generate', async (req, res) => {
+  if (!process.env.GEMINI_API_KEY) return res.status(400).json({ error: 'GEMINI_API_KEY is not set on the server (Render environment variables).' });
+  const ids = [...new Set(((req.body && req.body.stockids) || []).map(Number).filter(Number.isFinite))];
+  if (!ids.length) return res.status(400).json({ error: 'stockids is required' });
+  if (ids.length > SH_GEN_MAX_PER_REQUEST) return res.status(400).json({ error: 'Generate at most ' + SH_GEN_MAX_PER_REQUEST + ' products per request' });
+  const force = !!(req.body && req.body.force);
+  const part = ['text', 'image'].includes(req.body && req.body.part) ? req.body.part : 'all';
+  const by = (req.portalUser && req.portalUser.name) || null;
+  try {
+    const binds = {};
+    const inList = ids.map((id, i) => { binds['i' + i] = id; return ':i' + i; }).join(',');
+    const dbRows = lower((await withConnection(conn => conn.execute(`${SH_STOCK_SELECT} WHERE s.STOCKID IN (${inList})`, binds))).rows);
+    const byId = new Map(dbRows.map(r => [Number(r.stockid), r]));
+    const results = [];
+    for (const id of ids) {
+      const r = byId.get(id);
+      if (!r) { results.push({ stockid: id, ok: false, error: 'Product not found' }); continue; }
+      try {
+        const out = await shGenerateOne(r, by, force, part);
+        results.push({ stockid: id, ok: true, status: out.status, needs_review: !!out.needs_review });
+      } catch (e) {
+        console.error('[shopify] generate failed for stock ' + id + ':', e.message);
+        results.push({ stockid: id, ok: false, error: e.message });
+      }
+    }
+    res.json({ results, models: { text: GEMINI_TEXT_MODEL, image: GEMINI_IMAGE_MODEL } });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// Everything generated for one product (the picture comes back as a data: URL for the preview window)
+app.get('/api/stock/shopify/content/:stockid', async (req, res) => {
+  const id = Number(req.params.stockid);
+  if (!Number.isFinite(id)) return res.status(400).json({ error: 'Bad stock id' });
+  try {
+    const c = await shLoadContent(id, true);
+    if (!c) return res.json({ exists: false });
+    const out = { ...c, exists: true, image_data_url: c.image ? 'data:' + c.image.mime + ';base64,' + Buffer.from(c.image.buffer).toString('base64') : null };
+    delete out.image;
+    res.json(out);
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// Save edits made in the preview window. Saving counts as "reviewed" (clears the review flag).
+app.put('/api/stock/shopify/content/:stockid', async (req, res) => {
+  const id = Number(req.params.stockid);
+  if (!Number.isFinite(id)) return res.status(400).json({ error: 'Bad stock id' });
+  const b = req.body || {};
+  const f = {};
+  if (b.short_description !== undefined) f.short_desc = shStr(b.short_description, 2000);
+  if (b.description_html !== undefined) f.description = shCleanHtml(b.description_html);
+  if (b.ingredients !== undefined) f.ingredients = shStr(b.ingredients, 4000);
+  if (b.nutrition !== undefined) { const n = shNormNutrition(b.nutrition); f.nutrition = n ? JSON.stringify(n) : null; }
+  if (b.storage !== undefined) f.storage = shStr(b.storage, 1000);
+  if (b.seo_title !== undefined) f.seo_title = shStr(b.seo_title, 300);
+  if (b.seo_description !== undefined) f.seo_desc = shStr(b.seo_description, 600);
+  if (b.tags !== undefined) {
+    const arr = Array.isArray(b.tags) ? b.tags : String(b.tags || '').split(',');
+    f.tags = arr.map(t => shStr(t, 40).toLowerCase()).filter(Boolean).filter((t, i, a) => a.indexOf(t) === i).slice(0, 12).join(', ');
+  }
+  if (b.reviewed) { f.needs_review = 0; f.review_note = null; }
+  try {
+    await shSaveContent(id, f);
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// Tick / untick "Completed" for a product (completed products move to the Completed list)
+app.post('/api/stock/shopify/completed', async (req, res) => {
+  const id = Number(req.body && req.body.stockid);
+  if (!Number.isFinite(id)) return res.status(400).json({ error: 'stockid is required' });
+  const done = (req.body && req.body.completed) ? 1 : 0;
+  const by = (req.portalUser && req.portalUser.name) || null;
+  try {
+    await withConnection(async conn => {
+      const up = await conn.execute(
+        `UPDATE SHOPIFY_CONTENT SET COMPLETED = :c, COMPLETED_AT = CASE WHEN :c2 = 1 THEN SYSTIMESTAMP ELSE NULL END,
+                COMPLETED_BY = CASE WHEN :c3 = 1 THEN :byu ELSE NULL END WHERE STOCKID = :id`,
+        { c: done, c2: done, c3: done, byu: by, id }, { autoCommit: true });
+      if (!up.rowsAffected) {
+        await conn.execute(
+          `INSERT INTO SHOPIFY_CONTENT (STOCKID, COMPLETED, COMPLETED_AT, COMPLETED_BY)
+           VALUES (:id, :c, CASE WHEN :c2 = 1 THEN SYSTIMESTAMP ELSE NULL END, CASE WHEN :c3 = 1 THEN :byu ELSE NULL END)`,
+          { id, c: done, c2: done, c3: done, byu: by }, { autoCommit: true });
+      }
+    });
+    res.json({ ok: true, completed: done === 1 });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
@@ -11131,6 +11711,7 @@ initPool()
     await ensureStockAdjustmentsTable();
     await ensureOnlineDataChecksTable();
     await ensureShopifySyncTable();
+    await ensureShopifyContentTable();
     await ensureInvoiceSupplierChecksTable();
     await ensureNewItemListsTable();
     await ensureWarehouseDamageTables();
