@@ -8690,6 +8690,81 @@ app.get('/api/staff/dashboard-summary', staffAuthMiddleware, async (req, res) =>
        DECISION_NOTE  VARCHAR2(500)
      );
 */
+/* ---------------------------------------------------------
+   STAFF HOLIDAY DETAIL / HISTORY / EXCEL UPLOAD
+   Tables/columns are created automatically on boot by
+   ensureStaffHolidayTables() (ORA-00955 / ORA-01430 / ORA-01408 =
+   "already there" and are swallowed) — nothing to run by hand.
+   --------------------------------------------------------- */
+async function ensureStaffHolidayTables() {
+  const statements = [
+    `ALTER TABLE staff_employees ADD (WEEKLY_WORKING_DAYS NUMBER(3,1))`,
+    `ALTER TABLE staff_leave_requests ADD (PARTIAL_DAYS NUMBER(4,1))`,
+    `ALTER TABLE staff_leave_requests ADD (DECISION_NOTE VARCHAR2(500))`,
+    `CREATE TABLE STAFF_HOLIDAY_HISTORY (
+       HISTORY_ID    NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+       EMPLOYEE_ID   VARCHAR2(50) NOT NULL,
+       EMPLOYEE_NAME VARCHAR2(200),
+       START_DATE    DATE NOT NULL,
+       END_DATE      DATE NOT NULL,
+       DAYS          NUMBER(6,1),
+       HOLIDAY_TYPE  VARCHAR2(50) DEFAULT 'Holiday',
+       NOTE          VARCHAR2(500),
+       APPROVED_BY   VARCHAR2(100),
+       SOURCE        VARCHAR2(20) DEFAULT 'upload',
+       REQUEST_ID    NUMBER,
+       CREATED_AT    TIMESTAMP DEFAULT SYSTIMESTAMP
+     )`,
+    `CREATE INDEX STAFF_HOL_HIST_EMP_IX ON STAFF_HOLIDAY_HISTORY (EMPLOYEE_ID, START_DATE)`,
+    `CREATE INDEX STAFF_HOL_HIST_REQ_IX ON STAFF_HOLIDAY_HISTORY (REQUEST_ID)`
+  ];
+  for (const sql of statements) {
+    try {
+      await withConnection(conn => conn.execute(sql, {}, { autoCommit: true }));
+    } catch (e) {
+      if (![955, 1430, 1408].includes(e.errorNum)) {
+        console.error('[staff-holiday] setup error:', e.message, '\n  while running:', sql.split('\n')[0]);
+      }
+    }
+  }
+}
+
+function staffToNum(v) {
+  if (v === null || v === undefined || v === '') return null;
+  const n = Number(String(v).replace(/,/g, '').trim());
+  return Number.isFinite(n) ? n : null;
+}
+
+// Accepts only a real calendar date in YYYY-MM-DD form (the browser
+// normalises whatever is in the Excel file into this before sending).
+function staffIsoDate(v) {
+  const s = String(v || '').trim();
+  const m = s.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return null;
+  const d = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3]));
+  if (d.getUTCFullYear() !== +m[1] || d.getUTCMonth() !== +m[2] - 1 || d.getUTCDate() !== +m[3]) return null;
+  return s;
+}
+
+// Working days between two dates (inclusive). 7 = every day, 6 = Mon–Sat,
+// anything else = Mon–Fri. Only used as a fallback when "days" isn't given.
+function staffCountWorkingDays(start, end, weeklyDays) {
+  const s = new Date(start), e = new Date(end);
+  if (isNaN(s) || isNaN(e) || e < s) return null;
+  const wd = Number(weeklyDays) || 5;
+  let n = 0;
+  const d = new Date(Date.UTC(s.getUTCFullYear(), s.getUTCMonth(), s.getUTCDate()));
+  const last = Date.UTC(e.getUTCFullYear(), e.getUTCMonth(), e.getUTCDate());
+  while (d.getTime() <= last) {
+    const dow = d.getUTCDay();
+    if (wd >= 7) n++;
+    else if (wd >= 6) { if (dow !== 0) n++; }
+    else if (dow !== 0 && dow !== 6) n++;
+    d.setUTCDate(d.getUTCDate() + 1);
+  }
+  return n;
+}
+
 app.get('/api/staff/leave-requests', staffAuthMiddleware, async (req, res) => {
   try {
     const isHRorManager = ['hr', 'manager'].includes(req.staffUser.role);
@@ -8699,12 +8774,14 @@ app.get('/api/staff/leave-requests', staffAuthMiddleware, async (req, res) => {
             SELECT r.request_id, r.employee_id, e.full_name, r.start_date, r.end_date,
                    r.days_requested, r.status, r.reason, r.created_at,
                    r.partial_days, r.decision_note,
-                   e.holiday_balance, e.department
+                   e.holiday_allocation, e.holiday_taken, e.holiday_balance,
+                   e.weekly_working_days, e.department
               FROM staff_leave_requests r
-              JOIN staff_employees e ON e.employee_id = r.employee_id
+              LEFT JOIN staff_employees e ON e.employee_id = r.employee_id
              ORDER BY r.created_at DESC`)
         : await conn.execute(`
-            SELECT request_id, employee_id, start_date, end_date, days_requested, status, reason, created_at
+            SELECT request_id, employee_id, start_date, end_date, days_requested, status, reason,
+                   created_at, partial_days, decision_note
               FROM staff_leave_requests
              WHERE employee_id = :id
              ORDER BY created_at DESC`,
@@ -8714,6 +8791,207 @@ app.get('/api/staff/leave-requests', staffAuthMiddleware, async (req, res) => {
     res.json({ ok: true, requests: rows });
   } catch (err) {
     console.error('staff leave-requests list error', err);
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+// ---- My own holiday numbers (allocation / taken / days left / weekly days) ----
+app.get('/api/staff/holiday-summary', staffAuthMiddleware, async (req, res) => {
+  try {
+    const emp = await withConnection(async (conn) => {
+      const rs = await conn.execute(
+        `SELECT employee_id, full_name, department, position,
+                holiday_allocation, holiday_taken, holiday_balance, weekly_working_days
+           FROM staff_employees WHERE employee_id = :id`,
+        { id: req.staffUser.employeeId });
+      return lower(rs.rows)[0] || null;
+    });
+    res.json({ ok: true, emp });
+  } catch (err) {
+    console.error('staff holiday-summary error', err);
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+// ---- HR / manager: every employee with their holiday numbers ----
+app.get('/api/staff/holiday-employees', staffAuthMiddleware, requireStaffRole('hr', 'manager'), async (req, res) => {
+  try {
+    const rows = await withConnection(async (conn) => {
+      const rs = await conn.execute(`
+        SELECT e.employee_id, e.full_name, e.department, e.position, e.email,
+               e.holiday_allocation, e.holiday_taken, e.holiday_balance, e.weekly_working_days,
+               (SELECT COUNT(*) FROM staff_leave_requests r
+                 WHERE r.employee_id = e.employee_id AND r.status = 'pending') AS pending_requests
+          FROM staff_employees e
+         WHERE e.active = 1
+         ORDER BY e.full_name`);
+      return lower(rs.rows);
+    });
+    res.json({ ok: true, employees: rows });
+  } catch (err) {
+    console.error('staff holiday-employees error', err);
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+// ---- Holiday history. Staff: always their own. HR/manager: ?employeeId=… ----
+app.get('/api/staff/holiday-history', staffAuthMiddleware, async (req, res) => {
+  try {
+    const canSeeOthers = ['hr', 'manager'].includes(req.staffUser.role);
+    const target = canSeeOthers && req.query.employeeId
+      ? String(req.query.employeeId).trim()
+      : String(req.staffUser.employeeId);
+    const out = await withConnection(async (conn) => {
+      const empRs = await conn.execute(
+        `SELECT employee_id, full_name, department, holiday_allocation, holiday_taken,
+                holiday_balance, weekly_working_days
+           FROM staff_employees WHERE TO_CHAR(employee_id) = :id`, { id: target });
+      const histRs = await conn.execute(
+        `SELECT history_id, start_date, end_date, days, holiday_type, note, source, approved_by
+           FROM staff_holiday_history WHERE employee_id = :id`, { id: target });
+      // Approved requests that pre-date the history table (or were approved
+      // before this feature) so nothing is missing from the timeline.
+      const reqRs = await conn.execute(
+        `SELECT r.request_id, r.start_date, r.end_date, r.days_requested, r.partial_days,
+                r.status, r.decision_note
+           FROM staff_leave_requests r
+          WHERE TO_CHAR(r.employee_id) = :id AND r.status IN ('approved','partial')
+            AND NOT EXISTS (SELECT 1 FROM staff_holiday_history x WHERE x.request_id = r.request_id)`,
+        { id: target });
+      const items = lower(histRs.rows).map(h => ({
+        start_date: h.start_date, end_date: h.end_date, days: h.days,
+        type: h.holiday_type || 'Holiday', note: h.note, source: h.source
+      }));
+      lower(reqRs.rows).forEach(r => items.push({
+        start_date: r.start_date, end_date: r.end_date,
+        days: r.status === 'partial' ? r.partial_days : r.days_requested,
+        type: 'Holiday', note: r.decision_note, source: 'request'
+      }));
+      items.sort((a, b) => new Date(b.start_date) - new Date(a.start_date));
+      return { emp: lower(empRs.rows)[0] || null, history: items };
+    });
+    res.json({ ok: true, ...out });
+  } catch (err) {
+    console.error('staff holiday-history error', err);
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+// ---- HR only: Excel upload. The browser reads the .xlsx/.csv itself (SheetJS)
+// and posts clean JSON rows, so no extra server package is needed.
+//   mode 'employees' -> allocation / taken / days left / weekly working days
+//   mode 'history'   -> one row per past holiday
+app.post('/api/staff/holiday-upload', staffAuthMiddleware, requireStaffRole('hr'), async (req, res) => {
+  const { mode, rows, createMissing, replaceHistory } = req.body || {};
+  if (!['employees', 'history'].includes(mode)) {
+    return res.status(400).json({ ok: false, error: 'Invalid upload type' });
+  }
+  if (!Array.isArray(rows) || rows.length === 0) {
+    return res.status(400).json({ ok: false, error: 'No rows to upload' });
+  }
+  if (rows.length > 5000) {
+    return res.status(400).json({ ok: false, error: 'Too many rows (max 5000 per upload)' });
+  }
+  const result = { ok: true, mode, total: rows.length, updated: 0, created: 0, inserted: 0, duplicates: 0, skipped: 0, errors: [], warnings: [] };
+  try {
+    await withConnection(async (conn) => {
+      if (mode === 'employees') {
+        for (const r of rows) {
+          const rowNo = r.row || '?';
+          const id = String(r.employeeId ?? '').trim();
+          if (!id) { result.skipped++; result.errors.push({ row: rowNo, error: 'Missing Staff ID' }); continue; }
+          const alloc = staffToNum(r.allocation);
+          const taken = staffToNum(r.taken);
+          const weekly = staffToNum(r.weeklyDays);
+          let bal = staffToNum(r.balance);
+          if (bal === null && alloc !== null) bal = alloc - (taken || 0);
+          const binds = {
+            id, name: r.name || null, dept: r.department || null, pos: r.position || null,
+            email: r.email || null, alloc, taken, bal, wd: weekly
+          };
+          try {
+            const up = await conn.execute(
+              `UPDATE staff_employees
+                  SET full_name = NVL(:name, full_name),
+                      department = NVL(:dept, department),
+                      position = NVL(:pos, position),
+                      email = NVL(:email, email),
+                      holiday_allocation = NVL(:alloc, holiday_allocation),
+                      holiday_taken = NVL(:taken, holiday_taken),
+                      holiday_balance = NVL(:bal, holiday_balance),
+                      weekly_working_days = NVL(:wd, weekly_working_days)
+                WHERE TO_CHAR(employee_id) = :id`, binds);
+            if (up.rowsAffected > 0) { result.updated++; continue; }
+            if (!createMissing) {
+              result.skipped++;
+              result.errors.push({ row: rowNo, error: `Staff ID ${id} not found (tick "Create employees that don't exist yet" to add them)` });
+              continue;
+            }
+            await conn.execute(
+              `INSERT INTO staff_employees
+                 (employee_id, full_name, email, department, position,
+                  holiday_allocation, holiday_taken, holiday_balance, weekly_working_days, active)
+               VALUES (:id, :name, :email, :dept, :pos, :alloc, :taken, :bal, :wd, 1)`, binds);
+            result.created++;
+          } catch (e) {
+            result.skipped++;
+            result.errors.push({ row: rowNo, error: e.message });
+          }
+        }
+      } else {
+        const ids = [...new Set(rows.map(r => String(r.employeeId ?? '').trim()).filter(Boolean))];
+        const weeklyCache = {};
+        for (const id of ids) {
+          const rs = await conn.execute(
+            `SELECT weekly_working_days FROM staff_employees WHERE TO_CHAR(employee_id) = :id`, { id });
+          const found = lower(rs.rows)[0];
+          weeklyCache[id] = found ? found.weekly_working_days : undefined;
+          if (!found) result.warnings.push(`Staff ID ${id} isn't in the employee list yet — their history was still saved.`);
+        }
+        if (replaceHistory) {
+          for (const id of ids) {
+            await conn.execute(
+              `DELETE FROM staff_holiday_history WHERE employee_id = :id AND source = 'upload'`, { id });
+          }
+        }
+        for (const r of rows) {
+          const rowNo = r.row || '?';
+          const id = String(r.employeeId ?? '').trim();
+          const sd = staffIsoDate(r.startDate);
+          const ed = staffIsoDate(r.endDate || r.startDate);
+          if (!id) { result.skipped++; result.errors.push({ row: rowNo, error: 'Missing Staff ID' }); continue; }
+          if (!sd || !ed) { result.skipped++; result.errors.push({ row: rowNo, error: 'Start/End date missing or not a valid date' }); continue; }
+          if (ed < sd) { result.skipped++; result.errors.push({ row: rowNo, error: 'End date is before start date' }); continue; }
+          const days = staffToNum(r.days) ?? staffCountWorkingDays(sd, ed, weeklyCache[id]);
+          try {
+            const dup = await conn.execute(
+              `SELECT COUNT(*) AS cnt FROM staff_holiday_history
+                WHERE employee_id = :id AND start_date = TO_DATE(:sd,'YYYY-MM-DD')
+                  AND end_date = TO_DATE(:ed,'YYYY-MM-DD')`, { id, sd, ed });
+            if (lower(dup.rows)[0].cnt > 0) { result.duplicates++; continue; }
+            await conn.execute(
+              `INSERT INTO staff_holiday_history
+                 (employee_id, employee_name, start_date, end_date, days, holiday_type, note, approved_by, source)
+               VALUES (:id, :name, TO_DATE(:sd,'YYYY-MM-DD'), TO_DATE(:ed,'YYYY-MM-DD'), :days, :type, :note, :by, 'upload')`,
+              {
+                id, name: r.name ? String(r.name).slice(0, 200) : null, sd, ed, days,
+                type: String(r.type || 'Holiday').slice(0, 50),
+                note: r.note ? String(r.note).slice(0, 500) : null,
+                by: String(req.staffUser.employeeId).slice(0, 100)
+              });
+            result.inserted++;
+          } catch (e) {
+            result.skipped++;
+            result.errors.push({ row: rowNo, error: e.message });
+          }
+        }
+      }
+      await conn.commit();
+    });
+    if (result.errors.length > 200) result.errors = result.errors.slice(0, 200);
+    res.json(result);
+  } catch (err) {
+    console.error('staff holiday-upload error', err);
     res.status(500).json({ ok: false, error: err.message });
   }
 });
@@ -8751,10 +9029,7 @@ app.post('/api/staff/leave-requests', staffAuthMiddleware, async (req, res) => {
 
 app.patch('/api/staff/leave-requests/:id/status', staffAuthMiddleware, requireStaffRole('hr', 'manager'), async (req, res) => {
   const { status, partialDays, note } = req.body || {};
-  // 'partial' covers requests only part-approved (e.g. 3 of 5 days) — the
-  // approver can optionally record how many days and a short note; both are
-  // stored in `reason_decision` alongside the decision, never overwriting
-  // the employee's original reason.
+  // 'partial' covers requests only part-approved (e.g. 3 of 5 days).
   if (!['approved', 'declined', 'pending', 'partial'].includes(status)) {
     return res.status(400).json({ ok: false, error: 'Invalid status' });
   }
@@ -8762,22 +9037,73 @@ app.patch('/api/staff/leave-requests/:id/status', staffAuthMiddleware, requireSt
     return res.status(400).json({ ok: false, error: 'Partial days must be a number' });
   }
   try {
-    await withConnection(async (conn) => {
+    const out = await withConnection(async (conn) => {
+      const curRs = await conn.execute(
+        `SELECT employee_id, start_date, end_date, days_requested, status, partial_days
+           FROM staff_leave_requests WHERE request_id = :id`, { id: req.params.id });
+      const cur = lower(curRs.rows)[0];
+      if (!cur) return { notFound: true };
+
+      const empRs = await conn.execute(
+        `SELECT weekly_working_days FROM staff_employees WHERE employee_id = :emp`, { emp: cur.employee_id });
+      const weekly = (lower(empRs.rows)[0] || {}).weekly_working_days;
+      // If the employee didn't type "days requested", work it out from the dates.
+      const fullDays = staffToNum(cur.days_requested) ?? staffCountWorkingDays(cur.start_date, cur.end_date, weekly);
+      const newPartial = (status === 'partial' && partialDays !== undefined && partialDays !== null && partialDays !== '')
+        ? Number(partialDays) : null;
+      const daysFor = (st, partial) => st === 'approved' ? (fullDays || 0) : st === 'partial' ? (partial || 0) : 0;
+      const oldDays = daysFor(cur.status, staffToNum(cur.partial_days));
+      const newDays = daysFor(status, newPartial);
+
       await conn.execute(
         `UPDATE staff_leave_requests
             SET status = :status, decided_by = :decidedBy, decided_at = SYSTIMESTAMP,
-                partial_days = :partialDays, decision_note = :note
+                partial_days = :partialDays, decision_note = :note,
+                days_requested = NVL(days_requested, :fullDays)
           WHERE request_id = :id`,
         {
           status,
           decidedBy: req.staffUser.employeeId,
-          partialDays: (status === 'partial' && partialDays !== undefined && partialDays !== null && partialDays !== '') ? Number(partialDays) : null,
+          partialDays: newPartial,
           note: note || null,
+          fullDays,
           id: req.params.id
-        }
-      );
+        });
+
+      // Keep the history table in step with the decision.
+      await conn.execute(`DELETE FROM staff_holiday_history WHERE request_id = :id`, { id: req.params.id });
+      if (status === 'approved' || status === 'partial') {
+        const nm = await conn.execute(`SELECT full_name FROM staff_employees WHERE employee_id = :emp`, { emp: cur.employee_id });
+        await conn.execute(
+          `INSERT INTO staff_holiday_history
+             (employee_id, employee_name, start_date, end_date, days, holiday_type, note, approved_by, source, request_id)
+           VALUES (:emp, :name, :sd, :ed, :days, 'Holiday', :note, :by, 'request', :rid)`,
+          {
+            emp: String(cur.employee_id),
+            name: (lower(nm.rows)[0] || {}).full_name || null,
+            sd: cur.start_date, ed: cur.end_date, days: newDays || null,
+            note: note ? String(note).slice(0, 500) : null,
+            by: String(req.staffUser.employeeId).slice(0, 100),
+            rid: Number(req.params.id)
+          });
+      }
+
+      // Move the employee's Taken / Days Left by the difference only, so
+      // flipping a decision (or clicking twice) never double-counts.
+      const delta = newDays - oldDays;
+      if (delta !== 0) {
+        await conn.execute(
+          `UPDATE staff_employees
+              SET holiday_taken = NVL(holiday_taken, 0) + :d,
+                  holiday_balance = CASE WHEN holiday_allocation IS NULL THEN holiday_balance
+                                         ELSE holiday_allocation - (NVL(holiday_taken, 0) + :d) END
+            WHERE employee_id = :emp`,
+          { d: delta, emp: cur.employee_id });
+      }
       await conn.commit();
+      return { ok: true };
     });
+    if (out.notFound) return res.status(404).json({ ok: false, error: 'Request not found' });
     res.json({ ok: true });
   } catch (err) {
     console.error('staff leave-requests status error', err);
@@ -11889,6 +12215,7 @@ initPool()
     await ensureWarehouseDamagePriceColumns();
     await ensureWarehouseDamageLocationColumn();
     await ensureWhatsappInboundChannelColumn();
+    await ensureStaffHolidayTables();
     await ensureWholesaleWhatsappScheduleTable();
     await ensureWholesaleFlyerWebpageScheduleTable();
     // Closes off any WhatsApp schedule left mid-send by a restart/redeploy —
