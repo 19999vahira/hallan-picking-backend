@@ -4049,6 +4049,8 @@ function parseCreditNoteBody(body) {
   const supplierName = String(body.supplier_name || '').trim().slice(0, 200);
   const reference = String(body.reference || '').trim().slice(0, 100);
   const rawLines = Array.isArray(body.lines) ? body.lines : [];
+  if (!supplierName) return { error: 'Choose a supplier' };
+  if (!reference) return { error: 'Enter a reference number' };
   const lines = [];
   for (const l of rawLines) {
     const description = String((l && l.description) || '').trim().slice(0, 500);
