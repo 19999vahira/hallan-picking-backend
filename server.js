@@ -11992,6 +11992,7 @@ app.get('/api/warehouse/damage-logs', async (req, res) => {
               TO_CHAR(d.CREATED_AT, 'DD Mon YYYY HH24:MI') AS CREATED_AT_TXT,
               (SELECT COUNT(*) FROM WAREHOUSE_DAMAGE_IMAGES wi WHERE wi.DAMAGE_ID = d.DAMAGE_ID) AS IMAGE_COUNT
        FROM WAREHOUSE_DAMAGE_LOGS d
+       WHERE d.WRITEOFF_AT IS NULL
        ORDER BY d.CREATED_AT DESC
        FETCH FIRST 1000 ROWS ONLY`
     ));
@@ -12015,7 +12016,49 @@ app.get('/api/returns/warehouse-damages', async (req, res) => {
               TO_CHAR(d.CREATED_AT, 'DD Mon YYYY HH24:MI') AS CREATED_AT_TXT,
               (SELECT COUNT(*) FROM WAREHOUSE_DAMAGE_IMAGES wi WHERE wi.DAMAGE_ID = d.DAMAGE_ID) AS IMAGE_COUNT
        FROM WAREHOUSE_DAMAGE_LOGS d
+       WHERE d.WRITEOFF_AT IS NULL
        ORDER BY d.CREATED_AT DESC
+       FETCH FIRST 500 ROWS ONLY`
+    ));
+    res.json({ items: lower(result.rows) });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Returns > Write-off List. A damage entry is moved here from Warehouse
+//      Damages ("Move to Write-off List" in the choice popup). It is the
+//      same WAREHOUSE_DAMAGE_LOGS row (same photos, quantity, reason and
+//      location) with WRITEOFF_AT set — which hides it from Warehouse
+//      Damages and the warehouse Damaged List and shows it here instead.
+//      From this list it can be added to a supplier's return list through
+//      the exact same POST /api/returns/scan-add { damage_id } path as
+//      Warehouse Damages (that deletes the row, or keeps the remainder on
+//      this list after a partial send), or cleared with the existing
+//      DELETE /api/warehouse/damage-logs/:id. ----
+app.put('/api/returns/warehouse-damages/:id/writeoff', async (req, res) => {
+  const by = (req.portalUser && req.portalUser.name) ? String(req.portalUser.name).slice(0, 200) : null;
+  try {
+    const r = await withConnection(conn => conn.execute(
+      `UPDATE WAREHOUSE_DAMAGE_LOGS
+          SET WRITEOFF_AT = SYSTIMESTAMP, WRITEOFF_BY = :by
+        WHERE DAMAGE_ID = :id AND WRITEOFF_AT IS NULL`,
+      { by: { val: by, type: oracledb.STRING }, id: req.params.id },
+      { autoCommit: true }
+    ));
+    if (!r.rowsAffected) return res.status(409).json({ error: 'This entry is not on the Warehouse Damages list (it may already have been moved)' });
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+app.get('/api/returns/writeoff-list', async (req, res) => {
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT d.DAMAGE_ID, d.STOCKID, d.ITEM_NAME, d.BARCODE, d.QUANTITY, d.REASON, d.LOCATION,
+              d.REDUCED_PRICE, d.CURRENT_PRICE, d.WRITEOFF_BY,
+              TO_CHAR(d.CREATED_AT, 'DD Mon YYYY HH24:MI') AS CREATED_AT_TXT,
+              TO_CHAR(d.WRITEOFF_AT, 'DD Mon YYYY HH24:MI') AS WRITEOFF_AT_TXT,
+              (SELECT COUNT(*) FROM WAREHOUSE_DAMAGE_IMAGES wi WHERE wi.DAMAGE_ID = d.DAMAGE_ID) AS IMAGE_COUNT
+       FROM WAREHOUSE_DAMAGE_LOGS d
+       WHERE d.WRITEOFF_AT IS NOT NULL
+       ORDER BY d.WRITEOFF_AT DESC
        FETCH FIRST 500 ROWS ONLY`
     ));
     res.json({ items: lower(result.rows) });
@@ -12407,6 +12450,23 @@ async function ensureWarehouseDamageLocationColumn() {
   }
 }
 
+// Adds WRITEOFF_AT / WRITEOFF_BY to WAREHOUSE_DAMAGE_LOGS — set when a damage
+// entry is moved to Returns > Write-off List (NULL = still on Warehouse
+// Damages). Same ORA-01430 ("column already exists") pattern as above.
+async function ensureWarehouseDamageWriteoffColumns() {
+  try {
+    await withConnection(conn => conn.execute(
+      `ALTER TABLE WAREHOUSE_DAMAGE_LOGS ADD (WRITEOFF_AT TIMESTAMP, WRITEOFF_BY VARCHAR2(200))`,
+      {},
+      { autoCommit: true }
+    ));
+    console.log('[warehouse-damage] added WRITEOFF_AT/WRITEOFF_BY columns to WAREHOUSE_DAMAGE_LOGS');
+  } catch (e) {
+    // 1430 = column already exists (migration already applied on an earlier boot)
+    if (e.errorNum !== 1430) console.error('[warehouse-damage] write-off column migration error:', e.message);
+  }
+}
+
 // Adds the CHANNEL column to WHATSAPP_INBOUND (which number — 'api' or
 // 'coex' — a reply came in on) if it isn't there yet. Runs on every boot,
 // same pattern as ensureReturnsTables above: ORA-01430 ("column already
@@ -12442,6 +12502,7 @@ initPool()
     await ensureWarehouseDamageTables();
     await ensureWarehouseDamagePriceColumns();
     await ensureWarehouseDamageLocationColumn();
+    await ensureWarehouseDamageWriteoffColumns();
     await ensureWhatsappInboundChannelColumn();
     await ensureStaffHolidayTables();
     await ensureWholesaleWhatsappScheduleTable();
