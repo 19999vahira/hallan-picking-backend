@@ -426,7 +426,7 @@ const PORTAL_MODULES = [
   { key: 'location',      label: 'Location Management' },
   { key: 'replenishment', label: 'Shelf Replenishment' },
   { key: 'stockinfo',     label: 'Stock Info' },
-  { key: 'supplier',      label: 'Supplier Orders' },
+  { key: 'supplier',      label: 'Suppliers (Supplier Orders / Credit Notes)' },
   { key: 'invoices',      label: 'Invoices' },
   { key: 'restaurant',    label: 'Restaurant Orders' },
   { key: 'whatsapp',      label: 'WhatsApp Broadcast' },
@@ -3938,8 +3938,6 @@ app.delete('/api/items/:id', async (req, res) => {
        SUPPID           NUMBER PRIMARY KEY REFERENCES SUPPLIERS(SUPPID),
        LAST_DELIVERY_AT TIMESTAMP
      );
-   Password reuses the same APP_SETTINGS table as Wholesale Pricing, under
-   a different key ('SUPPLIER_ORDERS_PASSWORD') — no extra table needed.
 
    Place Order — reorder level / max stock level overrides:
    VESTOCK.REORDERLEVEL / VESTOCK.MAXSTOCKLEVEL come from Vector and get
@@ -3957,52 +3955,279 @@ app.delete('/api/items/:id', async (req, res) => {
        UPDATED_BY      VARCHAR2(200)
      );
    --------------------------------------------------------- */
-const DEFAULT_SUPPLIER_ORDERS_PASSWORD = 'hallan2026';
-async function getStoredSupplierOrdersPassword(conn) {
-  const result = await conn.execute(
-    `SELECT SETTING_VALUE FROM APP_SETTINGS WHERE SETTING_KEY = 'SUPPLIER_ORDERS_PASSWORD'`
-  );
-  const rows = lower(result.rows);
-  return rows.length ? rows[0].setting_value : null;
+/* ---------------------------------------------------------
+   SUPPLIERS > CREDIT NOTES
+   (The old "Supplier Orders password" prompt and its /auth/verify and
+   /auth/change routes have been removed — access to this whole section is
+   already controlled by the 'supplier' module permission in Manage Users.)
+
+   A credit note has a header row plus one or more lines (description,
+   amount ex-VAT, VAT amount). Totals are stored on the header so lists
+   don't have to add the lines up every time.
+
+   Status flow:  PENDING  --(Completed button)-->  COMPLETED
+   Only PENDING credit notes can be edited. Nothing is ever deleted.
+
+   Tables (created automatically on boot by ensureSupplierCreditNoteTables):
+     CREATE TABLE SUPPLIER_CREDIT_NOTES (
+       CREDIT_NOTE_ID NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+       SUPPLIER_NAME  VARCHAR2(200),
+       REFERENCE      VARCHAR2(100),
+       STATUS         VARCHAR2(20) DEFAULT 'PENDING' NOT NULL,
+       CREATED_BY     VARCHAR2(200),
+       CREATED_AT     TIMESTAMP DEFAULT SYSTIMESTAMP,
+       UPDATED_AT     TIMESTAMP,
+       UPDATED_BY     VARCHAR2(200),
+       COMPLETED_AT   TIMESTAMP,
+       COMPLETED_BY   VARCHAR2(200),
+       NET_TOTAL      NUMBER(12,2) DEFAULT 0,
+       VAT_TOTAL      NUMBER(12,2) DEFAULT 0,
+       GROSS_TOTAL    NUMBER(12,2) DEFAULT 0
+     );
+     CREATE TABLE SUPPLIER_CREDIT_NOTE_LINES (
+       LINE_ID        NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+       CREDIT_NOTE_ID NUMBER NOT NULL REFERENCES SUPPLIER_CREDIT_NOTES(CREDIT_NOTE_ID),
+       LINE_NO        NUMBER,
+       DESCRIPTION    VARCHAR2(500) NOT NULL,
+       AMOUNT         NUMBER(12,2) DEFAULT 0,
+       VAT_AMOUNT     NUMBER(12,2) DEFAULT 0
+     );
+   --------------------------------------------------------- */
+async function ensureSupplierCreditNoteTables() {
+  const statements = [
+    `CREATE TABLE SUPPLIER_CREDIT_NOTES (
+       CREDIT_NOTE_ID NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+       SUPPLIER_NAME  VARCHAR2(200),
+       REFERENCE      VARCHAR2(100),
+       STATUS         VARCHAR2(20) DEFAULT 'PENDING' NOT NULL,
+       CREATED_BY     VARCHAR2(200),
+       CREATED_AT     TIMESTAMP DEFAULT SYSTIMESTAMP,
+       UPDATED_AT     TIMESTAMP,
+       UPDATED_BY     VARCHAR2(200),
+       COMPLETED_AT   TIMESTAMP,
+       COMPLETED_BY   VARCHAR2(200),
+       NET_TOTAL      NUMBER(12,2) DEFAULT 0,
+       VAT_TOTAL      NUMBER(12,2) DEFAULT 0,
+       GROSS_TOTAL    NUMBER(12,2) DEFAULT 0
+     )`,
+    `CREATE TABLE SUPPLIER_CREDIT_NOTE_LINES (
+       LINE_ID        NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+       CREDIT_NOTE_ID NUMBER NOT NULL REFERENCES SUPPLIER_CREDIT_NOTES(CREDIT_NOTE_ID),
+       LINE_NO        NUMBER,
+       DESCRIPTION    VARCHAR2(500) NOT NULL,
+       AMOUNT         NUMBER(12,2) DEFAULT 0,
+       VAT_AMOUNT     NUMBER(12,2) DEFAULT 0
+     )`,
+    `CREATE INDEX SUPP_CN_STATUS_IX ON SUPPLIER_CREDIT_NOTES (STATUS, CREDIT_NOTE_ID)`,
+    `CREATE INDEX SUPP_CN_LINES_IX ON SUPPLIER_CREDIT_NOTE_LINES (CREDIT_NOTE_ID)`
+  ];
+  await withConnection(async conn => {
+    for (const sql of statements) {
+      try {
+        await conn.execute(sql, {}, { autoCommit: true });
+        console.log('[supplier-credit-notes] applied:', sql.trim().split(/\s+/).slice(0, 3).join(' '));
+      } catch (e) {
+        // 955 = object already exists (made on an earlier boot)
+        if (e.errorNum !== 955) console.error('[supplier-credit-notes] schema error:', e.message);
+      }
+    }
+  });
 }
-app.post('/api/supplier-orders/auth/verify', async (req, res) => {
-  const { password } = req.body || {};
+
+function cnRound2(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.round(n * 100) / 100 : NaN;
+}
+function cnUserName(req) {
+  return (req.portalUser && req.portalUser.name) ? String(req.portalUser.name).slice(0, 200) : null;
+}
+// Validates the body of a create/edit request. Completely blank lines are
+// ignored; everything else must have a description and a valid amount.
+// VAT may be left blank (treated as 0). Returns { error } or { header, lines }.
+function parseCreditNoteBody(body) {
+  body = body || {};
+  const supplierName = String(body.supplier_name || '').trim().slice(0, 200);
+  const reference = String(body.reference || '').trim().slice(0, 100);
+  const rawLines = Array.isArray(body.lines) ? body.lines : [];
+  const lines = [];
+  for (const l of rawLines) {
+    const description = String((l && l.description) || '').trim().slice(0, 500);
+    const amountBlank = !l || l.amount === '' || l.amount === null || l.amount === undefined;
+    const vatBlank = !l || l.vat_amount === '' || l.vat_amount === null || l.vat_amount === undefined;
+    if (!description && amountBlank && vatBlank) continue;
+    if (!description) return { error: 'Every line needs a description' };
+    if (amountBlank) return { error: 'Every line needs an amount' };
+    const amount = cnRound2(l.amount);
+    const vat = vatBlank ? 0 : cnRound2(l.vat_amount);
+    if (!Number.isFinite(amount) || !Number.isFinite(vat)) return { error: 'Amount and VAT must be numbers' };
+    if (amount < 0 || vat < 0) return { error: 'Amount and VAT cannot be negative' };
+    lines.push({ description, amount, vat });
+  }
+  if (!lines.length) return { error: 'Add at least one line' };
+  let netP = 0, vatP = 0;
+  lines.forEach(l => { netP += Math.round(l.amount * 100); vatP += Math.round(l.vat * 100); });
+  return {
+    header: { supplierName, reference, net: netP / 100, vat: vatP / 100, gross: (netP + vatP) / 100 },
+    lines
+  };
+}
+async function insertCreditNoteLines(conn, creditNoteId, lines) {
+  for (let i = 0; i < lines.length; i++) {
+    await conn.execute(
+      `INSERT INTO SUPPLIER_CREDIT_NOTE_LINES (CREDIT_NOTE_ID, LINE_NO, DESCRIPTION, AMOUNT, VAT_AMOUNT)
+       VALUES (:id, :line_no, :description, :amount, :vat)`,
+      { id: creditNoteId, line_no: i + 1, description: lines[i].description, amount: lines[i].amount, vat: lines[i].vat },
+      { autoCommit: false }
+    );
+  }
+}
+
+// ---- Counts for the Credit Notes menu ----
+app.get('/api/supplier-orders/credit-notes/summary', async (req, res) => {
   try {
-    const stored = await withConnection(conn => getStoredSupplierOrdersPassword(conn));
-    const ok = stored ? verifyPasswordAgainstStored(password, stored) : password === DEFAULT_SUPPLIER_ORDERS_PASSWORD;
-    res.json({ ok });
+    const result = await withConnection(conn => conn.execute(
+      `SELECT SUM(CASE WHEN STATUS = 'PENDING' THEN 1 ELSE 0 END) AS PENDING_COUNT,
+              SUM(CASE WHEN STATUS = 'COMPLETED' THEN 1 ELSE 0 END) AS COMPLETED_COUNT
+       FROM SUPPLIER_CREDIT_NOTES`
+    ));
+    const row = lower(result.rows)[0] || {};
+    res.json({ pending: Number(row.pending_count) || 0, completed: Number(row.completed_count) || 0 });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
-app.post('/api/supplier-orders/auth/change', async (req, res) => {
-  const { old_password, new_password } = req.body || {};
-  if (!new_password || !new_password.trim()) {
-    return res.status(400).json({ error: 'new_password is required' });
-  }
+
+// ---- List by status (?status=PENDING | COMPLETED), newest first ----
+app.get('/api/supplier-orders/credit-notes', async (req, res) => {
+  const status = String(req.query.status || 'PENDING').toUpperCase();
+  if (status !== 'PENDING' && status !== 'COMPLETED') return res.status(400).json({ error: 'status must be PENDING or COMPLETED' });
   try {
-    await withConnection(async conn => {
-      const stored = await getStoredSupplierOrdersPassword(conn);
-      const oldOk = stored ? verifyPasswordAgainstStored(old_password, stored) : old_password === DEFAULT_SUPPLIER_ORDERS_PASSWORD;
-      if (!oldOk) {
-        const err = new Error('Current password is incorrect');
-        err.statusCode = 401;
-        throw err;
-      }
-      await conn.execute(
-        `MERGE INTO APP_SETTINGS s
-         USING (SELECT 'SUPPLIER_ORDERS_PASSWORD' AS k, :new_hash AS v FROM dual) d
-         ON (s.SETTING_KEY = d.k)
-         WHEN MATCHED THEN UPDATE SET s.SETTING_VALUE = d.v
-         WHEN NOT MATCHED THEN INSERT (SETTING_KEY, SETTING_VALUE) VALUES (d.k, d.v)`,
-        { new_hash: hashPassword(new_password.trim()) },
-        { autoCommit: true }
+    const result = await withConnection(conn => conn.execute(
+      `SELECT c.CREDIT_NOTE_ID, c.SUPPLIER_NAME, c.REFERENCE, c.STATUS, c.CREATED_BY, c.CREATED_AT,
+              c.UPDATED_AT, c.COMPLETED_AT, c.COMPLETED_BY, c.NET_TOTAL, c.VAT_TOTAL, c.GROSS_TOTAL,
+              (SELECT COUNT(*) FROM SUPPLIER_CREDIT_NOTE_LINES l WHERE l.CREDIT_NOTE_ID = c.CREDIT_NOTE_ID) AS LINE_COUNT
+       FROM SUPPLIER_CREDIT_NOTES c
+       WHERE c.STATUS = :status
+       ORDER BY c.CREDIT_NOTE_ID DESC
+       FETCH FIRST 500 ROWS ONLY`,
+      { status }
+    ));
+    res.json({ items: lower(result.rows) });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- One credit note with its lines (used by Edit and Download) ----
+app.get('/api/supplier-orders/credit-notes/:id', async (req, res) => {
+  try {
+    const out = await withConnection(async conn => {
+      const h = await conn.execute(
+        `SELECT CREDIT_NOTE_ID, SUPPLIER_NAME, REFERENCE, STATUS, CREATED_BY, CREATED_AT, UPDATED_AT,
+                COMPLETED_AT, COMPLETED_BY, NET_TOTAL, VAT_TOTAL, GROSS_TOTAL
+         FROM SUPPLIER_CREDIT_NOTES WHERE CREDIT_NOTE_ID = :id`,
+        { id: req.params.id }
       );
+      const header = lower(h.rows)[0];
+      if (!header) return null;
+      const l = await conn.execute(
+        `SELECT LINE_NO, DESCRIPTION, AMOUNT, VAT_AMOUNT
+         FROM SUPPLIER_CREDIT_NOTE_LINES WHERE CREDIT_NOTE_ID = :id ORDER BY LINE_NO`,
+        { id: req.params.id }
+      );
+      return { ...header, lines: lower(l.rows) };
     });
+    if (!out) return res.status(404).json({ error: 'Credit note not found' });
+    res.json(out);
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Create: always starts as PENDING ----
+app.post('/api/supplier-orders/credit-notes', async (req, res) => {
+  const parsed = parseCreditNoteBody(req.body);
+  if (parsed.error) return res.status(400).json({ error: parsed.error });
+  const by = cnUserName(req);
+  try {
+    const newId = await withConnection(async conn => {
+      try {
+        const r = await conn.execute(
+          `INSERT INTO SUPPLIER_CREDIT_NOTES (SUPPLIER_NAME, REFERENCE, STATUS, CREATED_BY, NET_TOTAL, VAT_TOTAL, GROSS_TOTAL)
+           VALUES (:supplier_name, :reference, 'PENDING', :created_by, :net, :vat, :gross)
+           RETURNING CREDIT_NOTE_ID INTO :new_id`,
+          {
+            supplier_name: { val: parsed.header.supplierName || null, type: oracledb.STRING },
+            reference: { val: parsed.header.reference || null, type: oracledb.STRING },
+            created_by: { val: by, type: oracledb.STRING },
+            net: parsed.header.net,
+            vat: parsed.header.vat,
+            gross: parsed.header.gross,
+            new_id: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT }
+          },
+          { autoCommit: false }
+        );
+        const id = r.outBinds.new_id[0];
+        await insertCreditNoteLines(conn, id, parsed.lines);
+        await conn.commit();
+        return id;
+      } catch (e) {
+        try { await conn.rollback(); } catch (_) {}
+        throw e;
+      }
+    });
+    res.json({ ok: true, credit_note_id: newId });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Edit: only while PENDING; replaces the header details and all lines ----
+app.put('/api/supplier-orders/credit-notes/:id', async (req, res) => {
+  const parsed = parseCreditNoteBody(req.body);
+  if (parsed.error) return res.status(400).json({ error: parsed.error });
+  const by = cnUserName(req);
+  try {
+    const outcome = await withConnection(async conn => {
+      try {
+        const u = await conn.execute(
+          `UPDATE SUPPLIER_CREDIT_NOTES
+              SET SUPPLIER_NAME = :supplier_name, REFERENCE = :reference,
+                  NET_TOTAL = :net, VAT_TOTAL = :vat, GROSS_TOTAL = :gross,
+                  UPDATED_AT = SYSTIMESTAMP, UPDATED_BY = :updated_by
+            WHERE CREDIT_NOTE_ID = :id AND STATUS = 'PENDING'`,
+          {
+            supplier_name: { val: parsed.header.supplierName || null, type: oracledb.STRING },
+            reference: { val: parsed.header.reference || null, type: oracledb.STRING },
+            net: parsed.header.net,
+            vat: parsed.header.vat,
+            gross: parsed.header.gross,
+            updated_by: { val: by, type: oracledb.STRING },
+            id: req.params.id
+          },
+          { autoCommit: false }
+        );
+        if (!u.rowsAffected) { await conn.rollback(); return 'not-editable'; }
+        await conn.execute(`DELETE FROM SUPPLIER_CREDIT_NOTE_LINES WHERE CREDIT_NOTE_ID = :id`, { id: req.params.id }, { autoCommit: false });
+        await insertCreditNoteLines(conn, req.params.id, parsed.lines);
+        await conn.commit();
+        return 'ok';
+      } catch (e) {
+        try { await conn.rollback(); } catch (_) {}
+        throw e;
+      }
+    });
+    if (outcome === 'not-editable') return res.status(409).json({ error: 'Only a pending credit note can be edited' });
     res.json({ ok: true });
-  } catch (e) {
-    if (e.statusCode === 401) return res.status(401).json({ error: e.message });
-    console.error(e);
-    res.status(500).json({ error: e.message });
-  }
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- "Completed": moves a PENDING credit note to the Completed list ----
+app.post('/api/supplier-orders/credit-notes/:id/complete', async (req, res) => {
+  const by = cnUserName(req);
+  try {
+    const r = await withConnection(conn => conn.execute(
+      `UPDATE SUPPLIER_CREDIT_NOTES
+          SET STATUS = 'COMPLETED', COMPLETED_AT = SYSTIMESTAMP, COMPLETED_BY = :completed_by
+        WHERE CREDIT_NOTE_ID = :id AND STATUS = 'PENDING'`,
+      { completed_by: { val: by, type: oracledb.STRING }, id: req.params.id },
+      { autoCommit: true }
+    ));
+    if (!r.rowsAffected) return res.status(409).json({ error: 'This credit note is not pending (it may already be completed)' });
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
 /* ---------------------------------------------------------
@@ -12205,6 +12430,7 @@ async function ensureWhatsappInboundChannelColumn() {
 initPool()
   .then(async () => {
     await ensureReturnsTables();
+    await ensureSupplierCreditNoteTables();
     await ensureStockAdjustmentsTable();
     await ensureOnlineDataChecksTable();
     await ensureShopifySyncTable();
