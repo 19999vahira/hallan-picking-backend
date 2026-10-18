@@ -12039,9 +12039,9 @@ app.put('/api/returns/warehouse-damages/:id/writeoff', async (req, res) => {
   try {
     const r = await withConnection(conn => conn.execute(
       `UPDATE WAREHOUSE_DAMAGE_LOGS
-          SET WRITEOFF_AT = SYSTIMESTAMP, WRITEOFF_BY = :by
+          SET WRITEOFF_AT = SYSTIMESTAMP, WRITEOFF_BY = :written_by
         WHERE DAMAGE_ID = :id AND WRITEOFF_AT IS NULL`,
-      { by: { val: by, type: oracledb.STRING }, id: req.params.id },
+      { written_by: { val: by, type: oracledb.STRING }, id: req.params.id },
       { autoCommit: true }
     ));
     if (!r.rowsAffected) return res.status(409).json({ error: 'This entry is not on the Warehouse Damages list (it may already have been moved)' });
