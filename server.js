@@ -4437,6 +4437,39 @@ async function wcFetchPage(page, attempt = 1) {
   const rows = await r.json();
   return { rows: Array.isArray(rows) ? rows : [], totalPages, total };
 }
+// TEMP DIAGNOSTIC: delete after use
+(async () => {
+  if (!wcConfigured()) return;
+  const probe = async (label, url, headers) => {
+    try {
+      const r = await fetch(url, { headers, redirect: 'manual', signal: AbortSignal.timeout(20000) });
+      console.log('[WC-DIAG]', label, '| status', r.status,
+        '| cf-mitigated', r.headers.get('cf-mitigated') || 'none',
+        '| cf-ray', r.headers.get('cf-ray') || 'none',
+        '| location', r.headers.get('location') || 'none');
+    } catch (e) { console.log('[WC-DIAG]', label, 'ERROR', e.message); }
+  };
+  try {
+    const ip = await (await fetch('https://api.ipify.org')).text();
+    console.log('[WC-DIAG] Render outbound IP:', ip);
+  } catch (e) {}
+
+  const api = WC_SITE_URL + '/wp-json/wc/v3/products?per_page=1';
+  const base = wcBuildHeaders();
+  const browserish = {
+    ...base,
+    'Accept-Language': 'en-GB,en;q=0.9',
+    'Accept-Encoding': 'gzip, deflate, br'
+  };
+  const noAuth = { 'User-Agent': WC_USER_AGENT, Accept: 'application/json' };
+  const plainUA = { ...base, 'User-Agent': 'Mozilla/5.0' };
+
+  await probe('A current headers (API)', api, base);
+  await probe('B browser-like headers (API)', api, browserish);
+  await probe('C no auth, our UA (API)', api, noAuth);
+  await probe('D wrong UA (API), should be challenged', api, plainUA);
+  await probe('E homepage, our UA', WC_SITE_URL + '/', { 'User-Agent': WC_USER_AGENT });
+})();
 
 async function wcLoadAllProducts() {
   const first = await wcFetchPage(1);
