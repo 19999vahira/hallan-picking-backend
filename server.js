@@ -4367,13 +4367,18 @@ const WC_EXTRA_HEADER = (process.env.WC_EXTRA_HEADER || '').trim();
 // It is the default, so the env vars no longer have to carry it.
 // Override with WC_USER_AGENT on Render only if Scott changes the rule.
 const WC_USER_AGENT = (process.env.WC_USER_AGENT || 'X-Hallan-Sync').trim();
-const WC_CACHE_MS = Math.max(1, Number(process.env.WC_CACHE_MINUTES) || 10) * 60 * 1000;
+// WC_SOURCE = 'oracle' (default): website status is read from the WOO_PRODUCTS table that the PowerShell
+// sync (Hallan-WooSync.ps1) keeps up to date, so this server never calls the website (no Cloudflare 403s).
+// WC_SOURCE = 'direct': old behaviour, call the WooCommerce REST API from here (needs WC_URL/WC_KEY/WC_SECRET).
+const WC_SOURCE = String(process.env.WC_SOURCE || 'oracle').trim().toLowerCase() === 'direct' ? 'direct' : 'oracle';
+const WOO_STALE_MIN = Math.max(5, Number(process.env.WOO_STALE_MINUTES) || 30);
+const WC_CACHE_MS = Math.max(1, Number(process.env.WC_CACHE_MINUTES) || (WC_SOURCE === 'oracle' ? 1 : 10)) * 60 * 1000;
 const WC_PAGE_CONCURRENCY = 2;   // pages fetched at once (gentle on Cloudflare / the host)
 const WC_MAX_ATTEMPTS = 4;       // tries per page before giving up
 
-const wcCache = { fetchedAt: 0, map: null, total: 0, error: null, inflight: null };
+const wcCache = { fetchedAt: 0, syncedAt: 0, map: null, total: 0, error: null, inflight: null };
 
-function wcConfigured() { return !!(WC_SITE_URL && WC_KEY && WC_SECRET); }
+function wcConfigured() { return WC_SOURCE === 'oracle' ? true : !!(WC_SITE_URL && WC_KEY && WC_SECRET); }
 function wcNormKey(v) { return String(v == null ? '' : v).trim().toLowerCase().replace(/\s+/g, ''); }
 function wcAltKey(k) { return k.replace(/^0+/, ''); }
 
@@ -4438,8 +4443,35 @@ async function wcFetchPage(page, attempt = 1) {
   return { rows: Array.isArray(rows) ? rows : [], totalPages, total };
 }
 
+// Reads the website copy that Hallan-WooSync.ps1 keeps in Oracle (WOO_PRODUCTS).
+async function wcLoadFromOracle() {
+  const rows = lower((await withConnection(conn => conn.execute(
+    `SELECT WOO_ID, SKU, GTIN, NAME, STATUS, PERMALINK FROM WOO_PRODUCTS`, [], { maxRows: 0 }))).rows);
+  const state = {};
+  lower((await withConnection(conn => conn.execute(`SELECT STATE_KEY, STATE_VALUE FROM WOO_SYNC_STATE`))).rows)
+    .forEach(r => { state[r.state_key] = r.state_value; });
+  if (!rows.length) throw new Error('No website products in Oracle yet - the PowerShell sync (Hallan-WooSync.ps1) has not loaded any. '
+    + (state.LAST_PULL_ERROR ? 'Last sync error: ' + state.LAST_PULL_ERROR : ''));
+  const map = new Map();
+  const put = (key, p) => {
+    if (!key) return;
+    const entry = { id: Number(p.woo_id), status: p.status || 'unknown', permalink: p.permalink || '', name: p.name || '' };
+    if (!map.has(key)) map.set(key, entry);
+    const alt = wcAltKey(key);
+    if (alt && !map.has(alt)) map.set(alt, entry);
+  };
+  rows.forEach(p => { put(wcNormKey(p.sku), p); put(wcNormKey(p.gtin), p); });
+  const syncedAt = state.LAST_PULL_OK_AT ? Date.parse(state.LAST_PULL_OK_AT) || 0 : 0;
+  let warning = null;
+  if (state.LAST_PULL_ERROR) warning = 'The last website sync failed: ' + state.LAST_PULL_ERROR;
+  else if (!syncedAt || (Date.now() - syncedAt) > WOO_STALE_MIN * 60 * 1000) {
+    warning = 'The website sync has not run since ' + (syncedAt ? new Date(syncedAt).toISOString() : 'ever') + ' - is the PowerShell scheduled task running?';
+  }
+  return { map, total: rows.length, syncedAt, warning };
+}
 
 async function wcLoadAllProducts() {
+  if (WC_SOURCE === 'oracle') return wcLoadFromOracle();
   const first = await wcFetchPage(1);
   let all = first.rows;
   const pages = [];
@@ -4471,16 +4503,16 @@ async function wcGetProducts(force) {
   if (!wcConfigured()) return { map: null, configured: false, fetchedAt: 0, total: 0, error: null };
   const fresh = wcCache.map && (Date.now() - wcCache.fetchedAt) < WC_CACHE_MS;
   if (fresh && !force) {
-    return { map: wcCache.map, configured: true, fetchedAt: wcCache.fetchedAt, total: wcCache.total, error: null };
+    return { map: wcCache.map, configured: true, fetchedAt: wcCache.syncedAt || wcCache.fetchedAt, total: wcCache.total, error: wcCache.error };
   }
   if (!wcCache.inflight) {
     wcCache.inflight = wcLoadAllProducts()
-      .then(r => { wcCache.map = r.map; wcCache.total = r.total; wcCache.fetchedAt = Date.now(); wcCache.error = null; })
+      .then(r => { wcCache.map = r.map; wcCache.total = r.total; wcCache.fetchedAt = Date.now(); wcCache.syncedAt = r.syncedAt || 0; wcCache.error = r.warning || null; })
       .catch(e => { wcCache.error = e.message; console.error('[woocommerce] fetch failed:', e.message); })
       .finally(() => { wcCache.inflight = null; });
   }
   await wcCache.inflight;
-  return { map: wcCache.map, configured: true, fetchedAt: wcCache.fetchedAt, total: wcCache.total, error: wcCache.error };
+  return { map: wcCache.map, configured: true, fetchedAt: wcCache.syncedAt || wcCache.fetchedAt, total: wcCache.total, error: wcCache.error };
 }
 
 // Works out the website status for one of our products.
@@ -4502,6 +4534,7 @@ app.get('/api/stock/online-data/woo-status', async (req, res) => {
     res.json({
       configured: w.configured,
       ok: w.configured && !w.error && !!w.map,
+      source: WC_SOURCE,
       products_on_website: w.total,
       fetched_at: w.fetchedAt ? new Date(w.fetchedAt).toISOString() : null,
       error: w.error
@@ -4574,7 +4607,7 @@ app.get('/api/stock/online-data/items', async (req, res) => {
     const web = await wcGetProducts(req.query.refresh === '1');
     const items = lower(result.rows).map(r => {
       const barcodeList = (r.barcodes || '').split(',').map(b => b.trim()).filter(Boolean);
-      const w = wcStatusFor(web.map, [...barcodeList, r.catno, r.stockno]);
+      const w = wcStatusFor(web.map, [String(r.stockid), ...barcodeList, r.catno, r.stockno]);   // the website SKU is the stock id
       return {
         stockid: r.stockid,
         name: r.name,
@@ -4662,6 +4695,182 @@ app.post('/api/stock/online-data/items/:stockid/reopen', async (req, res) => {
       { autoCommit: true }
     ));
     res.json({ item: { stockid, images_done: false, description_done: false, other_done: false, is_complete: false } });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ====================================================================
+//  WOOCOMMERCE <-> ORACLE SYNC  (the PowerShell side is Hallan-WooSync.ps1)
+//
+//  Portal -> website:   Generate / Save / choosing a picture adds a row to WOO_QUEUE.
+//                       Hallan-WooSync.ps1 (Task Scheduler, every 2 min) reads the queue, loads the
+//                       product + SHOPIFY_CONTENT from Oracle and creates/updates the WooCommerce product.
+//  Website -> portal:   the same script copies every WooCommerce product into WOO_PRODUCTS; the Online Data
+//                       "Website status" column reads that table (WC_SOURCE=oracle, the default).
+//
+//  Tables (created on boot):
+//    WOO_PRODUCTS    copy of the website catalogue (id, sku, status, link, price, stock, image count ...)
+//    WOO_SYNC        stock id <-> WooCommerce product id, last push result, uploaded picture id/hash
+//    WOO_QUEUE       outbox: PENDING -> PROCESSING -> DONE / ERROR (PUSH_MODE FILL = only fill blanks on
+//                    existing products, FULL = replace our fields with the portal's content)
+//    WOO_SYNC_STATE  heartbeat + last-pull markers written by the script
+//
+//  Optional env vars:  WOO_AUTO_QUEUE (default 1)   WOO_STALE_MINUTES (default 30)   WC_SOURCE (oracle|direct)
+// ====================================================================
+const WOO_AUTO_QUEUE = !['0', 'false', 'no', 'off'].includes(String(process.env.WOO_AUTO_QUEUE || '1').trim().toLowerCase());
+const WOO_QUEUE_MAX_PER_REQUEST = 50;
+
+async function ensureWooTables() {
+  const ddls = [
+    `CREATE TABLE WOO_PRODUCTS (
+       WOO_ID NUMBER PRIMARY KEY, SKU VARCHAR2(200), GTIN VARCHAR2(100), NAME VARCHAR2(500),
+       STATUS VARCHAR2(30), PRODUCT_TYPE VARCHAR2(30), PERMALINK VARCHAR2(1000),
+       STOCK_STATUS VARCHAR2(30), MANAGE_STOCK NUMBER(1), STOCK_QTY NUMBER,
+       PRICE NUMBER(12,2), REGULAR_PRICE NUMBER(12,2), SALE_PRICE NUMBER(12,2),
+       IMAGE_COUNT NUMBER, IMAGE_URL VARCHAR2(1000), HAS_DESCRIPTION NUMBER(1), HAS_SHORT_DESC NUMBER(1),
+       CATEGORIES VARCHAR2(1000), DATE_MODIFIED_GMT TIMESTAMP, SEEN_RUN NUMBER,
+       SYNCED_AT TIMESTAMP DEFAULT SYSTIMESTAMP)`,
+    `CREATE INDEX WOO_PRODUCTS_SKU_IX ON WOO_PRODUCTS (SKU)`,
+    `CREATE INDEX WOO_PRODUCTS_GTIN_IX ON WOO_PRODUCTS (GTIN)`,
+    `CREATE TABLE WOO_SYNC (
+       STOCKID NUMBER PRIMARY KEY, WOO_PRODUCT_ID NUMBER, SKU VARCHAR2(200),
+       IMAGE_HASH VARCHAR2(64), WOO_MEDIA_ID NUMBER, LAST_PUSHED_AT TIMESTAMP,
+       LAST_ACTION VARCHAR2(30), LAST_ERROR VARCHAR2(2000))`,
+    `CREATE TABLE WOO_QUEUE (
+       ID NUMBER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, STOCKID NUMBER NOT NULL,
+       PUSH_MODE VARCHAR2(10) DEFAULT 'FILL' NOT NULL, STATUS VARCHAR2(12) DEFAULT 'PENDING' NOT NULL,
+       ATTEMPTS NUMBER DEFAULT 0 NOT NULL, REASON VARCHAR2(40),
+       REQUESTED_AT TIMESTAMP DEFAULT SYSTIMESTAMP, REQUESTED_BY VARCHAR2(200),
+       STARTED_AT TIMESTAMP, FINISHED_AT TIMESTAMP, RESULT_ACTION VARCHAR2(30),
+       WOO_PRODUCT_ID NUMBER, MESSAGE VARCHAR2(2000))`,
+    `CREATE INDEX WOO_QUEUE_ST_IX ON WOO_QUEUE (STATUS, STOCKID)`,
+    `CREATE TABLE WOO_SYNC_STATE (
+       STATE_KEY VARCHAR2(60) PRIMARY KEY, STATE_VALUE VARCHAR2(500), UPDATED_AT TIMESTAMP DEFAULT SYSTIMESTAMP)`
+  ];
+  for (const sql of ddls) {
+    try {
+      await withConnection(conn => conn.execute(sql, [], { autoCommit: true }));
+      console.log('[woo] applied:', sql.trim().split(/\s+/).slice(0, 3).join(' '));
+    } catch (e) {
+      if (e.errorNum !== 955 && e.errorNum !== 1408) console.error('[woo] schema error:', e.message);   // 955/1408 = already there
+    }
+  }
+}
+
+// Adds products to the outbox. One PENDING row per product: a second request upgrades FILL -> FULL, never duplicates.
+async function wooQueueProducts(stockids, by, mode, reason) {
+  mode = mode === 'FULL' ? 'FULL' : 'FILL';
+  const out = { queued: 0, upgraded: 0, already: 0 };
+  await withConnection(async conn => {
+    for (const id of stockids) {
+      const ex = lower((await conn.execute(
+        `SELECT ID, PUSH_MODE FROM WOO_QUEUE WHERE STOCKID = :id AND STATUS = 'PENDING'`, { id })).rows);
+      if (ex.length) {
+        if (mode === 'FULL' && ex.some(r => r.push_mode !== 'FULL')) {
+          await conn.execute(`UPDATE WOO_QUEUE SET PUSH_MODE = 'FULL' WHERE STOCKID = :id AND STATUS = 'PENDING'`, { id }, { autoCommit: true });
+          out.upgraded++;
+        } else out.already++;
+        continue;
+      }
+      // a failed earlier attempt is replaced by this fresh request
+      await conn.execute(`UPDATE WOO_QUEUE SET STATUS = 'SUPERSEDED', FINISHED_AT = SYSTIMESTAMP WHERE STOCKID = :id AND STATUS = 'ERROR'`, { id }, { autoCommit: true });
+      await conn.execute(
+        `INSERT INTO WOO_QUEUE (STOCKID, PUSH_MODE, STATUS, REASON, REQUESTED_BY) VALUES (:id, :pm, 'PENDING', :why, :byu)`,
+        { id, pm: mode, why: reason || null, byu: by || null }, { autoCommit: true });
+      out.queued++;
+    }
+  });
+  return out;
+}
+
+// Never throws: a problem with the website queue must not break Generate / Save.
+async function wooAutoQueue(stockid, by, mode, reason) {
+  if (!WOO_AUTO_QUEUE) return false;
+  try {
+    const has = lower((await withConnection(conn => conn.execute(
+      `SELECT 1 AS X FROM SHOPIFY_CONTENT WHERE STOCKID = :id AND DBMS_LOB.GETLENGTH(DESCRIPTION) > 0`, { id: stockid }))).rows);
+    if (!has.length) return false;
+    await wooQueueProducts([stockid], by, mode, reason);
+    return true;
+  } catch (e) {
+    console.error('[woo] could not queue stock ' + stockid + ' for the website:', e.message);
+    return false;
+  }
+}
+
+async function wooSyncState() {
+  const st = {};
+  lower((await withConnection(conn => conn.execute(`SELECT STATE_KEY, STATE_VALUE FROM WOO_SYNC_STATE`))).rows)
+    .forEach(r => { st[r.state_key] = r.state_value; });
+  const ts = st.LAST_RUN_AT ? Date.parse(st.LAST_RUN_AT) || 0 : 0;
+  return {
+    last_run_at: ts ? new Date(ts).toISOString() : null,
+    last_run_ok: st.LAST_RUN_OK === '1',
+    last_run_message: st.LAST_RUN_MSG || '',
+    last_pull_at: st.LAST_PULL_OK_AT || null,
+    last_pull_error: st.LAST_PULL_ERROR || '',
+    stale: !ts || (Date.now() - ts) > WOO_STALE_MIN * 60 * 1000
+  };
+}
+
+// Send products to the website queue now. Body: { stockids:[..], mode?:'FILL'|'FULL' (default FULL) }
+app.post('/api/stock/woo/queue', async (req, res) => {
+  const ids = [...new Set(((req.body && req.body.stockids) || []).map(Number).filter(Number.isFinite))];
+  if (!ids.length) return res.status(400).json({ error: 'stockids is required' });
+  if (ids.length > WOO_QUEUE_MAX_PER_REQUEST) return res.status(400).json({ error: 'Queue at most ' + WOO_QUEUE_MAX_PER_REQUEST + ' products per request' });
+  const mode = (req.body && req.body.mode === 'FILL') ? 'FILL' : 'FULL';
+  const by = (req.portalUser && req.portalUser.name) || null;
+  try {
+    const binds = {};
+    const inList = ids.map((id, i) => { binds['i' + i] = id; return ':i' + i; }).join(',');
+    const ready = new Set(lower((await withConnection(conn => conn.execute(
+      `SELECT STOCKID FROM SHOPIFY_CONTENT WHERE STOCKID IN (${inList}) AND DBMS_LOB.GETLENGTH(DESCRIPTION) > 0`, binds))).rows).map(r => Number(r.stockid)));
+    const todo = ids.filter(id => ready.has(id));
+    const out = await wooQueueProducts(todo, by, mode, 'manual');
+    res.json({ ok: true, ...out, skipped_no_content: ids.filter(id => !ready.has(id)) });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// Everything the portal needs to show "what happened on the website" for one product
+app.get('/api/stock/woo/product/:stockid', async (req, res) => {
+  const id = Number(req.params.stockid);
+  if (!Number.isFinite(id)) return res.status(400).json({ error: 'Bad stock id' });
+  try {
+    const data = await withConnection(async conn => {
+      const queue = lower((await conn.execute(
+        `SELECT ID, PUSH_MODE, STATUS, ATTEMPTS, REQUESTED_AT, FINISHED_AT, RESULT_ACTION, MESSAGE
+           FROM WOO_QUEUE WHERE STOCKID = :id ORDER BY ID DESC FETCH FIRST 1 ROWS ONLY`, { id })).rows)[0] || null;
+      const link = lower((await conn.execute(
+        `SELECT l.WOO_PRODUCT_ID, l.LAST_PUSHED_AT, l.LAST_ACTION, l.LAST_ERROR, w.STATUS AS WOO_STATUS, w.PERMALINK
+           FROM WOO_SYNC l LEFT JOIN WOO_PRODUCTS w ON w.WOO_ID = l.WOO_PRODUCT_ID WHERE l.STOCKID = :id`, { id })).rows)[0] || null;
+      const stock = lower((await conn.execute(`${SH_STOCK_SELECT} WHERE s.STOCKID = :id`, { id })).rows)[0] || null;
+      return { queue, link, stock };
+    });
+    let website = { status: 'unknown', url: '' };
+    if (data.link && data.link.woo_status) website = { status: data.link.woo_status, url: data.link.permalink || '' };
+    else if (data.stock) {
+      const w = await wcGetProducts(false);
+      const hit = wcStatusFor(w.map, [String(id), ...shBuildPayload(data.stock).candidates]);   // the website SKU is the stock id
+      website = { status: hit.web_status, url: hit.web_url };
+    }
+    res.json({ stockid: id, queue: data.queue, link: data.link, website, sync: await wooSyncState(), auto_queue: WOO_AUTO_QUEUE });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// Health of the whole website sync: queue counts, recent failures, heartbeat of the PowerShell task
+app.get('/api/stock/woo/queue/status', async (req, res) => {
+  try {
+    const out = await withConnection(async conn => {
+      const counts = {};
+      lower((await conn.execute(`SELECT STATUS, COUNT(*) AS N FROM WOO_QUEUE WHERE STATUS <> 'SUPERSEDED' GROUP BY STATUS`)).rows)
+        .forEach(r => { counts[r.status] = Number(r.n); });
+      const errors = lower((await conn.execute(
+        `SELECT q.STOCKID, s.NAME, q.ATTEMPTS, q.FINISHED_AT, q.MESSAGE
+           FROM WOO_QUEUE q LEFT JOIN VESTOCK s ON s.STOCKID = q.STOCKID
+          WHERE q.STATUS = 'ERROR' ORDER BY q.ID DESC FETCH FIRST 20 ROWS ONLY`)).rows);
+      const mirror = lower((await conn.execute(`SELECT COUNT(*) AS N FROM WOO_PRODUCTS`)).rows)[0];
+      return { counts, errors, products_on_website: Number(mirror.n) };
+    });
+    res.json({ ...out, sync: await wooSyncState() });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
@@ -5494,7 +5703,8 @@ async function ensureShopifyContentTable() {
   for (const sql of [
     `ALTER TABLE SHOPIFY_CONTENT ADD (IMAGE_SOURCE VARCHAR2(20))`,
     `ALTER TABLE SHOPIFY_CONTENT ADD (IMAGE_EDITED BLOB)`,
-    `ALTER TABLE SHOPIFY_CONTENT ADD (IMAGE_EDITED_MIME VARCHAR2(60))`
+    `ALTER TABLE SHOPIFY_CONTENT ADD (IMAGE_EDITED_MIME VARCHAR2(60))`,
+    `ALTER TABLE SHOPIFY_CONTENT ADD (ALLERGENS VARCHAR2(1000))`
   ]) {
     try { await withConnection(conn => conn.execute(sql, [], { autoCommit: true })); }
     catch (e) { if (e.errorNum !== 1430) console.error('[shopify] SHOPIFY_CONTENT alter error:', e.message); }
@@ -5607,7 +5817,7 @@ function shContentProductFields(c, withMetafields) {
 async function shLoadContent(stockid, withImage) {
   return withConnection(async conn => {
     const res = await conn.execute(
-      `SELECT STOCKID, SHORT_DESC, DESCRIPTION, INGREDIENTS, NUTRITION, STORAGE, SEO_TITLE, SEO_DESC, TAGS, PACK_DESC,
+      `SELECT STOCKID, SHORT_DESC, DESCRIPTION, INGREDIENTS, NUTRITION, STORAGE, ALLERGENS, SEO_TITLE, SEO_DESC, TAGS, PACK_DESC,
               NEEDS_REVIEW, REVIEW_NOTE, IMAGE_MIME, TEXT_MODEL, IMAGE_MODEL, GENERATED_AT, GENERATED_BY, COMPLETED,
               IMAGE_SOURCE, DBMS_LOB.GETLENGTH(IMAGE_EDITED) AS ED_LEN, IMAGE_EDITED_MIME,
               DBMS_LOB.GETLENGTH(IMAGE_DATA) AS IMG_LEN${withImage ? ', IMAGE_DATA, IMAGE_EDITED' : ''}
@@ -5627,6 +5837,7 @@ async function shLoadContent(stockid, withImage) {
       ingredients: r.ingredients || '',
       nutrition,
       storage: r.storage || '',
+      allergens: r.allergens || '',
       seo_title: r.seo_title || '',
       seo_description: r.seo_desc || '',
       tags: String(r.tags || '').split(',').map(t => t.trim()).filter(Boolean),
@@ -5648,7 +5859,7 @@ async function shLoadContent(stockid, withImage) {
 const SH_CONTENT_COLS = {
   short_desc: 'v', description: 'c', ingredients: 'c', nutrition: 'c', storage: 'v', seo_title: 'v', seo_desc: 'v',
   tags: 'v', pack_desc: 'v', needs_review: 'n', review_note: 'v', image_mime: 'v', image_data: 'b',
-  image_source: 'v', image_edited: 'b', image_edited_mime: 'v',
+  image_source: 'v', image_edited: 'b', image_edited_mime: 'v', allergens: 'v',
   text_model: 'v', image_model: 'v', generated_by: 'v'
 };
 // Insert-or-update only the fields given. opts.stamp = also set GENERATED_AT.
@@ -5770,6 +5981,7 @@ Work out the exact brand, variant and pack size. ${GEMINI_CONTENT_GROUNDING ? 'U
 STEP 2 - FACTS (strict accuracy rules)
 - Ingredients, allergens and nutrition are legal food information. Only report them if you actually found them for THIS exact product (same brand, flavour and size). NEVER guess, average, or copy from a similar product. If you cannot verify a fact, leave it empty ("" or null) and say so in review_note.
 - Ingredients: copy the wording as printed on the pack, UK style, with allergens in UPPERCASE (e.g. WHEAT, MILK, SOYA).
+- Allergens: the allergen statement printed on the pack, in UK style, e.g. "Contains: MILK, SOYA. May contain: NUTS." Use the 14 UK allergen names (celery, cereals containing gluten, crustaceans, eggs, fish, lupin, milk, molluscs, mustard, peanuts, sesame, soybeans, sulphur dioxide / sulphites, tree nuts). Copy only what the pack states. If you cannot read or verify it leave "" - never write "none", "allergen free" or "no allergens" unless the pack prints exactly that.
 - Nutrition: typical values per 100g (or per 100ml for drinks), as strings with units (e.g. "1.2 g", "1250 kJ", "295 kcal"). Use "" for any value you cannot verify.
 - If the product is NOT food or drink (household, health & beauty, etc.), set is_food to false and leave ingredients and nutrition empty unless the pack genuinely lists ingredients (for example cosmetics INCI).
 
@@ -5784,7 +5996,7 @@ STEP 3 - WRITE (UK English, SEO-minded but natural, no keyword stuffing)
 - brand: the brand name.
 
 OUTPUT: reply with ONE JSON object and nothing else (no markdown fences), exactly these keys:
-{"is_food": true|false, "verified": true|false, "confidence": "high"|"medium"|"low", "review_note": "", "brand": "", "short_description": "", "description_html": "", "ingredients": "", "nutrition": {"per": "per 100g", "energy_kj": "", "energy_kcal": "", "fat": "", "saturates": "", "carbohydrate": "", "sugars": "", "fibre": "", "protein": "", "salt": ""}, "storage": "", "seo_title": "", "seo_description": "", "tags": [], "pack_description": ""}
+{"is_food": true|false, "verified": true|false, "confidence": "high"|"medium"|"low", "review_note": "", "brand": "", "short_description": "", "description_html": "", "ingredients": "", "allergens": "", "nutrition": {"per": "per 100g", "energy_kj": "", "energy_kcal": "", "fat": "", "saturates": "", "carbohydrate": "", "sugars": "", "fibre": "", "protein": "", "salt": ""}, "storage": "", "seo_title": "", "seo_description": "", "tags": [], "pack_description": ""}
 "verified" = true only if the exact product was identified and the ingredients / nutrition (where food) were read from the photos of its real pack or from its manufacturer data.`;
 }
 
@@ -5809,6 +6021,7 @@ async function shGenText(p, r, photos) {
     short_description: shStr(j.short_description, 400),
     description_html: shCleanHtml(j.description_html),
     ingredients: shStr(j.ingredients, 4000),
+    allergens: shStr(j.allergens, 900),
     nutrition: shNormNutrition(j.nutrition),
     storage: shStr(j.storage, 600),
     seo_title: shStr(j.seo_title, 70),
@@ -5888,7 +6101,7 @@ async function shGenerateOne(r, by, force, part) {
     if (doText) {
       const t = await shGenText(p, r, photos);
       await shSaveContent(p.stockid, {
-        short_desc: t.short_description, description: t.description_html, ingredients: t.ingredients,
+        short_desc: t.short_description, description: t.description_html, ingredients: t.ingredients, allergens: t.allergens,
         nutrition: t.nutrition ? JSON.stringify(t.nutrition) : null, storage: t.storage,
         seo_title: t.seo_title, seo_desc: t.seo_description, tags: t.tags.join(', '), pack_desc: t.pack_description,
         needs_review: t.needs_review ? 1 : 0, review_note: t.review_note, text_model: GEMINI_TEXT_MODEL, generated_by: by || null
@@ -5989,7 +6202,10 @@ app.post('/api/stock/shopify/generate', async (req, res) => {
       if (!r) { results.push({ stockid: id, ok: false, error: 'Product not found' }); continue; }
       try {
         const out = await shGenerateOne(r, by, force, part);
-        results.push({ stockid: id, ok: true, status: out.status, needs_review: !!out.needs_review, note: out.note || '' });
+        // Newly generated text/picture -> queue it for the website (PowerShell picks it up within ~2 min).
+        // FILL = on products already on the website only blank fields are filled.
+        const queued = out.status === 'generated' ? await wooAutoQueue(id, by, 'FILL', 'generated') : false;
+        results.push({ stockid: id, ok: true, status: out.status, needs_review: !!out.needs_review, note: out.note || '', website_queued: queued });
       } catch (e) {
         console.error('[shopify] generate failed for stock ' + id + ':', e.message);
         results.push({ stockid: id, ok: false, error: e.message });
@@ -6032,6 +6248,7 @@ app.put('/api/stock/shopify/content/:stockid', async (req, res) => {
   if (b.ingredients !== undefined) f.ingredients = shStr(b.ingredients, 4000);
   if (b.nutrition !== undefined) { const n = shNormNutrition(b.nutrition); f.nutrition = n ? JSON.stringify(n) : null; }
   if (b.storage !== undefined) f.storage = shStr(b.storage, 1000);
+  if (b.allergens !== undefined) f.allergens = shStr(b.allergens, 1000);
   if (b.seo_title !== undefined) f.seo_title = shStr(b.seo_title, 300);
   if (b.seo_description !== undefined) f.seo_desc = shStr(b.seo_description, 600);
   if (b.tags !== undefined) {
@@ -6041,7 +6258,9 @@ app.put('/api/stock/shopify/content/:stockid', async (req, res) => {
   if (b.reviewed) { f.needs_review = 0; f.review_note = null; }
   try {
     await shSaveContent(id, f);
-    res.json({ ok: true });
+    // Saved edits are the checked version: send them to the website, replacing the website's own text (FULL).
+    const queued = await wooAutoQueue(id, (req.portalUser && req.portalUser.name) || null, 'FULL', 'content-saved');
+    res.json({ ok: true, website_queued: queued });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
@@ -6124,6 +6343,7 @@ app.post('/api/stock/shopify/picture', async (req, res) => {
       if (!c || !c.edited) return res.status(400).json({ error: 'There is no tidied-up picture yet — press Regenerate picture' });
       await shSaveContent(id, { image_mime: c.edited.mime, image_data: c.edited.buffer, image_source: 'edited' });
     }
+    await wooAutoQueue(id, (req.portalUser && req.portalUser.name) || null, 'FULL', 'picture-chosen');
     res.json({ ok: true, source });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
@@ -12498,6 +12718,7 @@ initPool()
     await ensureOnlineDataChecksTable();
     await ensureShopifySyncTable();
     await ensureShopifyContentTable();
+    await ensureWooTables();
     await ensureInvoiceSupplierChecksTable();
     await ensureNewItemListsTable();
     await ensureWarehouseDamageTables();
