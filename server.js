@@ -4714,10 +4714,15 @@ app.post('/api/stock/online-data/items/:stockid/reopen', async (req, res) => {
 //                    existing products, FULL = replace our fields with the portal's content)
 //    WOO_SYNC_STATE  heartbeat + last-pull markers written by the script
 //
-//  Optional env vars:  WOO_AUTO_QUEUE (default 1)   WOO_STALE_MINUTES (default 30)   WC_SOURCE (oracle|direct)
+//  Optional env vars:  WOO_AUTO_QUEUE (default 1)   WOO_GENERATE_MODE (FULL|FILL, default FULL)
+//                      WOO_STALE_MINUTES (default 30)   WC_SOURCE (oracle|direct)
+//                      SH_IMAGE_SIZE (default 1200)   SH_IMAGE_FILL (default 0.85)
 // ====================================================================
 const WOO_AUTO_QUEUE = !['0', 'false', 'no', 'off'].includes(String(process.env.WOO_AUTO_QUEUE || '1').trim().toLowerCase());
 const WOO_QUEUE_MAX_PER_REQUEST = 50;
+// What Generate sends to the website. FULL (default) = the portal's text/picture replaces the website's, so the
+// website matches what you checked here. Set WOO_GENERATE_MODE=FILL to only fill blanks on products already live.
+const WOO_GENERATE_MODE = String(process.env.WOO_GENERATE_MODE || 'FULL').trim().toUpperCase() === 'FILL' ? 'FILL' : 'FULL';
 
 async function ensureWooTables() {
   const ddls = [
@@ -6047,12 +6052,45 @@ async function shGenText(p, r, photos) {
   return out;
 }
 
+// ---- Same picture size for EVERY product ------------------------------------------------------------
+// Gemini cannot be trusted to size the pack identically each time, so after it returns the picture we
+// measure the pack ourselves and re-place it: every product picture is exactly SH_IMG_CANVAS x SH_IMG_CANVAS
+// on pure white, the pack centred, its longest side exactly SH_IMG_FILL of the canvas.
+// Needs the 'sharp' package (npm install sharp). Without it pictures are kept as Gemini made them.
+const SH_IMG_CANVAS = Math.max(600, Number(process.env.SH_IMAGE_SIZE) || 1200);
+const SH_IMG_FILL = Math.min(0.95, Math.max(0.5, Number(process.env.SH_IMAGE_FILL) || 0.85));
+let sharpLib = null;
+try { sharpLib = require('sharp'); }
+catch (e) { console.warn('[shopify] the "sharp" package is not installed, so product pictures are NOT size-normalised. Run: npm install sharp'); }
+
+async function shNormalizePack(buffer) {
+  if (!sharpLib) return null;
+  try {
+    const flat = await sharpLib(buffer).flatten({ background: '#ffffff' }).toBuffer();
+    const meta = await sharpLib(flat).metadata();
+    const { data, info } = await sharpLib(flat).trim({ background: '#ffffff', threshold: 18 }).toBuffer({ resolveWithObject: true });
+    const big = Math.max(meta.width, meta.height), found = Math.max(info.width, info.height);
+    if (info.width < 50 || info.height < 50 || found < big * 0.5) {   // nothing sensible found (e.g. a white pack on white): leave it alone
+      console.warn('[shopify] picture not size-normalised: could not find the pack edges');
+      return null;
+    }
+    const target = Math.round(SH_IMG_CANVAS * SH_IMG_FILL);
+    const scaled = await sharpLib(data).resize({ width: target, height: target, fit: 'inside', kernel: 'lanczos3' }).toBuffer();
+    const out = await sharpLib({ create: { width: SH_IMG_CANVAS, height: SH_IMG_CANVAS, channels: 3, background: '#ffffff' } })
+      .composite([{ input: scaled, gravity: 'centre' }]).jpeg({ quality: 92, mozjpeg: true }).toBuffer();
+    return { buffer: out, mime: 'image/jpeg' };
+  } catch (e) {
+    console.error('[shopify] picture size-normalising failed, keeping the original:', e.message);
+    return null;
+  }
+}
+
 // Cleans up the REAL front photo (background removed, straightened, white background).
 // The pack artwork is kept as photographed — nothing is drawn from scratch.
 async function shEditFrontPhoto(p, front) {
   const prompt = `This is a real photograph of a retail product: "${p.title}". Turn it into a clean e-commerce product image of EXACTLY this pack.
 KEEP the pack itself exactly as photographed: the same artwork, photos, logos, lettering, colours, proportions and shape. Do NOT redraw, restyle, re-letter, translate, re-colour or add anything to the pack, and do not invent any part of it.
-ONLY change the surroundings: remove the background, hands, table, reflections and any other objects; straighten and square the pack so it faces the camera straight-on; centre it so it fills about 85% of a square frame on a pure white seamless background (#FFFFFF); even soft studio lighting with no glare, and at most a very faint natural contact shadow; sharp, high resolution, true colours.
+ONLY change the surroundings: remove the background, hands, table, reflections and any other objects; straighten and square the pack so it faces the camera straight-on (no tilt, no perspective, no rotation); place it dead centre of a square frame on a pure white seamless background (#FFFFFF) with equal empty margins all round, scaled so the pack's longest side is exactly 85% of the frame (the same proportion for every product, whatever the pack shape); even soft studio lighting with no glare, no shadow other than a very faint contact shadow directly under the pack; sharp, high resolution, true colours.
 If an edge of the pack is cut off or hidden in the photo, keep it as it appears and do not make up artwork for it. Output one square 1:1 image.`;
   const body = {
     contents: [{ role: 'user', parts: [{ text: prompt }, { inlineData: { mimeType: front.mime || 'image/jpeg', data: Buffer.from(front.buffer).toString('base64') } }] }],
@@ -6068,7 +6106,7 @@ If an edge of the pack is cut off or hidden in the photo, keep it as it appears 
       if (inl && inl.data) {
         const mime = inl.mimeType || inl.mime_type || 'image/png';
         const buffer = Buffer.from(inl.data, 'base64');
-        if (buffer.length > 2000) return { buffer, mime };
+        if (buffer.length > 2000) { const norm = await shNormalizePack(buffer); return norm || { buffer, mime }; }
       }
     }
     lastWhy = (cand && cand.finishReason) || (data && data.promptFeedback && data.promptFeedback.blockReason) || 'no image in the reply';
@@ -6203,8 +6241,8 @@ app.post('/api/stock/shopify/generate', async (req, res) => {
       try {
         const out = await shGenerateOne(r, by, force, part);
         // Newly generated text/picture -> queue it for the website (PowerShell picks it up within ~2 min).
-        // FILL = on products already on the website only blank fields are filled.
-        const queued = out.status === 'generated' ? await wooAutoQueue(id, by, 'FILL', 'generated') : false;
+        // WOO_GENERATE_MODE: FULL (default) replaces the website's text/picture, FILL only fills blanks.
+        const queued = out.status === 'generated' ? await wooAutoQueue(id, by, WOO_GENERATE_MODE, 'generated') : false;
         results.push({ stockid: id, ok: true, status: out.status, needs_review: !!out.needs_review, note: out.note || '', website_queued: queued });
       } catch (e) {
         console.error('[shopify] generate failed for stock ' + id + ':', e.message);
