@@ -4527,6 +4527,58 @@ function wcStatusFor(map, candidates) {
   return { web_status: 'not_found', web_id: null, web_url: '' };
 }
 
+// ---- WordPress admin "Edit product" link --------------------------------------------------
+// In WooCommerce a product IS a WordPress post (post type "product"), so the product id the REST API
+// returns (WOO_PRODUCTS.WOO_ID, saved by Hallan-WooSync.ps1) is exactly the number in
+//   https://hallans.co.uk/wp-admin/post.php?post=47794&action=edit      (47794 = the product's id)
+// Site address: WP_ADMIN_URL env var if set, otherwise taken from the product's own permalink
+// (so it always matches the live site, www or not), otherwise WC_URL.
+const WP_ADMIN_URL = (process.env.WP_ADMIN_URL || '').trim().replace(/\/+$/, '').replace(/\/wp-admin$/i, '');
+function wpEditUrl(wooId, permalink) {
+  const id = Number(wooId);
+  if (!Number.isFinite(id) || id <= 0) return '';
+  let base = WP_ADMIN_URL;
+  if (!base && permalink) { try { base = new URL(permalink).origin; } catch (e) { base = ''; } }
+  if (!base) base = WC_SITE_URL;
+  return base ? (base + '/wp-admin/post.php?post=' + Math.trunc(id) + '&action=edit') : '';
+}
+
+// stock id -> the website product it was pushed to (WOO_SYNC), with that product's current status.
+async function wooLinkMap() {
+  const m = new Map();
+  try {
+    const rows = lower((await withConnection(conn => conn.execute(
+      `SELECT l.STOCKID, l.WOO_PRODUCT_ID, w.STATUS, w.PERMALINK
+         FROM WOO_SYNC l JOIN WOO_PRODUCTS w ON w.WOO_ID = l.WOO_PRODUCT_ID`, [], { maxRows: 0 }))).rows);
+    rows.forEach(r => m.set(Number(r.stockid), { id: Number(r.woo_product_id), status: r.status || 'unknown', permalink: r.permalink || '' }));
+  } catch (e) { console.error('[woo] link map failed:', e.message); }
+  return m;
+}
+
+// stock id -> state of its latest website send, only while it is waiting / running / failed.
+async function wooQueueMap() {
+  const m = new Map();
+  try {
+    const rows = lower((await withConnection(conn => conn.execute(
+      `SELECT q.STOCKID, q.STATUS, q.MESSAGE FROM WOO_QUEUE q
+        WHERE q.ID = (SELECT MAX(q2.ID) FROM WOO_QUEUE q2 WHERE q2.STOCKID = q.STOCKID AND q2.STATUS <> 'SUPERSEDED')
+          AND q.STATUS IN ('PENDING', 'PROCESSING', 'ERROR')`, [], { maxRows: 0 }))).rows);
+    rows.forEach(r => m.set(Number(r.stockid), { status: r.status, message: r.message || '' }));
+  } catch (e) { console.error('[woo] queue map failed:', e.message); }
+  return m;
+}
+
+// Which website product is this stock item?  Same order Hallan-WooSync.ps1 uses:
+//   1) the product we pushed it to (WOO_SYNC)  2) website SKU = stock id  3) website GTIN = one of its barcodes.
+// Catalogue / supplier numbers are deliberately NOT used: they could hit a different product.
+function wooResolve(stockid, barcodes, linkMap, wcMap) {
+  const link = linkMap && linkMap.get(Number(stockid));
+  if (link) return { web_status: link.status, web_id: link.id, web_url: link.permalink, web_edit_url: wpEditUrl(link.id, link.permalink) };
+  if (!wcMap) return { web_status: 'unknown', web_id: null, web_url: '', web_edit_url: '' };
+  const w = wcStatusFor(wcMap, [String(stockid), ...(barcodes || [])]);
+  return { web_status: w.web_status, web_id: w.web_id, web_url: w.web_url, web_edit_url: w.web_id ? wpEditUrl(w.web_id, w.web_url) : '' };
+}
+
 // ---- Quick check that the WooCommerce connection works (handy when setting up)
 app.get('/api/stock/online-data/woo-status', async (req, res) => {
   try {
@@ -4850,12 +4902,14 @@ app.get('/api/stock/woo/product/:stockid', async (req, res) => {
       const stock = lower((await conn.execute(`${SH_STOCK_SELECT} WHERE s.STOCKID = :id`, { id })).rows)[0] || null;
       return { queue, link, stock };
     });
-    let website = { status: 'unknown', url: '' };
-    if (data.link && data.link.woo_status) website = { status: data.link.woo_status, url: data.link.permalink || '' };
-    else if (data.stock) {
+    let website = { status: 'unknown', url: '', edit_url: '', id: null };
+    if (data.link && data.link.woo_status) {
+      website = { status: data.link.woo_status, url: data.link.permalink || '', edit_url: wpEditUrl(data.link.woo_product_id, data.link.permalink), id: Number(data.link.woo_product_id) };
+    } else if (data.stock) {
       const w = await wcGetProducts(false);
-      const hit = wcStatusFor(w.map, [String(id), ...shBuildPayload(data.stock).candidates]);   // the website SKU is the stock id
-      website = { status: hit.web_status, url: hit.web_url };
+      const barcodes = String(data.stock.barcodes || '').split(',').map(b => b.trim()).filter(Boolean);
+      const hit = wooResolve(id, barcodes, null, w.map);   // website SKU = stock id, then GTIN = barcode
+      website = { status: hit.web_status, url: hit.web_url, edit_url: hit.web_edit_url, id: hit.web_id };
     }
     res.json({ stockid: id, queue: data.queue, link: data.link, website, sync: await wooSyncState(), auto_queue: WOO_AUTO_QUEUE });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
@@ -5592,9 +5646,14 @@ app.get('/api/stock/shopify/items', async (req, res) => {
       { suppId }
     ));
     const cat = await shGetCatalogue(req.query.refresh === '1');
+    // WordPress / WooCommerce side (read from Oracle, so this never calls the website)
+    const web = await wcGetProducts(req.query.refresh === '1');
+    const [wooLinks, wooQueue] = await Promise.all([wooLinkMap(), wooQueueMap()]);
     const items = lower(result.rows).map(r => {
       const st = shStatusFor(cat, r);
       const p = shBuildPayload(r);
+      const wb = wooResolve(r.stockid, String(r.barcodes || '').split(',').map(b => b.trim()).filter(Boolean), wooLinks, web.map);
+      const wq = wooQueue.get(Number(r.stockid)) || null;
       return {
         stockid: r.stockid, name: r.name, barcodes: r.barcodes || '',
         sku: p.sku, price: p.price, qty: p.qty, department: r.department || '',
@@ -5605,7 +5664,13 @@ app.get('/api/stock/shopify/items', async (req, res) => {
         sh_completed: Number(r.sh_completed) === 1,
         linked: !!r.shopify_variant_id,
         last_pushed_at: r.last_pushed_at,
-        shopify_status: st.shopify_status, shopify_url: st.shopify_url
+        shopify_status: st.shopify_status, shopify_url: st.shopify_url,
+        web_status: wb.web_status,        // publish | draft | pending | private | future | not_found | unknown
+        web_id: wb.web_id,                // WooCommerce product id = WordPress post id (the post=... in the admin link)
+        web_url: wb.web_url,              // public page on the website
+        web_edit_url: wb.web_edit_url,    // wp-admin > Edit product
+        web_queue: wq ? wq.status : '',   // PENDING | PROCESSING | ERROR while a send to the website is waiting / failed
+        web_queue_msg: wq ? wq.message : ''
       };
     });
     res.json({
@@ -5614,6 +5679,10 @@ app.get('/api/stock/shopify/items', async (req, res) => {
         configured: cat.configured, ok: cat.configured && !cat.error && !!cat.map, error: cat.error,
         total: cat.total, fetched_at: cat.fetchedAt ? new Date(cat.fetchedAt).toISOString() : null,
         new_product_status: SHOPIFY_NEW_STATUS
+      },
+      website: {
+        configured: web.configured, ok: !!web.map || wooLinks.size > 0, warning: web.error || null,
+        total: web.total, fetched_at: web.fetchedAt ? new Date(web.fetchedAt).toISOString() : null
       }
     });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
