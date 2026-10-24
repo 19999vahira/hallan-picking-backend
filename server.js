@@ -4511,6 +4511,9 @@ async function wcGetProducts(force) {
       .catch(e => { wcCache.error = e.message; console.error('[woocommerce] fetch failed:', e.message); })
       .finally(() => { wcCache.inflight = null; });
   }
+  if (wcCache.map && !force) {     // stale copy: answer now, refresh in the background
+    return { map: wcCache.map, configured: true, fetchedAt: wcCache.syncedAt || wcCache.fetchedAt, total: wcCache.total, error: wcCache.error };
+  }
   await wcCache.inflight;
   return { map: wcCache.map, configured: true, fetchedAt: wcCache.syncedAt || wcCache.fetchedAt, total: wcCache.total, error: wcCache.error };
 }
@@ -5211,6 +5214,11 @@ async function shGetCatalogue(force) {
       .catch(e => { shCache.error = e.message; console.error('[shopify] catalogue fetch failed:', e.message); })
       .finally(() => { shCache.inflight = null; });
   }
+  // Out of date but we have a copy: answer straight away with it and refresh in the background, so reloading the page
+  // never waits for the whole Shopify catalogue to be downloaded again (only the very first load after a restart does).
+  if (shCache.map && !force) {
+    return { configured: true, map: shCache.map, byVariant: shCache.byVariant, fetchedAt: shCache.fetchedAt, total: shCache.total, error: shCache.error };
+  }
   await shCache.inflight;
   return { configured: true, map: shCache.map, byVariant: shCache.byVariant, fetchedAt: shCache.fetchedAt, total: shCache.total, error: shCache.error };
 }
@@ -5645,16 +5653,24 @@ app.get('/api/stock/shopify/items', async (req, res) => {
   if (preferred !== 'yes' && preferred !== 'no') return res.status(400).json({ error: "preferred must be 'yes' or 'no'" });
   try {
     const preferredClause = preferred === 'yes' ? 'AND ss.PREFERRED = 1' : 'AND NVL(ss.PREFERRED, 0) != 1';
-    const result = await withConnection(conn => conn.execute(
-      `${SH_STOCK_SELECT}
-       WHERE s.STOCKID IN (SELECT ss.STOCKID FROM SUPPLIER_STOCK ss WHERE ss.SUPPID = :suppId ${preferredClause})
-       ORDER BY s.NAME`,
-      { suppId }
-    ));
-    const cat = await shGetCatalogue(req.query.refresh === '1');
-    // WordPress / WooCommerce side (read from Oracle, so this never calls the website)
-    const web = await wcGetProducts(req.query.refresh === '1');
-    const [wooLinks, wooQueue] = await Promise.all([wooLinkMap(), wooQueueMap()]);
+    // The five pieces do not depend on each other, so they run at the same time (the page waits for the slowest, not the sum).
+    // The timings go to the log: if the page is slow, the "[items]" line shows which piece it was.
+    const t0 = Date.now(), tm = {};
+    const timed = (k, p) => p.then(v => { tm[k] = Date.now() - t0; return v; });
+    const [result, cat, web, wooLinks, wooQueue] = await Promise.all([
+      timed('stock', withConnection(conn => conn.execute(
+        `${SH_STOCK_SELECT}
+         WHERE s.STOCKID IN (SELECT ss.STOCKID FROM SUPPLIER_STOCK ss WHERE ss.SUPPID = :suppId ${preferredClause})
+         ORDER BY s.NAME`,
+        { suppId }
+      ))),
+      timed('shopify', shGetCatalogue(req.query.refresh === '1')),
+      // WordPress / WooCommerce side (read from Oracle, so this never calls the website)
+      timed('website', wcGetProducts(req.query.refresh === '1')),
+      timed('links', wooLinkMap()),
+      timed('queue', wooQueueMap())
+    ]);
+    console.log('[items] supplier ' + suppId + ': ' + result.rows.length + ' rows, ms until each piece was ready ' + JSON.stringify(tm) + ', total ' + (Date.now() - t0));
     const items = lower(result.rows).map(r => {
       const st = shStatusFor(cat, r);
       const p = shBuildPayload(r);
@@ -6240,7 +6256,8 @@ const SH_IMG_CALL_MS = Math.max(40, Number(process.env.SH_IMAGE_CALL_SEC) || 110
 function shEditPromptLite(p) {
   return `Edit this product photo of "${p.title}" into a clean e-commerce image of the same pack, front view only.
 - Keep the pack exactly as it is: same artwork, colours, shape, brand logo and the large text (brand, product name, variety, pack size).
-- Remove: any price label or sticker; any date or batch code; any faint semi-transparent logo or watermark added over the picture (not the pack's own logo); all small print, barcodes and fine text; any shadow or reflection; hands, objects and the background.
+- Remove: any price label or sticker; any date or batch code; all small print, barcodes and fine text; any shadow or reflection; hands, objects and the background.
+- ALSO REMOVE EVERY WATERMARK: a faint, ghost-like, semi-transparent logo, icon or symbol drawn over the picture (for example a palm-tree, lamp or hands icon, or a shop / website mark). It is often in the MIDDLE of the pack over the flat colour areas, but may be in a corner or along an edge. It is not part of the pack: erase it completely and rebuild the colours and artwork underneath so the area looks clean and solid. Keep only the manufacturer's own brand logo that is part of the pack design.
 - Show the whole pack upright and facing the camera, centred in a square frame on a pure white background (#FFFFFF), longest side about 85% of the frame, with no shadow at all.
 - Do not invent or add any text. Where small print is removed, fill the area with the pack's own colour.
 Output one square 1:1 image.`;
@@ -6261,7 +6278,7 @@ A. KEEP THE PACK AS PRINTED. Keep the same artwork, photos, brand logo, colours,
 B. REMOVE COMPLETELY (paint over them and restore the pack artwork or background colour underneath so it looks as if they were never there):
  1. EVERY PRICE: price tickets, price stickers, price-marker stamps, any "£" amount, "PMP", "was / now", and any offer, promo or shop label or flash added by a shop (not the manufacturer's own printed claims such as "New", "Vegan", "No added MSG", "Serves 4", which stay).
  2. EVERY DATE AND BATCH CODE: Best Before / BBE / Use By / Expiry / EXP / MFD / production dates, lot and batch numbers, inkjet or laser-printed codes, and the stamped patch they sit on (on the crimp, lid, base or label). No date or code of any kind may remain.
- 3. EVERY SEMI-TRANSPARENT LOGO, WATERMARK OR SYMBOL laid over the picture by a website or shop, for example a Namaskar (praying hands) symbol, a Somaya's symbol or logo, a "Hallan" mark, or any faint overlay in a corner, along an edge or across the middle. These are NOT part of the pack. Remove them fully and rebuild the pack artwork beneath them. Do NOT remove the manufacturer's own brand logo that is printed on the pack.
+ 3. EVERY WATERMARK: any faint, ghost-like, semi-transparent logo, icon or symbol laid over the picture by a website or shop (for example a hands-together icon, a palm-tree or lamp symbol, a Somaya's mark, a "Hallan" mark). LOOK CAREFULLY AT THE MIDDLE OF THE PACK and at large flat-colour areas, where these are easiest to miss, and also at corners and edges. They are NOT part of the pack. Erase them completely and rebuild the colours and artwork beneath them so the area looks clean and solid. Do NOT remove the manufacturer's own brand logo that is printed on the pack.
  4. Hands, fingers, table, shelf, other products, security tags, stickers and the background.
  5. EVERY SHADOW AND REFLECTION: no ground shadow, drop shadow, cast shadow, contact shadow or reflection anywhere - nothing under, behind or beside the pack, no grey patch or smudge on the white. The pack must not look like it floats above a shadow: it is a clean flat-on cut-out and everything around it is perfectly flat pure white (#FFFFFF).
 
@@ -6359,7 +6376,7 @@ First transcribe ALL the text you can see in IMAGE 2, line by line, exactly as i
 Rules the edited picture must meet:
 - NO price of any kind (price stickers, "£" amounts, PMP, offer or promo labels added by a shop).
 - NO date or batch code of any kind (best before, use by, expiry, EXP, MFD, lot / batch numbers, printed codes).
-- NO semi-transparent logo, watermark or symbol laid over the picture (for example a Namaskar / praying-hands symbol, a Somaya's symbol or logo, a "Hallan" mark). The manufacturer's own printed brand logo is fine.
+- NO semi-transparent logo, watermark or symbol laid over the picture (for example a hands-together icon, a palm-tree or lamp symbol, a Somaya's mark, a "Hallan" mark). These can be very FAINT and ghost-like: look specifically at the MIDDLE of the pack and at the big flat colour areas in IMAGE 2 and in every zoomed crop, and compare with IMAGE 1. The manufacturer's own printed brand logo is fine.
 - NO shadow or reflection of any kind: no grey shadow under, behind or beside the pack, no floating-above-a-shadow look, no grey smudge on the white background.
 - EVERY word must be a real, correctly spelled word that is also on the original pack AND must be sharp enough to read with certainty. Any word or line that is gibberish, misspelled, smeared, soft, blurry, too small to read with certainty, or invented (like "kjjs" or "ndds", or a barcode whose digits are not crisp) is a fault. For each fault give the bad word and the COMPLETE printed line or sentence it sits in (for a barcode give the digits line).
 - The pack artwork, colours and shape must match the original (apart from the removed items above). Text or artwork that exists only in IMAGE 2 is invented.
