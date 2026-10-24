@@ -4527,58 +4527,6 @@ function wcStatusFor(map, candidates) {
   return { web_status: 'not_found', web_id: null, web_url: '' };
 }
 
-// ---- WordPress admin "Edit product" link --------------------------------------------------
-// In WooCommerce a product IS a WordPress post (post type "product"), so the product id the REST API
-// returns (WOO_PRODUCTS.WOO_ID, saved by Hallan-WooSync.ps1) is exactly the number in
-//   https://hallans.co.uk/wp-admin/post.php?post=47794&action=edit      (47794 = the product's id)
-// Site address: WP_ADMIN_URL env var if set, otherwise taken from the product's own permalink
-// (so it always matches the live site, www or not), otherwise WC_URL.
-const WP_ADMIN_URL = (process.env.WP_ADMIN_URL || '').trim().replace(/\/+$/, '').replace(/\/wp-admin$/i, '');
-function wpEditUrl(wooId, permalink) {
-  const id = Number(wooId);
-  if (!Number.isFinite(id) || id <= 0) return '';
-  let base = WP_ADMIN_URL;
-  if (!base && permalink) { try { base = new URL(permalink).origin; } catch (e) { base = ''; } }
-  if (!base) base = WC_SITE_URL;
-  return base ? (base + '/wp-admin/post.php?post=' + Math.trunc(id) + '&action=edit') : '';
-}
-
-// stock id -> the website product it was pushed to (WOO_SYNC), with that product's current status.
-async function wooLinkMap() {
-  const m = new Map();
-  try {
-    const rows = lower((await withConnection(conn => conn.execute(
-      `SELECT l.STOCKID, l.WOO_PRODUCT_ID, w.STATUS, w.PERMALINK
-         FROM WOO_SYNC l JOIN WOO_PRODUCTS w ON w.WOO_ID = l.WOO_PRODUCT_ID`, [], { maxRows: 0 }))).rows);
-    rows.forEach(r => m.set(Number(r.stockid), { id: Number(r.woo_product_id), status: r.status || 'unknown', permalink: r.permalink || '' }));
-  } catch (e) { console.error('[woo] link map failed:', e.message); }
-  return m;
-}
-
-// stock id -> state of its latest website send, only while it is waiting / running / failed.
-async function wooQueueMap() {
-  const m = new Map();
-  try {
-    const rows = lower((await withConnection(conn => conn.execute(
-      `SELECT q.STOCKID, q.STATUS, q.MESSAGE FROM WOO_QUEUE q
-        WHERE q.ID = (SELECT MAX(q2.ID) FROM WOO_QUEUE q2 WHERE q2.STOCKID = q.STOCKID AND q2.STATUS <> 'SUPERSEDED')
-          AND q.STATUS IN ('PENDING', 'PROCESSING', 'ERROR')`, [], { maxRows: 0 }))).rows);
-    rows.forEach(r => m.set(Number(r.stockid), { status: r.status, message: r.message || '' }));
-  } catch (e) { console.error('[woo] queue map failed:', e.message); }
-  return m;
-}
-
-// Which website product is this stock item?  Same order Hallan-WooSync.ps1 uses:
-//   1) the product we pushed it to (WOO_SYNC)  2) website SKU = stock id  3) website GTIN = one of its barcodes.
-// Catalogue / supplier numbers are deliberately NOT used: they could hit a different product.
-function wooResolve(stockid, barcodes, linkMap, wcMap) {
-  const link = linkMap && linkMap.get(Number(stockid));
-  if (link) return { web_status: link.status, web_id: link.id, web_url: link.permalink, web_edit_url: wpEditUrl(link.id, link.permalink) };
-  if (!wcMap) return { web_status: 'unknown', web_id: null, web_url: '', web_edit_url: '' };
-  const w = wcStatusFor(wcMap, [String(stockid), ...(barcodes || [])]);
-  return { web_status: w.web_status, web_id: w.web_id, web_url: w.web_url, web_edit_url: w.web_id ? wpEditUrl(w.web_id, w.web_url) : '' };
-}
-
 // ---- Quick check that the WooCommerce connection works (handy when setting up)
 app.get('/api/stock/online-data/woo-status', async (req, res) => {
   try {
@@ -4801,7 +4749,13 @@ async function ensureWooTables() {
        WOO_PRODUCT_ID NUMBER, MESSAGE VARCHAR2(2000))`,
     `CREATE INDEX WOO_QUEUE_ST_IX ON WOO_QUEUE (STATUS, STOCKID)`,
     `CREATE TABLE WOO_SYNC_STATE (
-       STATE_KEY VARCHAR2(60) PRIMARY KEY, STATE_VALUE VARCHAR2(500), UPDATED_AT TIMESTAMP DEFAULT SYSTIMESTAMP)`
+       STATE_KEY VARCHAR2(60) PRIMARY KEY, STATE_VALUE VARCHAR2(500), UPDATED_AT TIMESTAMP DEFAULT SYSTIMESTAMP)`,
+    // Website pictures -> portal photos (front / back). One row per product: PENDING = the "Import from website"
+    // button was pressed; DONE / NONE / ERROR = what Hallan-WooSync.ps1 did the last time it looked at the product.
+    `CREATE TABLE WOO_PHOTO_IMPORT (
+       STOCKID NUMBER PRIMARY KEY, STATUS VARCHAR2(12) DEFAULT 'PENDING' NOT NULL,
+       REQUESTED_AT TIMESTAMP DEFAULT SYSTIMESTAMP, REQUESTED_BY VARCHAR2(200),
+       FINISHED_AT TIMESTAMP, IMPORTED NUMBER DEFAULT 0, MESSAGE VARCHAR2(500))`
   ];
   for (const sql of ddls) {
     try {
@@ -4902,14 +4856,12 @@ app.get('/api/stock/woo/product/:stockid', async (req, res) => {
       const stock = lower((await conn.execute(`${SH_STOCK_SELECT} WHERE s.STOCKID = :id`, { id })).rows)[0] || null;
       return { queue, link, stock };
     });
-    let website = { status: 'unknown', url: '', edit_url: '', id: null };
-    if (data.link && data.link.woo_status) {
-      website = { status: data.link.woo_status, url: data.link.permalink || '', edit_url: wpEditUrl(data.link.woo_product_id, data.link.permalink), id: Number(data.link.woo_product_id) };
-    } else if (data.stock) {
+    let website = { status: 'unknown', url: '' };
+    if (data.link && data.link.woo_status) website = { status: data.link.woo_status, url: data.link.permalink || '' };
+    else if (data.stock) {
       const w = await wcGetProducts(false);
-      const barcodes = String(data.stock.barcodes || '').split(',').map(b => b.trim()).filter(Boolean);
-      const hit = wooResolve(id, barcodes, null, w.map);   // website SKU = stock id, then GTIN = barcode
-      website = { status: hit.web_status, url: hit.web_url, edit_url: hit.web_edit_url, id: hit.web_id };
+      const hit = wcStatusFor(w.map, [String(id), ...shBuildPayload(data.stock).candidates]);   // the website SKU is the stock id
+      website = { status: hit.web_status, url: hit.web_url };
     }
     res.json({ stockid: id, queue: data.queue, link: data.link, website, sync: await wooSyncState(), auto_queue: WOO_AUTO_QUEUE });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
@@ -5646,14 +5598,9 @@ app.get('/api/stock/shopify/items', async (req, res) => {
       { suppId }
     ));
     const cat = await shGetCatalogue(req.query.refresh === '1');
-    // WordPress / WooCommerce side (read from Oracle, so this never calls the website)
-    const web = await wcGetProducts(req.query.refresh === '1');
-    const [wooLinks, wooQueue] = await Promise.all([wooLinkMap(), wooQueueMap()]);
     const items = lower(result.rows).map(r => {
       const st = shStatusFor(cat, r);
       const p = shBuildPayload(r);
-      const wb = wooResolve(r.stockid, String(r.barcodes || '').split(',').map(b => b.trim()).filter(Boolean), wooLinks, web.map);
-      const wq = wooQueue.get(Number(r.stockid)) || null;
       return {
         stockid: r.stockid, name: r.name, barcodes: r.barcodes || '',
         sku: p.sku, price: p.price, qty: p.qty, department: r.department || '',
@@ -5664,13 +5611,7 @@ app.get('/api/stock/shopify/items', async (req, res) => {
         sh_completed: Number(r.sh_completed) === 1,
         linked: !!r.shopify_variant_id,
         last_pushed_at: r.last_pushed_at,
-        shopify_status: st.shopify_status, shopify_url: st.shopify_url,
-        web_status: wb.web_status,        // publish | draft | pending | private | future | not_found | unknown
-        web_id: wb.web_id,                // WooCommerce product id = WordPress post id (the post=... in the admin link)
-        web_url: wb.web_url,              // public page on the website
-        web_edit_url: wb.web_edit_url,    // wp-admin > Edit product
-        web_queue: wq ? wq.status : '',   // PENDING | PROCESSING | ERROR while a send to the website is waiting / failed
-        web_queue_msg: wq ? wq.message : ''
+        shopify_status: st.shopify_status, shopify_url: st.shopify_url
       };
     });
     res.json({
@@ -5679,10 +5620,6 @@ app.get('/api/stock/shopify/items', async (req, res) => {
         configured: cat.configured, ok: cat.configured && !cat.error && !!cat.map, error: cat.error,
         total: cat.total, fetched_at: cat.fetchedAt ? new Date(cat.fetchedAt).toISOString() : null,
         new_product_status: SHOPIFY_NEW_STATUS
-      },
-      website: {
-        configured: web.configured, ok: !!web.map || wooLinks.size > 0, warning: web.error || null,
-        total: web.total, fetched_at: web.fetchedAt ? new Date(web.fetchedAt).toISOString() : null
       }
     });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
@@ -5802,6 +5739,14 @@ async function ensureShopifyContentTable() {
   }
   try { await withConnection(conn => conn.execute(`CREATE INDEX SHOPIFY_PHOTOS_IX ON SHOPIFY_PHOTOS (STOCKID)`, [], { autoCommit: true })); }
   catch (e) { if (e.errorNum !== 955 && e.errorNum !== 1408) console.error('[shopify] SHOPIFY_PHOTOS index error:', e.message); }
+  // Where a photo came from: 'camera' (or empty) = taken / uploaded in the portal, 'website' = copied from the WordPress product
+  for (const sql of [
+    `ALTER TABLE SHOPIFY_PHOTOS ADD (SOURCE VARCHAR2(20))`,
+    `ALTER TABLE SHOPIFY_PHOTOS ADD (SRC_URL VARCHAR2(1000))`
+  ]) {
+    try { await withConnection(conn => conn.execute(sql, [], { autoCommit: true })); }
+    catch (e) { if (e.errorNum !== 1430) console.error('[shopify] SHOPIFY_PHOTOS alter error:', e.message); }
+  }
 }
 
 // ---------- small helpers ----------
@@ -6154,28 +6099,58 @@ async function shNormalizePack(buffer) {
   }
 }
 
-// Cleans up the REAL front photo (background removed, straightened, white background).
-// The pack artwork is kept as photographed — nothing is drawn from scratch.
-async function shEditFrontPhoto(p, front) {
-  const prompt = `This is a real photograph of a retail product: "${p.title}". Turn it into a clean e-commerce product image of EXACTLY this pack.
-KEEP the pack itself exactly as photographed: the same artwork, photos, logos, lettering, colours, proportions and shape. Do NOT redraw, restyle, re-letter, translate, re-colour or add anything to the pack, and do not invent any part of it.
-ONLY change the surroundings: remove the background, hands, table, reflections and any other objects; straighten and square the pack so it faces the camera straight-on (no tilt, no perspective, no rotation); place it dead centre of a square frame on a pure white seamless background (#FFFFFF) with equal empty margins all round, scaled so the pack's longest side is exactly 85% of the frame (the same proportion for every product, whatever the pack shape); even soft studio lighting with no glare, no shadow other than a very faint contact shadow directly under the pack; sharp, high resolution, true colours.
-If an edge of the pack is cut off or hidden in the photo, keep it as it appears and do not make up artwork for it. Output one square 1:1 image.`;
-  const body = {
-    contents: [{ role: 'user', parts: [{ text: prompt }, { inlineData: { mimeType: front.mime || 'image/jpeg', data: Buffer.from(front.buffer).toString('base64') } }] }],
-    generationConfig: { responseModalities: ['TEXT', 'IMAGE'], imageConfig: { aspectRatio: '1:1' } }
-  };
+// ---- Picture clean-up with an automatic check --------------------------------------------------------
+// 1) Gemini tidies the REAL front photo (no price / expiry date / website watermark, only perfect words).
+// 2) The tidied picture is re-placed at the standard size (shNormalizePack).
+// 3) A second Gemini call READS the result and lists anything still wrong (price, date, watermark, gibberish
+//    words, changed artwork, cropped / tilted pack ...). If something is wrong the picture is redone with exact
+//    instructions, up to SH_IMAGE_MAX_TRIES times. A picture that never passes is kept for you to look at but is
+//    NOT sent to the website until you check it (Save / "Use this one" / "Send to website now").
+// Env vars: SH_IMAGE_MAX_TRIES (default 3, max 4)   SH_IMAGE_BUDGET_SEC (default 170: no new try is started when
+//           it could run past this many seconds in total for one product)
+const SH_IMG_MAX_TRIES = Math.min(4, Math.max(1, Number(process.env.SH_IMAGE_MAX_TRIES) || 3));
+const SH_IMG_BUDGET_MS = Math.max(60, Number(process.env.SH_IMAGE_BUDGET_SEC) || 170) * 1000;
+const SH_PIC_NOTE_TAG = 'Picture check: ';
+
+function shEditPrompt(p, fixes, hasPrevious) {
+  const retry = hasPrevious ? `
+THIS IS A RETRY. IMAGE 1 is the ORIGINAL photo (the only source of truth). IMAGE 2 is a previous attempt that was checked and REJECTED. Start again from IMAGE 1 and do not copy IMAGE 2's mistakes. The check found these problems, fix every one of them:
+${fixes.map((f, i) => (i + 1) + '. ' + f).join('\n')}
+` : '';
+  return `This is a real picture of a retail product: "${p.title}". Turn it into ONE clean, final e-commerce product image of EXACTLY this pack (the FRONT of the pack only).
+${retry}
+A. KEEP THE PACK AS PRINTED. Keep the same artwork, photos, brand logo, colours, proportions and shape, and every word and number that is part of the pack's own design. Never redraw, restyle, translate, re-colour or invent anything on the pack.
+
+B. REMOVE COMPLETELY (paint over them and restore the pack artwork or background colour underneath so it looks as if they were never there):
+ 1. EVERY PRICE: price tickets, price stickers, price-marker stamps, any "£" amount, "PMP", "was / now", and any offer, promo or shop label or flash added by a shop (not the manufacturer's own printed claims such as "New", "Vegan", "No added MSG", "Serves 4", which stay).
+ 2. EVERY DATE AND BATCH CODE: Best Before / BBE / Use By / Expiry / EXP / MFD / production dates, lot and batch numbers, inkjet or laser-printed codes, and the stamped patch they sit on (on the crimp, lid, base or label). No date or code of any kind may remain.
+ 3. EVERY SEMI-TRANSPARENT LOGO, WATERMARK OR SYMBOL laid over the picture by a website or shop, for example a Namaskar (praying hands) symbol, a Somaya's symbol or logo, a "Hallan" mark, or any faint overlay in a corner, along an edge or across the middle. These are NOT part of the pack. Remove them fully and rebuild the pack artwork beneath them. Do NOT remove the manufacturer's own brand logo that is printed on the pack.
+ 4. Hands, fingers, table, shelf, other products, shadows, reflections, glare, security tags, stickers and the background.
+
+C. EVERY WORD MUST BE PERFECT. Check every single word that remains on the pack. All text must be real, correctly spelled, sharp and exactly as printed on the original pack.
+ - If a word would come out garbled, misspelled, smeared or meaningless (for example "kjjs" or "ndds"), DELETE that word.
+ - If a garbled word sits inside a sentence or line, delete the WHOLE sentence or line, not just the word. Example: if "children harmful ndds" comes out wrong, remove all of "children harmful ndds".
+ - After deleting, fill the space with the surrounding pack artwork or background colour so the pack looks natural and complete.
+ - Never invent words, never guess letters. Tiny fine print or tiny tables that you cannot reproduce perfectly must be removed rather than drawn wrongly. Large legible text (brand, product name, flavour, pack size, claims) must stay exactly as on the pack.
+
+D. LAYOUT, IDENTICAL FOR EVERY PRODUCT. Straighten and square the pack so it faces the camera straight-on (no tilt, no perspective, no rotation, edges perfectly vertical and horizontal). Show the whole pack, nothing cropped. Place it dead centre of a square 1:1 frame on a pure white seamless background (#FFFFFF) with equal empty margins all round, scaled so the pack's longest side is exactly 85% of the frame. One pack only, no props, no border, no extra text, no watermark of your own. Even soft studio light, no glare, at most a very faint contact shadow directly under the pack. Sharp, high resolution, true colours.
+If an edge of the pack is cut off or hidden in the original, keep it as it appears and do not make up artwork for it. Output one square 1:1 image.`;
+}
+
+async function shGeminiImageOnce(prompt, images, label) {
+  const parts = [{ text: prompt }];
+  images.forEach(im => parts.push({ inlineData: { mimeType: im.mime || 'image/jpeg', data: Buffer.from(im.buffer).toString('base64') } }));
+  const body = { contents: [{ role: 'user', parts }], generationConfig: { responseModalities: ['TEXT', 'IMAGE'], imageConfig: { aspectRatio: '1:1' } } };
   let lastWhy = '';
   for (let attempt = 1; attempt <= 2; attempt++) {
-    const data = await shGeminiCall(GEMINI_IMAGE_MODEL, body, 'Tidying the front photo', 150000);
+    const data = await shGeminiCall(GEMINI_IMAGE_MODEL, body, label, 150000);
     const cand = data && data.candidates && data.candidates[0];
-    const parts = (cand && cand.content && cand.content.parts) || [];
-    for (const part of parts) {
+    const rp = (cand && cand.content && cand.content.parts) || [];
+    for (const part of rp) {
       const inl = part.inlineData || part.inline_data;
       if (inl && inl.data) {
-        const mime = inl.mimeType || inl.mime_type || 'image/png';
         const buffer = Buffer.from(inl.data, 'base64');
-        if (buffer.length > 2000) { const norm = await shNormalizePack(buffer); return norm || { buffer, mime }; }
+        if (buffer.length > 2000) return { buffer, mime: inl.mimeType || inl.mime_type || 'image/png' };
       }
     }
     lastWhy = (cand && cand.finishReason) || (data && data.promptFeedback && data.promptFeedback.blockReason) || 'no image in the reply';
@@ -6183,6 +6158,136 @@ If an edge of the pack is cut off or hidden in the photo, keep it as it appears 
     await shSleep(1500);
   }
   throw new Error('Gemini could not tidy the photo (' + lastWhy + ')');
+}
+
+// Second Gemini call: READ the tidied picture and report what is still wrong. Anything not positively OK counts as a problem.
+async function shCheckPicture(original, edited, title) {
+  const prompt = `You are a strict quality inspector for e-commerce product pictures. Product: "${title}".
+IMAGE 1 is the ORIGINAL photo. IMAGE 2 is the EDITED picture that will be published. Inspect IMAGE 2 closely (zoom in mentally on every part of the pack).
+
+First transcribe ALL the text you can see in IMAGE 2, line by line, exactly as it appears (including mistakes). Then judge it.
+
+Rules the edited picture must meet:
+- NO price of any kind (price stickers, "£" amounts, PMP, offer or promo labels added by a shop).
+- NO date or batch code of any kind (best before, use by, expiry, EXP, MFD, lot / batch numbers, printed codes).
+- NO semi-transparent logo, watermark or symbol laid over the picture (for example a Namaskar / praying-hands symbol, a Somaya's symbol or logo, a "Hallan" mark). The manufacturer's own printed brand logo is fine.
+- EVERY word must be a real, correctly spelled word that is also on the original pack. Any word that is gibberish, misspelled, smeared or invented (like "kjjs" or "ndds") is a fault. For each fault give the bad word and the COMPLETE printed line or sentence it sits in.
+- The pack artwork, colours and shape must match the original (apart from the removed items above). Text or artwork that exists only in IMAGE 2 is invented.
+- The whole pack must be visible (nothing cropped), upright and square to the camera (no tilt or perspective), alone (no hands or objects), centred on a plain white background.
+
+Reply with ONE JSON object only, no markdown fences, exactly these keys:
+{"all_text": ["line 1", "line 2"],
+ "price_or_offer_visible": false, "price_details": "",
+ "date_or_batch_code_visible": false, "date_details": "",
+ "overlay_logo_or_watermark_visible": false, "overlay_details": "",
+ "garbled_text": [{"text": "bad word", "line": "the complete line or sentence containing it"}],
+ "invented_or_changed_text": [{"text": "word", "line": "the complete line or sentence"}],
+ "pack_artwork_changed": false, "pack_cropped_or_cut_off": false, "pack_tilted_or_distorted": false,
+ "hands_or_other_objects_visible": false, "more_than_one_pack": false, "background_not_plain_white": false,
+ "summary": "one short sentence"}`;
+  const inline = im => ({ inlineData: { mimeType: im.mime || 'image/jpeg', data: Buffer.from(im.buffer).toString('base64') } });
+  const body = {
+    contents: [{ role: 'user', parts: [{ text: prompt }, { text: 'IMAGE 1 (ORIGINAL):' }, inline(original), { text: 'IMAGE 2 (EDITED, to be checked):' }, inline(edited)] }],
+    generationConfig: { temperature: 0, maxOutputTokens: 8192, responseMimeType: 'application/json' }
+  };
+  const data = await shGeminiCall(GEMINI_TEXT_MODEL, body, 'Checking the picture', 90000);
+  const text = shGeminiText(data);
+  if (!text) throw new Error('the checker returned nothing');
+  const j = shParseJsonLoose(text);
+  const yes = v => v === true || String(v).toLowerCase() === 'true';
+  const list = v => (Array.isArray(v) ? v : []).map(x => (typeof x === 'string' ? { text: x, line: x } : { text: shStr(x && x.text, 80), line: shStr(x && (x.line || x.sentence), 220) })).filter(x => x.text || x.line);
+  const issues = [], fixes = [];
+  if (yes(j.price_or_offer_visible)) { issues.push('a price / offer is still visible' + (j.price_details ? ' (' + shStr(j.price_details, 120) + ')' : '')); fixes.push('Remove EVERY price, price sticker, price marker and shop offer label' + (j.price_details ? ' (seen: ' + shStr(j.price_details, 120) + ')' : '') + ' and restore the pack artwork underneath.'); }
+  if (yes(j.date_or_batch_code_visible)) { issues.push('a date / batch code is still visible' + (j.date_details ? ' (' + shStr(j.date_details, 120) + ')' : '')); fixes.push('Remove EVERY best-before / expiry / production date and batch or lot code' + (j.date_details ? ' (seen: ' + shStr(j.date_details, 120) + ')' : '') + ' including the stamped patch, and restore the pack surface underneath.'); }
+  if (yes(j.overlay_logo_or_watermark_visible)) { issues.push('a transparent logo / watermark is still visible' + (j.overlay_details ? ' (' + shStr(j.overlay_details, 120) + ')' : '')); fixes.push('Remove the semi-transparent logo / watermark / symbol laid over the picture' + (j.overlay_details ? ' (seen: ' + shStr(j.overlay_details, 120) + ')' : '') + ' completely and rebuild the pack artwork beneath it. Keep only the manufacturer\'s own printed brand logo.'); }
+  const garbled = list(j.garbled_text), changed = list(j.invented_or_changed_text);
+  garbled.forEach(g => {
+    issues.push('unreadable text "' + (g.text || g.line) + '"');
+    fixes.push('Delete the garbled word "' + (g.text || g.line) + '"' + (g.line && g.line !== g.text ? ' AND delete the WHOLE line / sentence it belongs to: "' + g.line + '"' : '') + ', and fill the space naturally with the pack artwork or background colour.');
+  });
+  changed.forEach(g => {
+    issues.push('text that is not on the original pack "' + (g.text || g.line) + '"');
+    fixes.push('The text "' + (g.line || g.text) + '" does not match the original pack: delete that whole line / sentence (do not rewrite it) and fill the space naturally.');
+  });
+  if (yes(j.pack_artwork_changed)) { issues.push('the pack artwork / colours differ from the original'); fixes.push('Keep the pack artwork, colours and shape exactly as in IMAGE 1; do not redraw or restyle anything.'); }
+  if (yes(j.pack_cropped_or_cut_off)) { issues.push('the pack is cropped or cut off'); fixes.push('Show the whole pack inside the frame with equal white margins; nothing may be cut off.'); }
+  if (yes(j.pack_tilted_or_distorted)) { issues.push('the pack is tilted or distorted'); fixes.push('Straighten the pack completely: no tilt, no perspective, no rotation, edges perfectly vertical and horizontal.'); }
+  if (yes(j.hands_or_other_objects_visible)) { issues.push('a hand or another object is visible'); fixes.push('Remove every hand, finger and other object; show the single pack only.'); }
+  if (yes(j.more_than_one_pack)) { issues.push('more than one pack is shown'); fixes.push('Show exactly ONE pack.'); }
+  if (yes(j.background_not_plain_white)) { issues.push('the background is not plain white'); fixes.push('Make the whole background pure white (#FFFFFF), seamless, with no frame or border.'); }
+  return { ok: issues.length === 0, issues, fixes, summary: shStr(j.summary, 200) };
+}
+
+// Measures the final picture itself (needs sharp): exact size, white corners, pack size and centring.
+async function shCheckLayout(buffer) {
+  if (!sharpLib) return { ok: true, skipped: true, issues: [] };
+  const issues = [];
+  try {
+    const meta = await sharpLib(buffer).metadata();
+    if (meta.width !== SH_IMG_CANVAS || meta.height !== SH_IMG_CANVAS) issues.push('picture size is ' + meta.width + 'x' + meta.height + ', not ' + SH_IMG_CANVAS + 'x' + SH_IMG_CANVAS);
+    const { data, info } = await sharpLib(buffer).removeAlpha().raw().toBuffer({ resolveWithObject: true });
+    const lum = (x, y) => { const i = (y * info.width + x) * info.channels; return (data[i] + data[i + 1] + data[i + 2]) / 3; };
+    const m = 3, w = info.width - 1 - m, h = info.height - 1 - m;
+    if ([lum(m, m), lum(w, m), lum(m, h), lum(w, h)].some(v => v < 245)) issues.push('the picture corners are not pure white');
+    const t = await sharpLib(buffer).trim({ background: '#ffffff', threshold: 18 }).toBuffer({ resolveWithObject: true });
+    const bw = t.info.width, bh = t.info.height;
+    const fill = Math.max(bw, bh) / SH_IMG_CANVAS;
+    if (Math.abs(fill - SH_IMG_FILL) > 0.03) issues.push('the pack fills ' + Math.round(fill * 100) + '% of the frame instead of ' + Math.round(SH_IMG_FILL * 100) + '%');
+    if (typeof t.info.trimOffsetLeft === 'number' && typeof t.info.trimOffsetTop === 'number') {
+      const cx = (-t.info.trimOffsetLeft + bw / 2) / SH_IMG_CANVAS, cy = (-t.info.trimOffsetTop + bh / 2) / SH_IMG_CANVAS;
+      if (Math.abs(cx - 0.5) > 0.02 || Math.abs(cy - 0.5) > 0.02) issues.push('the pack is not centred in the frame');
+    }
+  } catch (e) {
+    console.error('[shopify] layout check could not run:', e.message);
+    return { ok: true, skipped: true, issues: [] };
+  }
+  return { ok: issues.length === 0, issues };
+}
+
+// Cleans up the REAL front photo and CHECKS the result. Returns { buffer, mime, qa:{ ok, attempts, issues[], warnings[] } }.
+// The pack artwork is kept as photographed - nothing is drawn from scratch.
+async function shEditFrontPhoto(p, front) {
+  const started = Date.now();
+  let best = null, prev = null, fixes = [], lastMs = 0, lastErr = null, tries = 0;
+  for (let attempt = 1; attempt <= SH_IMG_MAX_TRIES; attempt++) {
+    if (attempt > 1 && (Date.now() - started) + lastMs > SH_IMG_BUDGET_MS) { console.warn('[shopify] picture retries stopped: time budget used for stock ' + p.stockid); break; }
+    const t0 = Date.now();
+    tries = attempt;
+    let final = null, warnings = [], layout = { ok: true, issues: [] }, qa;
+    try {
+      const retry = !!(prev && fixes.length);
+      const raw = await shGeminiImageOnce(shEditPrompt(p, fixes, retry), retry ? [front, prev] : [front], retry ? 'Tidying the front photo (retry ' + attempt + ')' : 'Tidying the front photo');
+      const norm = await shNormalizePack(raw.buffer);
+      final = norm || raw;
+      if (norm) layout = await shCheckLayout(final.buffer);
+      else if (sharpLib) warnings.push('the picture could not be set to the standard size (pack edges not found)');
+    } catch (e) {
+      lastErr = e;
+      console.error('[shopify] picture attempt ' + attempt + ' for stock ' + p.stockid + ' failed:', e.message);
+      lastMs = Date.now() - t0;
+      continue;
+    }
+    let unverified = false;
+    try { qa = await shCheckPicture(front, final, p.title); }
+    catch (e) {
+      console.error('[shopify] picture check failed for stock ' + p.stockid + ':', e.message);
+      unverified = true;
+      qa = { ok: false, issues: ['the automatic picture check could not run (' + e.message + ')'], fixes: [] };
+    }
+    const issues = qa.issues.concat(layout.issues);
+    const ok = qa.ok && layout.ok;
+    const score = unverified ? 50 : issues.length;
+    const cand = { img: final, score, result: { ok, attempts: attempt, issues, warnings } };
+    if (!best || score < best.score) best = cand;
+    if (ok) { best = cand; break; }
+    if (unverified) break;     // another edit cannot fix a checker that did not run
+    fixes = qa.fixes.slice(0, 12);
+    prev = final;
+    lastMs = Date.now() - t0;
+  }
+  if (!best) throw (lastErr || new Error('Gemini could not tidy the photo'));
+  best.result.attempts = tries;
+  return { buffer: best.img.buffer, mime: best.img.mime, qa: best.result };
 }
 
 // Generate whatever is missing for one product (or redo a part when forced).
@@ -6196,13 +6301,16 @@ async function shGenerateOne(r, by, force, part) {
     const legacy = !!(existing && existing.description_html && !existing.has_image && !existing.image_source);   // made before photos were used: redo it from the photos
     const haveText = !!(existing && existing.description_html) && !legacy;
     const haveImage = !!(existing && existing.has_image);
-    const doText = (force && (part === 'all' || part === 'text')) || !haveText;
-    const doImage = (force && (part === 'all' || part === 'image')) || !haveImage;
+    // part says which piece this call is for: 'all' (default), 'text' or 'image'. The portal asks for the text and the
+    // picture in two separate calls so that neither request runs for too long.
+    const wantText = part === 'all' || part === 'text', wantImage = part === 'all' || part === 'image';
+    const doText = wantText && (force || !haveText);
+    const doImage = wantImage && (force || !haveImage);
     if (!doText && !doImage) return { status: 'cached', needs_review: !!(existing && existing.needs_review) };
 
     const photos = await shLoadPhotos(p.stockid, true);
     const front = photos.find(x => x.role === 'front') || photos[0];
-    if (!front) throw new Error('No photos yet — press the camera button on this product and take the FRONT (and the back / ingredients) of the pack first');
+    if (!front) throw new Error('No photos yet — open the camera button on this product: the website pictures load by themselves (or press "Import from website"), or take the FRONT (and the back / ingredients) of the pack first');
 
     let needsReview = !!(existing && existing.needs_review);
     if (doText) {
@@ -6215,21 +6323,44 @@ async function shGenerateOne(r, by, force, part) {
       }, { stamp: true });
       needsReview = t.needs_review;
     }
-    if (doImage) {
-      let img;
-      try { img = await shEditFrontPhoto(p, front); }
-      catch (e) {
-        // Could not tidy it: fall back to the real photo itself so the product still has a true picture
-        console.error('[shopify] photo tidy failed for stock ' + p.stockid + ':', e.message);
-        await shSaveContent(p.stockid, { image_mime: front.mime, image_data: front.buffer, image_source: 'original', image_model: null }, { stamp: true });
-        return { status: 'generated', needs_review: needsReview, note: 'Tidy-up failed — your original photo is used (' + e.message + ')' };
+    if (!doImage) return { status: 'generated', needs_review: needsReview };
+
+    // Records the result of the picture check in the review note (and the review flag) so the preview window shows it.
+    const noteAfterPicture = async (issuesText) => {
+      const cur = await shLoadContent(p.stockid, false);
+      const base = String((cur && cur.review_note) || '').replace(/\s*Picture check:[\s\S]*$/, '').trim();
+      const hadTag = /Picture check:/.test(String((cur && cur.review_note) || ''));
+      if (issuesText) {
+        await shSaveContent(p.stockid, { needs_review: 1, review_note: shStr((base ? base + ' ' : '') + SH_PIC_NOTE_TAG + issuesText, 900) });
+        return true;
       }
-      await shSaveContent(p.stockid, {
-        image_mime: img.mime, image_data: img.buffer, image_source: 'edited',
-        image_edited: img.buffer, image_edited_mime: img.mime, image_model: GEMINI_IMAGE_MODEL
-      }, { stamp: true });
+      if (hadTag) {
+        await shSaveContent(p.stockid, { needs_review: base ? 1 : 0, review_note: base || null });
+        return !!base;
+      }
+      return !!(cur && cur.needs_review);
+    };
+    let img;
+    try { img = await shEditFrontPhoto(p, front); }
+    catch (e) {
+      // Could not tidy it: the real photo is kept so the product still has a true picture, but it may show a price / date / watermark, so it is held back
+      console.error('[shopify] photo tidy failed for stock ' + p.stockid + ':', e.message);
+      await shSaveContent(p.stockid, { image_mime: front.mime, image_data: front.buffer, image_source: 'original', image_model: null }, { stamp: true });
+      const why = 'the picture could not be tidied (' + e.message + '). Your original photo is in use and may still show a price, date or watermark.';
+      const nr = await noteAfterPicture(why);
+      return { status: 'generated', needs_review: nr, hold_website: true, note: 'Picture not tidied — ' + e.message + '. Held back from the website until you check it.' };
     }
-    return { status: 'generated', needs_review: needsReview };
+    await shSaveContent(p.stockid, {
+      image_mime: img.mime, image_data: img.buffer, image_source: 'edited',
+      image_edited: img.buffer, image_edited_mime: img.mime, image_model: GEMINI_IMAGE_MODEL
+    }, { stamp: true });
+    if (img.qa.ok) {
+      needsReview = await noteAfterPicture('');
+      return { status: 'generated', needs_review: needsReview, picture_checked: true, note: img.qa.attempts > 1 ? 'Picture checked and corrected (attempt ' + img.qa.attempts + ')' : '' };
+    }
+    const why = img.qa.issues.join('; ') + ' (still found after ' + img.qa.attempts + ' attempt' + (img.qa.attempts === 1 ? '' : 's') + '). Check the tidied picture against your photo before it goes live.';
+    needsReview = await noteAfterPicture(why);
+    return { status: 'generated', needs_review: needsReview, hold_website: true, note: 'Picture needs your check: ' + img.qa.issues.slice(0, 3).join('; ') + '. Held back from the website until you check it.' };
   } finally {
     shGenInFlight.delete(p.stockid);
   }
@@ -6297,6 +6428,9 @@ app.post('/api/stock/shopify/generate', async (req, res) => {
   if (ids.length > SH_GEN_MAX_PER_REQUEST) return res.status(400).json({ error: 'Generate at most ' + SH_GEN_MAX_PER_REQUEST + ' products per request' });
   const force = !!(req.body && req.body.force);
   const part = ['text', 'image'].includes(req.body && req.body.part) ? req.body.part : 'all';
+  // defer_website: do not queue for the website after this call (the picture call that follows does it).
+  // queue_website: queue for the website after this call even when nothing new was generated (used by the picture call).
+  const deferWebsite = !!(req.body && req.body.defer_website), queueWebsite = !!(req.body && req.body.queue_website);
   const by = (req.portalUser && req.portalUser.name) || null;
   try {
     const binds = {};
@@ -6311,8 +6445,10 @@ app.post('/api/stock/shopify/generate', async (req, res) => {
         const out = await shGenerateOne(r, by, force, part);
         // Newly generated text/picture -> queue it for the website (PowerShell picks it up within ~2 min).
         // WOO_GENERATE_MODE: FULL (default) replaces the website's text/picture, FILL only fills blanks.
-        const queued = out.status === 'generated' ? await wooAutoQueue(id, by, WOO_GENERATE_MODE, 'generated') : false;
-        results.push({ stockid: id, ok: true, status: out.status, needs_review: !!out.needs_review, note: out.note || '', website_queued: queued });
+        // A picture that failed its check is held back: it is not sent to the website until someone looks at it.
+        const wantQueue = !out.hold_website && !deferWebsite && (out.status === 'generated' || queueWebsite);
+        const queued = wantQueue ? await wooAutoQueue(id, by, WOO_GENERATE_MODE, 'generated') : false;
+        results.push({ stockid: id, ok: true, status: out.status, needs_review: !!out.needs_review, note: out.note || '', website_queued: queued, held: !!out.hold_website, picture_checked: !!out.picture_checked });
       } catch (e) {
         console.error('[shopify] generate failed for stock ' + id + ':', e.message);
         results.push({ stockid: id, ok: false, error: e.message });
@@ -6378,12 +6514,22 @@ app.get('/api/stock/shopify/photos/:stockid', async (req, res) => {
   if (!Number.isFinite(id)) return res.status(400).json({ error: 'Bad stock id' });
   try {
     const rows = await withConnection(async conn => lower((await conn.execute(
-      `SELECT ID, ROLE, MIME, THUMB_DATA, CREATED_AT, CREATED_BY FROM SHOPIFY_PHOTOS WHERE STOCKID = :id
+      `SELECT ID, ROLE, MIME, THUMB_DATA, CREATED_AT, CREATED_BY, SOURCE FROM SHOPIFY_PHOTOS WHERE STOCKID = :id
         ORDER BY CASE ROLE WHEN 'front' THEN 0 WHEN 'back' THEN 1 WHEN 'nutrition' THEN 2 WHEN 'side' THEN 3 ELSE 4 END, ID`, { id })).rows));
-    res.json({ photos: rows.map(r => ({
-      id: Number(r.id), role: r.role, created_at: r.created_at, created_by: r.created_by || '',
-      thumb: r.thumb_data ? 'data:image/jpeg;base64,' + Buffer.from(r.thumb_data).toString('base64') : null
-    })) });
+    // what the website import did for this product (the PowerShell sync writes it)
+    let imp = null;
+    try {
+      imp = await withConnection(async conn => lower((await conn.execute(
+        `SELECT STATUS, MESSAGE, IMPORTED, FINISHED_AT FROM WOO_PHOTO_IMPORT WHERE STOCKID = :id`, { id })).rows)[0] || null);
+    } catch (_) { imp = null; }
+    res.json({
+      photos: rows.map(r => ({
+        id: Number(r.id), role: r.role, created_at: r.created_at, created_by: r.created_by || '',
+        source: r.source === 'website' ? 'website' : 'camera',
+        thumb: r.thumb_data ? 'data:image/jpeg;base64,' + Buffer.from(r.thumb_data).toString('base64') : null
+      })),
+      import: imp ? { status: imp.status, message: imp.message || '', imported: Number(imp.imported) || 0, finished_at: imp.finished_at } : null
+    });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 // Add one photo. Body: { role?, mime, data (base64 of the picture), thumb (base64 of a small version) }
@@ -6416,13 +6562,32 @@ app.post('/api/stock/shopify/photos/:stockid', async (req, res) => {
     res.json({ ok: true, ...out });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
+// Ask for the website (WordPress) pictures of this product to be copied in as FRONT (1st picture) and BACK (2nd picture).
+// Hallan-WooSync.ps1 does the copying within about a minute; pictures already here (or whose role is already filled) are left alone.
+app.post('/api/stock/shopify/photos/:stockid/import-website', async (req, res) => {
+  const id = Number(req.params.stockid);
+  if (!Number.isFinite(id)) return res.status(400).json({ error: 'Bad stock id' });
+  const by = (req.portalUser && req.portalUser.name) || null;
+  try {
+    await withConnection(conn => conn.execute(
+      `MERGE INTO WOO_PHOTO_IMPORT t USING (SELECT :id AS STOCKID FROM dual) s ON (t.STOCKID = s.STOCKID)
+       WHEN MATCHED THEN UPDATE SET t.STATUS = 'PENDING', t.REQUESTED_AT = SYSTIMESTAMP, t.REQUESTED_BY = :byu, t.FINISHED_AT = NULL, t.MESSAGE = NULL
+       WHEN NOT MATCHED THEN INSERT (STOCKID, STATUS, REQUESTED_BY) VALUES (s.STOCKID, 'PENDING', :byu2)`,
+      { id, byu: by, byu2: by }, { autoCommit: true }));
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
 // Change what a photo shows (front / back / nutrition / side / other)
 app.put('/api/stock/shopify/photos/:stockid/:photoId', async (req, res) => {
   const id = Number(req.params.stockid), pid = Number(req.params.photoId);
   const role = req.body && req.body.role;
   if (!Number.isFinite(id) || !Number.isFinite(pid) || !SH_PHOTO_ROLES.includes(role)) return res.status(400).json({ error: 'Bad request' });
   try {
-    await withConnection(conn => conn.execute(`UPDATE SHOPIFY_PHOTOS SET ROLE = :role WHERE ID = :pid AND STOCKID = :id`, { role, pid, id }, { autoCommit: true }));
+    await withConnection(async conn => {
+      // only one FRONT per product: the photo that was the front becomes the back (same commit)
+      if (role === 'front') await conn.execute(`UPDATE SHOPIFY_PHOTOS SET ROLE = 'back' WHERE STOCKID = :id AND ROLE = 'front' AND ID <> :pid`, { id, pid });
+      await conn.execute(`UPDATE SHOPIFY_PHOTOS SET ROLE = :role WHERE ID = :pid AND STOCKID = :id`, { role, pid, id }, { autoCommit: true });
+    });
     res.json({ ok: true });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
@@ -6450,6 +6615,14 @@ app.post('/api/stock/shopify/picture', async (req, res) => {
       if (!c || !c.edited) return res.status(400).json({ error: 'There is no tidied-up picture yet — press Regenerate picture' });
       await shSaveContent(id, { image_mime: c.edited.mime, image_data: c.edited.buffer, image_source: 'edited' });
     }
+    // Choosing a picture yourself means you have looked at it: clear a "Picture check" warning left by the automatic check
+    try {
+      const cur = await shLoadContent(id, false);
+      if (cur && /Picture check:/.test(cur.review_note || '')) {
+        const base = String(cur.review_note).replace(/\s*Picture check:[\s\S]*$/, '').trim();
+        await shSaveContent(id, { needs_review: base ? 1 : 0, review_note: base || null });
+      }
+    } catch (e) { console.error('[shopify] could not clear the picture note:', e.message); }
     await wooAutoQueue(id, (req.portalUser && req.portalUser.name) || null, 'FULL', 'picture-chosen');
     res.json({ ok: true, source });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
