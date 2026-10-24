@@ -5675,7 +5675,12 @@ app.post('/api/stock/shopify/push', async (req, res) => {
 //                              Set 0 to switch it off (cheaper, but less accurate).
 // ====================================================================
 const GEMINI_TEXT_MODEL = (process.env.GEMINI_CONTENT_MODEL || 'gemini-3.5-flash').trim();
-const GEMINI_IMAGE_MODEL = (process.env.GEMINI_IMAGE_MODEL || 'gemini-3.1-flash-image').trim();
+// Picture model: Nano Banana Pro (gemini-3-pro-image) has the most accurate text rendering and follows long instructions best.
+// If it is unavailable the picture falls back to Nano Banana 2.1 (gemini-nano-banana-2.1). gemini-3.1-flash-image is deprecated.
+// Set GEMINI_IMAGE_MODEL / GEMINI_IMAGE_FALLBACK on Render to change them (an old GEMINI_IMAGE_MODEL value there overrides this default).
+const GEMINI_IMAGE_MODEL = (process.env.GEMINI_IMAGE_MODEL || 'gemini-3-pro-image').trim();
+const GEMINI_IMAGE_FALLBACK = (process.env.GEMINI_IMAGE_FALLBACK || 'gemini-nano-banana-2.1').trim();
+const GEMINI_IMAGE_REQUEST_SIZE = (process.env.SH_IMAGE_REQUEST_SIZE || '2K').trim();   // size Gemini draws at (1K / 2K / 4K); it is scaled down to the final size afterwards
 const GEMINI_CONTENT_GROUNDING = !['0', 'false', 'no', 'off'].includes(String(process.env.GEMINI_CONTENT_GROUNDING || '1').trim().toLowerCase());
 const SH_GEN_MAX_PER_REQUEST = 2;
 const shGenInFlight = new Set();
@@ -6077,10 +6082,55 @@ let sharpLib = null;
 try { sharpLib = require('sharp'); }
 catch (e) { console.warn('[shopify] the "sharp" package is not installed, so product pictures are NOT size-normalised. Run: npm install sharp'); }
 
+// Whitens a grey band that floats BELOW the pack with white space between (the "ground shadow" that AI models like to add).
+// A shadow that touches the pack is left to the model and the automatic check.
+async function shRemoveFloatingShadow(flat) {
+  try {
+    const meta = await sharpLib(flat).metadata();
+    const W = 400, scale = W / meta.width;
+    const { data, info } = await sharpLib(flat).resize({ width: W }).removeAlpha().raw().toBuffer({ resolveWithObject: true });
+    const rows = info.height, ch = info.channels;
+    const mass = new Array(rows).fill(0), sat = new Array(rows).fill(0);
+    for (let y = 0; y < rows; y++) {
+      for (let x = 0; x < W; x++) {
+        const i = (y * W + x) * ch, r = data[i], g = data[i + 1], b = data[i + 2];
+        if ((r + g + b) / 3 < 238) { mass[y]++; const mx = Math.max(r, g, b); sat[y] += mx ? (mx - Math.min(r, g, b)) / mx : 0; }
+      }
+    }
+    const gap = Math.max(4, Math.round(rows * 0.015)), segs = [];
+    let cur = null, empty = 0;
+    for (let y = 0; y < rows; y++) {
+      if (mass[y] >= 2) {
+        if (cur && empty >= gap) { segs.push(cur); cur = null; }
+        if (!cur) cur = { start: y, end: y, px: 0, sat: 0 };
+        cur.end = y; cur.px += mass[y]; cur.sat += sat[y]; empty = 0;
+      } else if (cur) empty++;
+    }
+    if (cur) segs.push(cur);
+    if (segs.length < 2) return flat;
+    const main = segs.reduce((m, x) => (x.px > m.px ? x : m), segs[0]);
+    const overlays = [];
+    for (const sg of segs) {
+      if (sg === main || sg.start <= main.end) continue;                       // only bands below the pack
+      if (sg.px < main.px * 0.15 && sg.sat / sg.px < 0.15) {                   // small and grey = a shadow
+        const top = Math.max(0, Math.floor(sg.start / scale) - 3), bottom = Math.min(meta.height, Math.ceil((sg.end + 1) / scale) + 3);
+        overlays.push({ input: { create: { width: meta.width, height: bottom - top, channels: 3, background: '#ffffff' } }, top, left: 0 });
+      }
+    }
+    if (!overlays.length) return flat;
+    console.log('[shopify] removed a floating shadow below the pack (' + overlays.length + ' band)');
+    return await sharpLib(flat).composite(overlays).toBuffer();
+  } catch (e) {
+    console.error('[shopify] shadow clean-up skipped:', e.message);
+    return flat;
+  }
+}
+
 async function shNormalizePack(buffer) {
   if (!sharpLib) return null;
   try {
-    const flat = await sharpLib(buffer).flatten({ background: '#ffffff' }).toBuffer();
+    let flat = await sharpLib(buffer).flatten({ background: '#ffffff' }).toBuffer();
+    flat = await shRemoveFloatingShadow(flat);
     const meta = await sharpLib(flat).metadata();
     const { data, info } = await sharpLib(flat).trim({ background: '#ffffff', threshold: 18 }).toBuffer({ resolveWithObject: true });
     const big = Math.max(meta.width, meta.height), found = Math.max(info.width, info.height);
@@ -6106,64 +6156,108 @@ async function shNormalizePack(buffer) {
 //    words, changed artwork, cropped / tilted pack ...). If something is wrong the picture is redone with exact
 //    instructions, up to SH_IMAGE_MAX_TRIES times. A picture that never passes is kept for you to look at but is
 //    NOT sent to the website until you check it (Save / "Use this one" / "Send to website now").
-// Env vars: SH_IMAGE_MAX_TRIES (default 3, max 4)   SH_IMAGE_BUDGET_SEC (default 170: no new try is started when
+// Env vars: SH_IMAGE_MAX_TRIES (default 3, max 4)   SH_IMAGE_BUDGET_SEC (default 240: no new try is started when
 //           it could run past this many seconds in total for one product)
 const SH_IMG_MAX_TRIES = Math.min(4, Math.max(1, Number(process.env.SH_IMAGE_MAX_TRIES) || 3));
-const SH_IMG_BUDGET_MS = Math.max(60, Number(process.env.SH_IMAGE_BUDGET_SEC) || 170) * 1000;
+const SH_IMG_BUDGET_MS = Math.max(60, Number(process.env.SH_IMAGE_BUDGET_SEC) || 240) * 1000;
 const SH_PIC_NOTE_TAG = 'Picture check: ';
 
-function shEditPrompt(p, fixes, hasPrevious) {
+function shEditPrompt(p, fixes, hasPrevious, safeMode) {
   const retry = hasPrevious ? `
 THIS IS A RETRY. IMAGE 1 is the ORIGINAL photo (the only source of truth). IMAGE 2 is a previous attempt that was checked and REJECTED. Start again from IMAGE 1 and do not copy IMAGE 2's mistakes. The check found these problems, fix every one of them:
 ${fixes.map((f, i) => (i + 1) + '. ' + f).join('\n')}
 ` : '';
+  const safe = safeMode ? `
+SAFE MODE (the earlier attempts could not print the small text cleanly): delete ALL small and medium-sized text, every line of fine print, every multi-language line, every barcode and every number or code on the pack front, and fill those areas with the pack's own background colour or artwork. Keep ONLY the large brand name, the product name and the pack size, and only if you can draw them perfectly sharp and correctly spelled. A clean pack with less text is far better than any blurry or wrong word.
+` : '';
   return `This is a real picture of a retail product: "${p.title}". Turn it into ONE clean, final e-commerce product image of EXACTLY this pack (the FRONT of the pack only).
-${retry}
-A. KEEP THE PACK AS PRINTED. Keep the same artwork, photos, brand logo, colours, proportions and shape, and every word and number that is part of the pack's own design. Never redraw, restyle, translate, re-colour or invent anything on the pack.
+${retry}${safe}
+A. KEEP THE PACK AS PRINTED. Keep the same artwork, photos, brand logo, colours, proportions and shape, and every large word that is part of the pack's own design. Never redraw, restyle, translate, re-colour or invent anything on the pack.
 
 B. REMOVE COMPLETELY (paint over them and restore the pack artwork or background colour underneath so it looks as if they were never there):
  1. EVERY PRICE: price tickets, price stickers, price-marker stamps, any "£" amount, "PMP", "was / now", and any offer, promo or shop label or flash added by a shop (not the manufacturer's own printed claims such as "New", "Vegan", "No added MSG", "Serves 4", which stay).
  2. EVERY DATE AND BATCH CODE: Best Before / BBE / Use By / Expiry / EXP / MFD / production dates, lot and batch numbers, inkjet or laser-printed codes, and the stamped patch they sit on (on the crimp, lid, base or label). No date or code of any kind may remain.
  3. EVERY SEMI-TRANSPARENT LOGO, WATERMARK OR SYMBOL laid over the picture by a website or shop, for example a Namaskar (praying hands) symbol, a Somaya's symbol or logo, a "Hallan" mark, or any faint overlay in a corner, along an edge or across the middle. These are NOT part of the pack. Remove them fully and rebuild the pack artwork beneath them. Do NOT remove the manufacturer's own brand logo that is printed on the pack.
- 4. Hands, fingers, table, shelf, other products, shadows, reflections, glare, security tags, stickers and the background.
+ 4. Hands, fingers, table, shelf, other products, security tags, stickers and the background.
+ 5. EVERY SHADOW AND REFLECTION: no ground shadow, drop shadow, cast shadow, contact shadow or reflection anywhere - nothing under, behind or beside the pack, no grey patch or smudge on the white. The pack must not look like it floats above a shadow: it is a clean flat-on cut-out and everything around it is perfectly flat pure white (#FFFFFF).
 
-C. EVERY WORD MUST BE PERFECT. Check every single word that remains on the pack. All text must be real, correctly spelled, sharp and exactly as printed on the original pack.
- - If a word would come out garbled, misspelled, smeared or meaningless (for example "kjjs" or "ndds"), DELETE that word.
+C. EVERY WORD MUST BE PERFECT. Check every single word that remains on the pack. All text must be real, correctly spelled, sharp, crisp and exactly as printed on the original pack.
+ - If a word would come out garbled, misspelled, smeared, soft, blurry or meaningless (for example "kjjs" or "ndds"), DELETE that word.
  - If a garbled word sits inside a sentence or line, delete the WHOLE sentence or line, not just the word. Example: if "children harmful ndds" comes out wrong, remove all of "children harmful ndds".
  - After deleting, fill the space with the surrounding pack artwork or background colour so the pack looks natural and complete.
- - Never invent words, never guess letters. Tiny fine print or tiny tables that you cannot reproduce perfectly must be removed rather than drawn wrongly. Large legible text (brand, product name, flavour, pack size, claims) must stay exactly as on the pack.
+ - Never invent words, never guess letters. Tiny fine print, multi-language small print, small tables and barcodes (with their digits) must be reproduced perfectly sharp or removed completely: if you cannot draw every letter and digit crisply, remove that whole block. Large legible text (brand, product name, flavour, pack size, claims) must stay exactly as on the pack.
 
-D. LAYOUT, IDENTICAL FOR EVERY PRODUCT. Straighten and square the pack so it faces the camera straight-on (no tilt, no perspective, no rotation, edges perfectly vertical and horizontal). Show the whole pack, nothing cropped. Place it dead centre of a square 1:1 frame on a pure white seamless background (#FFFFFF) with equal empty margins all round, scaled so the pack's longest side is exactly 85% of the frame. One pack only, no props, no border, no extra text, no watermark of your own. Even soft studio light, no glare, at most a very faint contact shadow directly under the pack. Sharp, high resolution, true colours.
+D. LAYOUT, IDENTICAL FOR EVERY PRODUCT. Straighten and square the pack so it faces the camera straight-on (no tilt, no perspective, no rotation, edges perfectly vertical and horizontal). Show the whole pack, nothing cropped. Place it dead centre of a square 1:1 frame on a pure white seamless background (#FFFFFF) with equal empty margins all round, scaled so the pack's longest side is exactly 85% of the frame. One pack only, no props, no border, no extra text, no watermark of your own. Even soft studio light on the pack, no glare, NO shadow of any kind. Sharp, high resolution, true colours.
 If an edge of the pack is cut off or hidden in the original, keep it as it appears and do not make up artwork for it. Output one square 1:1 image.`;
 }
 
 async function shGeminiImageOnce(prompt, images, label) {
   const parts = [{ text: prompt }];
   images.forEach(im => parts.push({ inlineData: { mimeType: im.mime || 'image/jpeg', data: Buffer.from(im.buffer).toString('base64') } }));
-  const body = { contents: [{ role: 'user', parts }], generationConfig: { responseModalities: ['TEXT', 'IMAGE'], imageConfig: { aspectRatio: '1:1' } } };
-  let lastWhy = '';
-  for (let attempt = 1; attempt <= 2; attempt++) {
-    const data = await shGeminiCall(GEMINI_IMAGE_MODEL, body, label, 150000);
-    const cand = data && data.candidates && data.candidates[0];
-    const rp = (cand && cand.content && cand.content.parts) || [];
-    for (const part of rp) {
-      const inl = part.inlineData || part.inline_data;
-      if (inl && inl.data) {
-        const buffer = Buffer.from(inl.data, 'base64');
-        if (buffer.length > 2000) return { buffer, mime: inl.mimeType || inl.mime_type || 'image/png' };
+  const models = [GEMINI_IMAGE_MODEL];
+  if (GEMINI_IMAGE_FALLBACK && GEMINI_IMAGE_FALLBACK !== GEMINI_IMAGE_MODEL) models.push(GEMINI_IMAGE_FALLBACK);
+  let lastWhy = '', lastErr = null;
+  for (const model of models) {
+    let withSize = !!GEMINI_IMAGE_REQUEST_SIZE;
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const imageConfig = { aspectRatio: '1:1' };
+      if (withSize) imageConfig.imageSize = GEMINI_IMAGE_REQUEST_SIZE;
+      const body = { contents: [{ role: 'user', parts }], generationConfig: { responseModalities: ['TEXT', 'IMAGE'], imageConfig } };
+      let data;
+      try { data = await shGeminiCall(model, body, label, 180000); }
+      catch (e) {
+        lastErr = e;
+        if (withSize && /imageSize|image_size|image size/i.test(e.message)) { withSize = false; attempt--; continue; }   // this model does not take a size: ask without it
+        console.error('[shopify] picture model ' + model + ' failed:', e.message);
+        break;                                                                                                      // try the next model
       }
+      const cand = data && data.candidates && data.candidates[0];
+      const rp = (cand && cand.content && cand.content.parts) || [];
+      for (const part of rp) {
+        const inl = part.inlineData || part.inline_data;
+        if (inl && inl.data) {
+          const buffer = Buffer.from(inl.data, 'base64');
+          if (buffer.length > 2000) return { buffer, mime: inl.mimeType || inl.mime_type || 'image/png', model };
+        }
+      }
+      lastWhy = (cand && cand.finishReason) || (data && data.promptFeedback && data.promptFeedback.blockReason) || 'no image in the reply';
+      console.error('[shopify] gemini photo edit', model, 'attempt', attempt, 'gave no image:', lastWhy);
+      await shSleep(1500);
     }
-    lastWhy = (cand && cand.finishReason) || (data && data.promptFeedback && data.promptFeedback.blockReason) || 'no image in the reply';
-    console.error('[shopify] gemini photo edit attempt', attempt, 'gave no image:', lastWhy);
-    await shSleep(1500);
   }
-  throw new Error('Gemini could not tidy the photo (' + lastWhy + ')');
+  throw new Error('Gemini could not tidy the photo (' + (lastWhy || (lastErr && lastErr.message) || 'unknown') + ')');
+}
+
+// Zoomed crops of the pack (needs sharp) so the checker can read tiny print that the full picture hides.
+async function shQaTiles(buffer) {
+  if (!sharpLib) return [];
+  try {
+    const flat = await sharpLib(buffer).flatten({ background: '#ffffff' }).toBuffer();
+    const t = await sharpLib(flat).trim({ background: '#ffffff', threshold: 18 }).toBuffer({ resolveWithObject: true });
+    const w = t.info.width, h = t.info.height;
+    if (w < 200 || h < 200) return [];
+    const cols = 2, rows = h > w * 1.3 ? 3 : 2;
+    const tw = Math.min(w, Math.round(w / cols * 1.2)), th = Math.min(h, Math.round(h / rows * 1.2));
+    const names = rows === 3 ? ['top', 'middle', 'bottom'] : ['top', 'bottom'], sides = ['left', 'right'];
+    const out = [];
+    for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
+      const left = Math.round((w - tw) * c / (cols - 1)), top = Math.round((h - th) * r / (rows - 1));
+      const buf = await sharpLib(t.data).extract({ left, top, width: tw, height: th })
+        .resize({ width: 1024, height: 1024, fit: 'inside', kernel: 'lanczos3' }).jpeg({ quality: 92 }).toBuffer();
+      out.push({ label: names[r] + '-' + sides[c], buffer: buf, mime: 'image/jpeg' });
+    }
+    return out;
+  } catch (e) {
+    console.error('[shopify] zoom crops for the check skipped:', e.message);
+    return [];
+  }
 }
 
 // Second Gemini call: READ the tidied picture and report what is still wrong. Anything not positively OK counts as a problem.
 async function shCheckPicture(original, edited, title) {
+  const tiles = await shQaTiles(edited.buffer);
   const prompt = `You are a strict quality inspector for e-commerce product pictures. Product: "${title}".
-IMAGE 1 is the ORIGINAL photo. IMAGE 2 is the EDITED picture that will be published. Inspect IMAGE 2 closely (zoom in mentally on every part of the pack).
+IMAGE 1 is the ORIGINAL photo. IMAGE 2 is the EDITED picture that will be published.${tiles.length ? ' After them come ' + tiles.length + ' ZOOMED CROPS of IMAGE 2 (labelled) so you can read the tiny print. Use them: read every line in them.' : ''} Inspect IMAGE 2 very closely.
 
 First transcribe ALL the text you can see in IMAGE 2, line by line, exactly as it appears (including mistakes). Then judge it.
 
@@ -6171,7 +6265,8 @@ Rules the edited picture must meet:
 - NO price of any kind (price stickers, "£" amounts, PMP, offer or promo labels added by a shop).
 - NO date or batch code of any kind (best before, use by, expiry, EXP, MFD, lot / batch numbers, printed codes).
 - NO semi-transparent logo, watermark or symbol laid over the picture (for example a Namaskar / praying-hands symbol, a Somaya's symbol or logo, a "Hallan" mark). The manufacturer's own printed brand logo is fine.
-- EVERY word must be a real, correctly spelled word that is also on the original pack. Any word that is gibberish, misspelled, smeared or invented (like "kjjs" or "ndds") is a fault. For each fault give the bad word and the COMPLETE printed line or sentence it sits in.
+- NO shadow or reflection of any kind: no grey shadow under, behind or beside the pack, no floating-above-a-shadow look, no grey smudge on the white background.
+- EVERY word must be a real, correctly spelled word that is also on the original pack AND must be sharp enough to read with certainty. Any word or line that is gibberish, misspelled, smeared, soft, blurry, too small to read with certainty, or invented (like "kjjs" or "ndds", or a barcode whose digits are not crisp) is a fault. For each fault give the bad word and the COMPLETE printed line or sentence it sits in (for a barcode give the digits line).
 - The pack artwork, colours and shape must match the original (apart from the removed items above). Text or artwork that exists only in IMAGE 2 is invented.
 - The whole pack must be visible (nothing cropped), upright and square to the camera (no tilt or perspective), alone (no hands or objects), centred on a plain white background.
 
@@ -6180,17 +6275,17 @@ Reply with ONE JSON object only, no markdown fences, exactly these keys:
  "price_or_offer_visible": false, "price_details": "",
  "date_or_batch_code_visible": false, "date_details": "",
  "overlay_logo_or_watermark_visible": false, "overlay_details": "",
+ "shadow_or_reflection_visible": false, "shadow_details": "",
  "garbled_text": [{"text": "bad word", "line": "the complete line or sentence containing it"}],
  "invented_or_changed_text": [{"text": "word", "line": "the complete line or sentence"}],
  "pack_artwork_changed": false, "pack_cropped_or_cut_off": false, "pack_tilted_or_distorted": false,
  "hands_or_other_objects_visible": false, "more_than_one_pack": false, "background_not_plain_white": false,
  "summary": "one short sentence"}`;
   const inline = im => ({ inlineData: { mimeType: im.mime || 'image/jpeg', data: Buffer.from(im.buffer).toString('base64') } });
-  const body = {
-    contents: [{ role: 'user', parts: [{ text: prompt }, { text: 'IMAGE 1 (ORIGINAL):' }, inline(original), { text: 'IMAGE 2 (EDITED, to be checked):' }, inline(edited)] }],
-    generationConfig: { temperature: 0, maxOutputTokens: 8192, responseMimeType: 'application/json' }
-  };
-  const data = await shGeminiCall(GEMINI_TEXT_MODEL, body, 'Checking the picture', 90000);
+  const parts = [{ text: prompt }, { text: 'IMAGE 1 (ORIGINAL):' }, inline(original), { text: 'IMAGE 2 (EDITED, to be checked):' }, inline(edited)];
+  tiles.forEach(t => { parts.push({ text: 'ZOOMED CROP of IMAGE 2, ' + t.label + ' part of the pack:' }); parts.push(inline(t)); });
+  const body = { contents: [{ role: 'user', parts }], generationConfig: { temperature: 0, maxOutputTokens: 8192, responseMimeType: 'application/json' } };
+  const data = await shGeminiCall(GEMINI_TEXT_MODEL, body, 'Checking the picture', 120000);
   const text = shGeminiText(data);
   if (!text) throw new Error('the checker returned nothing');
   const j = shParseJsonLoose(text);
@@ -6200,10 +6295,11 @@ Reply with ONE JSON object only, no markdown fences, exactly these keys:
   if (yes(j.price_or_offer_visible)) { issues.push('a price / offer is still visible' + (j.price_details ? ' (' + shStr(j.price_details, 120) + ')' : '')); fixes.push('Remove EVERY price, price sticker, price marker and shop offer label' + (j.price_details ? ' (seen: ' + shStr(j.price_details, 120) + ')' : '') + ' and restore the pack artwork underneath.'); }
   if (yes(j.date_or_batch_code_visible)) { issues.push('a date / batch code is still visible' + (j.date_details ? ' (' + shStr(j.date_details, 120) + ')' : '')); fixes.push('Remove EVERY best-before / expiry / production date and batch or lot code' + (j.date_details ? ' (seen: ' + shStr(j.date_details, 120) + ')' : '') + ' including the stamped patch, and restore the pack surface underneath.'); }
   if (yes(j.overlay_logo_or_watermark_visible)) { issues.push('a transparent logo / watermark is still visible' + (j.overlay_details ? ' (' + shStr(j.overlay_details, 120) + ')' : '')); fixes.push('Remove the semi-transparent logo / watermark / symbol laid over the picture' + (j.overlay_details ? ' (seen: ' + shStr(j.overlay_details, 120) + ')' : '') + ' completely and rebuild the pack artwork beneath it. Keep only the manufacturer\'s own printed brand logo.'); }
+  if (yes(j.shadow_or_reflection_visible)) { issues.push('a shadow / reflection is visible' + (j.shadow_details ? ' (' + shStr(j.shadow_details, 120) + ')' : '')); fixes.push('Remove every shadow and reflection' + (j.shadow_details ? ' (seen: ' + shStr(j.shadow_details, 120) + ')' : '') + ': the pack is a flat-on cut-out on perfectly flat pure white with NO shadow under, behind or beside it.'); }
   const garbled = list(j.garbled_text), changed = list(j.invented_or_changed_text);
   garbled.forEach(g => {
     issues.push('unreadable text "' + (g.text || g.line) + '"');
-    fixes.push('Delete the garbled word "' + (g.text || g.line) + '"' + (g.line && g.line !== g.text ? ' AND delete the WHOLE line / sentence it belongs to: "' + g.line + '"' : '') + ', and fill the space naturally with the pack artwork or background colour.');
+    fixes.push('Delete the garbled / blurry word "' + (g.text || g.line) + '"' + (g.line && g.line !== g.text ? ' AND delete the WHOLE line / sentence it belongs to: "' + g.line + '"' : '') + ', and fill the space naturally with the pack artwork or background colour.');
   });
   changed.forEach(g => {
     issues.push('text that is not on the original pack "' + (g.text || g.line) + '"');
@@ -6215,7 +6311,7 @@ Reply with ONE JSON object only, no markdown fences, exactly these keys:
   if (yes(j.hands_or_other_objects_visible)) { issues.push('a hand or another object is visible'); fixes.push('Remove every hand, finger and other object; show the single pack only.'); }
   if (yes(j.more_than_one_pack)) { issues.push('more than one pack is shown'); fixes.push('Show exactly ONE pack.'); }
   if (yes(j.background_not_plain_white)) { issues.push('the background is not plain white'); fixes.push('Make the whole background pure white (#FFFFFF), seamless, with no frame or border.'); }
-  return { ok: issues.length === 0, issues, fixes, summary: shStr(j.summary, 200) };
+  return { ok: issues.length === 0, issues, fixes, textFault: garbled.length + changed.length > 0, summary: shStr(j.summary, 200) };
 }
 
 // Measures the final picture itself (needs sharp): exact size, white corners, pack size and centring.
@@ -6244,19 +6340,23 @@ async function shCheckLayout(buffer) {
   return { ok: issues.length === 0, issues };
 }
 
-// Cleans up the REAL front photo and CHECKS the result. Returns { buffer, mime, qa:{ ok, attempts, issues[], warnings[] } }.
-// The pack artwork is kept as photographed - nothing is drawn from scratch.
+// Cleans up the REAL front photo and CHECKS the result. Returns { buffer, mime, model, qa:{ ok, attempts, issues[], warnings[] } }.
+// The pack artwork is kept as photographed - nothing is drawn from scratch. When text still comes out wrong after the
+// first try, the next try runs in "safe mode": all small print is removed and only the big brand / product name stays.
 async function shEditFrontPhoto(p, front) {
   const started = Date.now();
-  let best = null, prev = null, fixes = [], lastMs = 0, lastErr = null, tries = 0;
+  let best = null, prev = null, fixes = [], lastMs = 0, lastErr = null, tries = 0, textFault = false;
   for (let attempt = 1; attempt <= SH_IMG_MAX_TRIES; attempt++) {
     if (attempt > 1 && (Date.now() - started) + lastMs > SH_IMG_BUDGET_MS) { console.warn('[shopify] picture retries stopped: time budget used for stock ' + p.stockid); break; }
     const t0 = Date.now();
     tries = attempt;
-    let final = null, warnings = [], layout = { ok: true, issues: [] }, qa;
+    let final = null, warnings = [], layout = { ok: true, issues: [] }, qa, model = GEMINI_IMAGE_MODEL;
     try {
       const retry = !!(prev && fixes.length);
-      const raw = await shGeminiImageOnce(shEditPrompt(p, fixes, retry), retry ? [front, prev] : [front], retry ? 'Tidying the front photo (retry ' + attempt + ')' : 'Tidying the front photo');
+      const safe = retry && textFault;
+      const raw = await shGeminiImageOnce(shEditPrompt(p, fixes, retry, safe), retry ? [front, prev] : [front],
+        retry ? 'Tidying the front photo (retry ' + attempt + (safe ? ', safe mode' : '') + ')' : 'Tidying the front photo');
+      model = raw.model || model;
       const norm = await shNormalizePack(raw.buffer);
       final = norm || raw;
       if (norm) layout = await shCheckLayout(final.buffer);
@@ -6272,22 +6372,23 @@ async function shEditFrontPhoto(p, front) {
     catch (e) {
       console.error('[shopify] picture check failed for stock ' + p.stockid + ':', e.message);
       unverified = true;
-      qa = { ok: false, issues: ['the automatic picture check could not run (' + e.message + ')'], fixes: [] };
+      qa = { ok: false, issues: ['the automatic picture check could not run (' + e.message + ')'], fixes: [], textFault: false };
     }
     const issues = qa.issues.concat(layout.issues);
     const ok = qa.ok && layout.ok;
     const score = unverified ? 50 : issues.length;
-    const cand = { img: final, score, result: { ok, attempts: attempt, issues, warnings } };
+    const cand = { img: final, model, score, result: { ok, attempts: attempt, issues, warnings } };
     if (!best || score < best.score) best = cand;
     if (ok) { best = cand; break; }
     if (unverified) break;     // another edit cannot fix a checker that did not run
     fixes = qa.fixes.slice(0, 12);
+    textFault = !!qa.textFault;
     prev = final;
     lastMs = Date.now() - t0;
   }
   if (!best) throw (lastErr || new Error('Gemini could not tidy the photo'));
   best.result.attempts = tries;
-  return { buffer: best.img.buffer, mime: best.img.mime, qa: best.result };
+  return { buffer: best.img.buffer, mime: best.img.mime, model: best.model, qa: best.result };
 }
 
 // Generate whatever is missing for one product (or redo a part when forced).
@@ -6352,7 +6453,7 @@ async function shGenerateOne(r, by, force, part) {
     }
     await shSaveContent(p.stockid, {
       image_mime: img.mime, image_data: img.buffer, image_source: 'edited',
-      image_edited: img.buffer, image_edited_mime: img.mime, image_model: GEMINI_IMAGE_MODEL
+      image_edited: img.buffer, image_edited_mime: img.mime, image_model: img.model || GEMINI_IMAGE_MODEL
     }, { stamp: true });
     if (img.qa.ok) {
       needsReview = await noteAfterPicture('');
