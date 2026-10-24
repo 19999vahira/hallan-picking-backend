@@ -6236,6 +6236,16 @@ const SH_KEEP_SMALL_PRINT = ['1', 'true', 'yes', 'on'].includes(String(process.e
 // One picture request is never retried on a timeout: after SH_IMAGE_CALL_SEC (default 110) it moves on to the fallback model.
 const SH_IMG_CALL_MS = Math.max(40, Number(process.env.SH_IMAGE_CALL_SEC) || 110) * 1000;
 
+// A short, plain version of the instructions, used only when the full prompt is refused (IMAGE_SAFETY false alarms happen).
+function shEditPromptLite(p) {
+  return `Edit this product photo of "${p.title}" into a clean e-commerce image of the same pack, front view only.
+- Keep the pack exactly as it is: same artwork, colours, shape, brand logo and the large text (brand, product name, variety, pack size).
+- Remove: any price label or sticker; any date or batch code; any faint semi-transparent logo or watermark added over the picture (not the pack's own logo); all small print, barcodes and fine text; any shadow or reflection; hands, objects and the background.
+- Show the whole pack upright and facing the camera, centred in a square frame on a pure white background (#FFFFFF), longest side about 85% of the frame, with no shadow at all.
+- Do not invent or add any text. Where small print is removed, fill the area with the pack's own colour.
+Output one square 1:1 image.`;
+}
+
 function shEditPrompt(p, fixes, hasPrevious, safeMode) {
   const retry = hasPrevious ? `
 THIS IS A RETRY. IMAGE 1 is the ORIGINAL photo (the only source of truth). IMAGE 2 is a previous attempt that was checked and REJECTED. Start again from IMAGE 1 and do not copy IMAGE 2's mistakes. The check found these problems, fix every one of them:
@@ -6268,25 +6278,31 @@ D. LAYOUT, IDENTICAL FOR EVERY PRODUCT. Straighten and square the pack so it fac
 If an edge of the pack is cut off or hidden in the original, keep it as it appears and do not make up artwork for it. Output one square 1:1 image.`;
 }
 
-async function shGeminiImageOnce(prompt, images, label) {
-  const parts = [{ text: prompt }];
-  images.forEach(im => parts.push({ inlineData: { mimeType: im.mime || 'image/jpeg', data: Buffer.from(im.buffer).toString('base64') } }));
-  const models = [GEMINI_IMAGE_MODEL];
-  if (GEMINI_IMAGE_FALLBACK && GEMINI_IMAGE_FALLBACK !== GEMINI_IMAGE_MODEL) models.push(GEMINI_IMAGE_FALLBACK);
+async function shGeminiImageOnce(prompt, images, label, litePrompt) {
+  const imgParts = images.map(im => ({ inlineData: { mimeType: im.mime || 'image/jpeg', data: Buffer.from(im.buffer).toString('base64') } }));
+  // Order: main model with the full prompt -> fallback model with the short prompt -> main model with the short prompt.
+  // A later step runs only when the earlier one produced NO picture (an error, or a safety refusal), so one product is
+  // normally one picture request.
+  const plan = [{ model: GEMINI_IMAGE_MODEL, prompt }];
+  if (GEMINI_IMAGE_FALLBACK && GEMINI_IMAGE_FALLBACK !== GEMINI_IMAGE_MODEL) plan.push({ model: GEMINI_IMAGE_FALLBACK, prompt: litePrompt || prompt });
+  if (litePrompt) plan.push({ model: GEMINI_IMAGE_MODEL, prompt: litePrompt });
+  const t00 = Date.now();
   let lastWhy = '', lastErr = null;
-  for (const model of models) {
-    let withSize = !!GEMINI_IMAGE_REQUEST_SIZE;
-    for (let attempt = 1; attempt <= 1; attempt++) {     // one request per model: the fallback model is used only if this one fails
+  for (const step of plan) {
+    if (Date.now() - t00 > 160000) break;
+    let withSize = !!GEMINI_IMAGE_REQUEST_SIZE, done = false;
+    while (!done) {
+      done = true;
       const imageConfig = { aspectRatio: '1:1' };
       if (withSize) imageConfig.imageSize = GEMINI_IMAGE_REQUEST_SIZE;
-      const body = { contents: [{ role: 'user', parts }], generationConfig: { responseModalities: ['TEXT', 'IMAGE'], imageConfig } };
+      const body = { contents: [{ role: 'user', parts: [{ text: step.prompt }].concat(imgParts) }], generationConfig: { responseModalities: ['TEXT', 'IMAGE'], imageConfig } };
       let data;
-      try { data = await shGeminiCall(model, body, label, SH_IMG_CALL_MS, 1); }
+      try { data = await shGeminiCall(step.model, body, label, SH_IMG_CALL_MS, 1); }
       catch (e) {
         lastErr = e;
-        if (withSize && /imageSize|image_size|image size/i.test(e.message)) { withSize = false; attempt--; continue; }   // this model does not take a size: ask without it
-        console.error('[shopify] picture model ' + model + ' failed:', e.message);
-        break;                                                                                                      // try the next model
+        if (withSize && /imageSize|image_size|image size/i.test(e.message)) { withSize = false; done = false; continue; }   // this model does not take a size: ask without it
+        console.error('[shopify] picture model ' + step.model + ' failed:', e.message);
+        break;                                                                                                          // next step
       }
       const cand = data && data.candidates && data.candidates[0];
       const rp = (cand && cand.content && cand.content.parts) || [];
@@ -6294,15 +6310,17 @@ async function shGeminiImageOnce(prompt, images, label) {
         const inl = part.inlineData || part.inline_data;
         if (inl && inl.data) {
           const buffer = Buffer.from(inl.data, 'base64');
-          if (buffer.length > 2000) return { buffer, mime: inl.mimeType || inl.mime_type || 'image/png', model };
+          if (buffer.length > 2000) return { buffer, mime: inl.mimeType || inl.mime_type || 'image/png', model: step.model };
         }
       }
       lastWhy = (cand && cand.finishReason) || (data && data.promptFeedback && data.promptFeedback.blockReason) || 'no image in the reply';
-      console.error('[shopify] gemini photo edit', model, 'attempt', attempt, 'gave no image:', lastWhy);
-      await shSleep(1500);
+      console.error('[shopify] gemini photo edit', step.model, 'gave no image:', lastWhy);
     }
   }
-  throw new Error('Gemini could not tidy the photo (' + (lastWhy || (lastErr && lastErr.message) || 'unknown') + ')');
+  const blocked = /SAFETY|PROHIBITED|BLOCK|RECITATION/i.test(lastWhy);
+  throw new Error(blocked
+    ? "Gemini's safety filter refused to edit this photo (" + lastWhy + ') even with the short instructions'
+    : 'Gemini could not tidy the photo (' + (lastWhy || (lastErr && lastErr.message) || 'unknown') + ')');
 }
 
 // Zoomed crops of the pack (needs sharp) so the checker can read tiny print that the full picture hides.
@@ -6432,7 +6450,7 @@ async function shEditFrontPhoto(p, front) {
       const retry = !!(prev && fixes.length);
       const safe = retry && textFault;
       const raw = await shGeminiImageOnce(shEditPrompt(p, fixes, retry, safe), retry ? [front, prev] : [front],
-        retry ? 'Tidying the front photo (retry ' + attempt + (safe ? ', safe mode' : '') + ')' : 'Tidying the front photo');
+        retry ? 'Tidying the front photo (retry ' + attempt + (safe ? ', safe mode' : '') + ')' : 'Tidying the front photo', shEditPromptLite(p));
       model = raw.model || model;
       console.log('[shopify] picture stock ' + p.stockid + ' attempt ' + attempt + ': ' + model + ' answered in ' + Math.round((Date.now() - t0) / 1000) + 's');
       const norm = await shNormalizePack(raw.buffer);
@@ -6525,8 +6543,10 @@ async function shGenerateOne(r, by, force, part) {
     catch (e) {
       // Could not tidy it: the real photo is kept so the product still has a true picture, but it may show a price / date / watermark, so it is held back
       console.error('[shopify] photo tidy failed for stock ' + p.stockid + ':', e.message);
-      await shSaveContent(p.stockid, { image_mime: front.mime, image_data: front.buffer, image_source: 'original', image_model: null }, { stamp: true });
-      const why = 'the picture could not be tidied (' + e.message + '). Your original photo is in use and may still show a price, date or watermark.';
+      let std = null;
+      try { std = await shNormalizePack(front.buffer); } catch (_) { std = null; }   // no AI: only centre it at the standard size on white and drop a floating shadow
+      await shSaveContent(p.stockid, { image_mime: std ? std.mime : front.mime, image_data: std ? std.buffer : front.buffer, image_source: 'original', image_model: null }, { stamp: true });
+      const why = 'the picture could not be tidied (' + e.message + '). ' + (std ? 'Your photo was only resized, centred on white and cleared of any floating shadow' : 'Your original photo is in use') + ' - it may still show a price, date, watermark or small print.';
       const nr = await noteAfterPicture(why);
       return { status: 'generated', needs_review: nr, hold_website: true, note: 'Picture not tidied — ' + e.message + '. Held back from the website until you check it.' };
     }
