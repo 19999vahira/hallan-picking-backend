@@ -6004,12 +6004,12 @@ function shPhotoRolePhrase(role) {
 }
 
 // ---------- Gemini ----------
-async function shGeminiCall(model, body, label, timeoutMs) {
+async function shGeminiCall(model, body, label, timeoutMs, maxAttempts) {
   const key = (process.env.GEMINI_API_KEY || '').trim();
   if (!key) throw new Error('GEMINI_API_KEY is not configured on the server');
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
   let lastErr = null;
-  for (let attempt = 1; attempt <= 3; attempt++) {
+  for (let attempt = 1; attempt <= (maxAttempts || 3); attempt++) {
     let r, text;
     try {
       r = await fetch(url, {
@@ -6225,11 +6225,16 @@ async function shNormalizePack(buffer) {
 //    words, changed artwork, cropped / tilted pack ...). If something is wrong the picture is redone with exact
 //    instructions, up to SH_IMAGE_MAX_TRIES times. A picture that never passes is kept for you to look at but is
 //    NOT sent to the website until you check it (Save / "Use this one" / "Send to website now").
-// Env vars: SH_IMAGE_MAX_TRIES (default 3, max 4)   SH_IMAGE_BUDGET_SEC (default 240: no new try is started when
+// Env vars: SH_IMAGE_MAX_TRIES (default 1 = one picture only, nothing is redone by itself; max 4)   SH_IMAGE_BUDGET_SEC (default 240: no new try is started when
 //           it could run past this many seconds in total for one product)
-const SH_IMG_MAX_TRIES = Math.min(4, Math.max(1, Number(process.env.SH_IMAGE_MAX_TRIES) || 3));
+const SH_IMG_MAX_TRIES = Math.min(4, Math.max(1, Number(process.env.SH_IMAGE_MAX_TRIES) || 1));   // 1 = one paid picture per product; raise it only if you want automatic redo
 const SH_IMG_BUDGET_MS = Math.max(60, Number(process.env.SH_IMAGE_BUDGET_SEC) || 240) * 1000;
 const SH_PIC_NOTE_TAG = 'Picture check: ';
+// By default ALL small print on the front is removed (only big brand / product name / size / claim badges stay), because
+// image models cannot draw tiny text reliably. Set SH_IMAGE_KEEP_SMALL_PRINT=1 to keep small print that comes out crisp.
+const SH_KEEP_SMALL_PRINT = ['1', 'true', 'yes', 'on'].includes(String(process.env.SH_IMAGE_KEEP_SMALL_PRINT || '').trim().toLowerCase());
+// One picture request is never retried on a timeout: after SH_IMAGE_CALL_SEC (default 110) it moves on to the fallback model.
+const SH_IMG_CALL_MS = Math.max(40, Number(process.env.SH_IMAGE_CALL_SEC) || 110) * 1000;
 
 function shEditPrompt(p, fixes, hasPrevious, safeMode) {
   const retry = hasPrevious ? `
@@ -6254,7 +6259,10 @@ C. EVERY WORD MUST BE PERFECT. Check every single word that remains on the pack.
  - If a word would come out garbled, misspelled, smeared, soft, blurry or meaningless (for example "kjjs" or "ndds"), DELETE that word.
  - If a garbled word sits inside a sentence or line, delete the WHOLE sentence or line, not just the word. Example: if "children harmful ndds" comes out wrong, remove all of "children harmful ndds".
  - After deleting, fill the space with the surrounding pack artwork or background colour so the pack looks natural and complete.
- - Never invent words, never guess letters. Tiny fine print, multi-language small print, small tables and barcodes (with their digits) must be reproduced perfectly sharp or removed completely: if you cannot draw every letter and digit crisply, remove that whole block. Large legible text (brand, product name, flavour, pack size, claims) must stay exactly as on the pack.
+ - Never invent words, never guess letters.${SH_KEEP_SMALL_PRINT
+    ? ' Tiny fine print, multi-language small print, small tables and barcodes (with their digits) must be reproduced perfectly sharp or removed completely: if you cannot draw every letter and digit crisply, remove that whole block.'
+    : ' TEXT POLICY (this is how the picture is made right the first time): KEEP only the LARGE text - the brand name, the product name, the flavour / variety, the pack size or weight, and big claim badges - drawn perfectly sharp and spelled exactly as on the pack. REMOVE ALL SMALL PRINT completely: every small or medium line of text, descriptions, multi-language lines, serving or cooking text, ingredient or nutrition text, legal / recycling / address text, small tables and barcodes with their digits. Fill each removed area with the pack\'s own background colour or artwork so the pack looks clean and natural, as if that print had never been there.'}
+ - Large legible text must stay exactly as on the pack.
 
 D. LAYOUT, IDENTICAL FOR EVERY PRODUCT. Straighten and square the pack so it faces the camera straight-on (no tilt, no perspective, no rotation, edges perfectly vertical and horizontal). Show the whole pack, nothing cropped. Place it dead centre of a square 1:1 frame on a pure white seamless background (#FFFFFF) with equal empty margins all round, scaled so the pack's longest side is exactly 85% of the frame. One pack only, no props, no border, no extra text, no watermark of your own. Even soft studio light on the pack, no glare, NO shadow of any kind. Sharp, high resolution, true colours.
 If an edge of the pack is cut off or hidden in the original, keep it as it appears and do not make up artwork for it. Output one square 1:1 image.`;
@@ -6268,12 +6276,12 @@ async function shGeminiImageOnce(prompt, images, label) {
   let lastWhy = '', lastErr = null;
   for (const model of models) {
     let withSize = !!GEMINI_IMAGE_REQUEST_SIZE;
-    for (let attempt = 1; attempt <= 2; attempt++) {
+    for (let attempt = 1; attempt <= 1; attempt++) {     // one request per model: the fallback model is used only if this one fails
       const imageConfig = { aspectRatio: '1:1' };
       if (withSize) imageConfig.imageSize = GEMINI_IMAGE_REQUEST_SIZE;
       const body = { contents: [{ role: 'user', parts }], generationConfig: { responseModalities: ['TEXT', 'IMAGE'], imageConfig } };
       let data;
-      try { data = await shGeminiCall(model, body, label, 180000); }
+      try { data = await shGeminiCall(model, body, label, SH_IMG_CALL_MS, 1); }
       catch (e) {
         lastErr = e;
         if (withSize && /imageSize|image_size|image size/i.test(e.message)) { withSize = false; attempt--; continue; }   // this model does not take a size: ask without it
@@ -6354,7 +6362,7 @@ Reply with ONE JSON object only, no markdown fences, exactly these keys:
   const parts = [{ text: prompt }, { text: 'IMAGE 1 (ORIGINAL):' }, inline(original), { text: 'IMAGE 2 (EDITED, to be checked):' }, inline(edited)];
   tiles.forEach(t => { parts.push({ text: 'ZOOMED CROP of IMAGE 2, ' + t.label + ' part of the pack:' }); parts.push(inline(t)); });
   const body = { contents: [{ role: 'user', parts }], generationConfig: { temperature: 0, maxOutputTokens: 8192, responseMimeType: 'application/json' } };
-  const data = await shGeminiCall(GEMINI_TEXT_MODEL, body, 'Checking the picture', 120000);
+  const data = await shGeminiCall(GEMINI_TEXT_MODEL, body, 'Checking the picture', 90000, 2);
   const text = shGeminiText(data);
   if (!text) throw new Error('the checker returned nothing');
   const j = shParseJsonLoose(text);
@@ -6426,6 +6434,7 @@ async function shEditFrontPhoto(p, front) {
       const raw = await shGeminiImageOnce(shEditPrompt(p, fixes, retry, safe), retry ? [front, prev] : [front],
         retry ? 'Tidying the front photo (retry ' + attempt + (safe ? ', safe mode' : '') + ')' : 'Tidying the front photo');
       model = raw.model || model;
+      console.log('[shopify] picture stock ' + p.stockid + ' attempt ' + attempt + ': ' + model + ' answered in ' + Math.round((Date.now() - t0) / 1000) + 's');
       const norm = await shNormalizePack(raw.buffer);
       final = norm || raw;
       if (norm) layout = await shCheckLayout(final.buffer);
@@ -6445,6 +6454,7 @@ async function shEditFrontPhoto(p, front) {
     }
     const issues = qa.issues.concat(layout.issues);
     const ok = qa.ok && layout.ok;
+    console.log('[shopify] picture stock ' + p.stockid + ' attempt ' + attempt + ' checked in ' + Math.round((Date.now() - t0) / 1000) + 's total: ' + (ok ? 'PASS' : 'FAIL - ' + issues.join('; ').slice(0, 300)));
     const score = unverified ? 50 : issues.length;
     const cand = { img: final, model, score, result: { ok, attempts: attempt, issues, warnings } };
     if (!best || score < best.score) best = cand;
