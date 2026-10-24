@@ -13307,20 +13307,20 @@ app.post('/api/labels', async (req, res) => {
     const newId = await withConnection(async conn => {
       const r = await conn.execute(
         `INSERT INTO LABEL_TEMPLATES (NAME, NAME_KEY, WIDTH_MM, HEIGHT_MM, CONFIG, CREATED_BY)
-         VALUES (:name, :name_key, :w, :h, :config, :by)
-         RETURNING LABEL_ID INTO :new_id`,
+         VALUES (:lbl_name, :lbl_key, :lbl_w, :lbl_h, :lbl_config, :lbl_user)
+         RETURNING LABEL_ID INTO :lbl_new_id`,
         {
-          name: { val: p.name, type: oracledb.STRING },
-          name_key: { val: p.nameKey, type: oracledb.STRING },
-          w: p.width,
-          h: p.height,
-          config: { val: p.json, type: oracledb.CLOB },
-          by: { val: cnUserName(req), type: oracledb.STRING },
-          new_id: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT }
+          lbl_name: { val: p.name, type: oracledb.STRING },
+          lbl_key: { val: p.nameKey, type: oracledb.STRING },
+          lbl_w: p.width,
+          lbl_h: p.height,
+          lbl_config: { val: p.json, type: oracledb.CLOB },
+          lbl_user: { val: cnUserName(req), type: oracledb.STRING },
+          lbl_new_id: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT }
         },
         { autoCommit: true }
       );
-      return r.outBinds.new_id[0];
+      return r.outBinds.lbl_new_id[0];
     });
     res.json({ ok: true, label_id: newId });
   } catch (e) {
@@ -13338,17 +13338,17 @@ app.put('/api/labels/:id', async (req, res) => {
     const rows = await withConnection(async conn => {
       const r = await conn.execute(
         `UPDATE LABEL_TEMPLATES
-            SET NAME = :name, NAME_KEY = :name_key, WIDTH_MM = :w, HEIGHT_MM = :h,
-                CONFIG = :config, UPDATED_BY = :by, UPDATED_AT = SYSTIMESTAMP
-          WHERE LABEL_ID = :id`,
+            SET NAME = :lbl_name, NAME_KEY = :lbl_key, WIDTH_MM = :lbl_w, HEIGHT_MM = :lbl_h,
+                CONFIG = :lbl_config, UPDATED_BY = :lbl_user, UPDATED_AT = SYSTIMESTAMP
+          WHERE LABEL_ID = :lbl_id`,
         {
-          name: { val: p.name, type: oracledb.STRING },
-          name_key: { val: p.nameKey, type: oracledb.STRING },
-          w: p.width,
-          h: p.height,
-          config: { val: p.json, type: oracledb.CLOB },
-          by: { val: cnUserName(req), type: oracledb.STRING },
-          id
+          lbl_name: { val: p.name, type: oracledb.STRING },
+          lbl_key: { val: p.nameKey, type: oracledb.STRING },
+          lbl_w: p.width,
+          lbl_h: p.height,
+          lbl_config: { val: p.json, type: oracledb.CLOB },
+          lbl_user: { val: cnUserName(req), type: oracledb.STRING },
+          lbl_id: id
         },
         { autoCommit: true }
       );
@@ -13367,7 +13367,7 @@ app.delete('/api/labels/:id', async (req, res) => {
   if (!Number.isInteger(id)) return res.status(400).json({ error: 'Bad label id' });
   try {
     const rows = await withConnection(async conn => {
-      const r = await conn.execute(`DELETE FROM LABEL_TEMPLATES WHERE LABEL_ID = :id`, { id }, { autoCommit: true });
+      const r = await conn.execute(`DELETE FROM LABEL_TEMPLATES WHERE LABEL_ID = :lbl_id`, { lbl_id: id }, { autoCommit: true });
       return r.rowsAffected;
     });
     if (!rows) return res.status(404).json({ error: 'That label no longer exists.' });
