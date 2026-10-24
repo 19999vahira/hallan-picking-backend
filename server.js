@@ -430,7 +430,8 @@ const PORTAL_MODULES = [
   { key: 'invoices',      label: 'Invoices' },
   { key: 'restaurant',    label: 'Restaurant Orders' },
   { key: 'whatsapp',      label: 'WhatsApp Broadcast' },
-  { key: 'returns',       label: 'Returns' }
+  { key: 'returns',       label: 'Returns' },
+  { key: 'labels',        label: 'Label Printer' }
 ];
 
 // IPv4-mapped IPv6 addresses (::ffff:203.0.113.4) show up when Node's under
@@ -464,6 +465,7 @@ function resolvePortalModule(req) {
   if (p.startsWith('/api/restaurant/')) return 'restaurant';
   if (p.startsWith('/api/whatsapp/')) return 'whatsapp';
   if (p.startsWith('/api/returns/')) return 'returns';
+  if (p.startsWith('/api/labels')) return 'labels';
   if (p.startsWith('/api/retail/') || p.startsWith('/api/categories') || p.startsWith('/api/items')
     || p.startsWith('/api/goods-in/') || p.startsWith('/api/departments/margins')
     || p.startsWith('/api/vector-import/')) return 'picking';
@@ -13199,10 +13201,185 @@ async function ensureWhatsappInboundChannelColumn() {
   }
 }
 
+/* ---------------------------------------------------------
+   LABEL PRINTER (home tile "Label Printer")
+   Custom labels: a size in mm plus any number of text and barcode
+   elements, each with its own position and size. Every saved label is
+   stored as one row; the element list is kept as JSON in CONFIG so the
+   label can be re-opened and edited exactly as it was saved.
+
+   Table (created automatically on boot by ensureLabelTemplatesTable):
+     LABEL_TEMPLATES (LABEL_ID, NAME, NAME_KEY, WIDTH_MM, HEIGHT_MM,
+                      CONFIG CLOB, CREATED_BY/AT, UPDATED_BY/AT)
+   NAME_KEY is the lower-cased name with a unique index, so two labels
+   cannot share a name (ignoring upper/lower case).
+
+   Endpoints (all gated by the 'labels' portal module):
+     GET    /api/labels        -> { labels: [...] } newest-edited first
+     POST   /api/labels        -> create   { name, width_mm, height_mm, config }
+     PUT    /api/labels/:id    -> overwrite an existing label (rename too)
+     DELETE /api/labels/:id    -> delete
+   --------------------------------------------------------- */
+async function ensureLabelTemplatesTable() {
+  const statements = [
+    `CREATE TABLE LABEL_TEMPLATES (
+       LABEL_ID   NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+       NAME       VARCHAR2(200) NOT NULL,
+       NAME_KEY   VARCHAR2(200) NOT NULL,
+       WIDTH_MM   NUMBER(7,2) NOT NULL,
+       HEIGHT_MM  NUMBER(7,2) NOT NULL,
+       CONFIG     CLOB NOT NULL,
+       CREATED_BY VARCHAR2(200),
+       CREATED_AT TIMESTAMP DEFAULT SYSTIMESTAMP,
+       UPDATED_BY VARCHAR2(200),
+       UPDATED_AT TIMESTAMP
+     )`,
+    `CREATE UNIQUE INDEX LABEL_TEMPLATES_NAME_UX ON LABEL_TEMPLATES (NAME_KEY)`
+  ];
+  await withConnection(async conn => {
+    for (const sql of statements) {
+      try {
+        await conn.execute(sql, {}, { autoCommit: true });
+        console.log('[labels] applied:', sql.trim().split(/\s+/).slice(0, 3).join(' '));
+      } catch (e) {
+        // 955 = object already exists (made on an earlier boot)
+        if (e.errorNum !== 955) console.error('[labels] schema error:', e.message);
+      }
+    }
+  });
+}
+
+// Validates a create/edit body. Returns { error } or the cleaned values.
+function parseLabelBody(body) {
+  body = body || {};
+  const name = String(body.name || '').trim().slice(0, 200);
+  if (!name) return { error: 'Enter a name for the label' };
+  const w = Number(body.width_mm);
+  const h = Number(body.height_mm);
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w < 5 || h < 5 || w > 500 || h > 500) {
+    return { error: 'Label width and height must be between 5 and 500 mm' };
+  }
+  const cfg = body.config;
+  if (!cfg || !Array.isArray(cfg.elements)) return { error: 'The label design is missing' };
+  if (cfg.elements.length > 60) return { error: 'A label can have at most 60 items' };
+  const json = JSON.stringify({ elements: cfg.elements });
+  if (json.length > 200000) return { error: 'The label design is too large' };
+  return {
+    name,
+    nameKey: name.toLowerCase(),
+    width: Math.round(w * 100) / 100,
+    height: Math.round(h * 100) / 100,
+    json
+  };
+}
+
+app.get('/api/labels', async (req, res) => {
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT LABEL_ID, NAME, WIDTH_MM, HEIGHT_MM, CONFIG, CREATED_BY, CREATED_AT, UPDATED_BY, UPDATED_AT
+       FROM LABEL_TEMPLATES
+       ORDER BY NVL(UPDATED_AT, CREATED_AT) DESC, LABEL_ID DESC`,
+      {},
+      { fetchInfo: { CONFIG: { type: oracledb.STRING } } }
+    ));
+    const labels = lower(result.rows).map(r => {
+      let elements = [];
+      try { elements = (JSON.parse(r.config || '{}').elements) || []; } catch (_) { elements = []; }
+      return {
+        label_id: r.label_id,
+        name: r.name,
+        width_mm: Number(r.width_mm),
+        height_mm: Number(r.height_mm),
+        elements,
+        created_by: r.created_by,
+        updated_by: r.updated_by || r.created_by,
+        updated_at: r.updated_at || r.created_at
+      };
+    });
+    res.json({ labels });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/labels', async (req, res) => {
+  const p = parseLabelBody(req.body);
+  if (p.error) return res.status(400).json({ error: p.error });
+  try {
+    const newId = await withConnection(async conn => {
+      const r = await conn.execute(
+        `INSERT INTO LABEL_TEMPLATES (NAME, NAME_KEY, WIDTH_MM, HEIGHT_MM, CONFIG, CREATED_BY)
+         VALUES (:name, :name_key, :w, :h, :config, :by)
+         RETURNING LABEL_ID INTO :new_id`,
+        {
+          name: { val: p.name, type: oracledb.STRING },
+          name_key: { val: p.nameKey, type: oracledb.STRING },
+          w: p.width,
+          h: p.height,
+          config: { val: p.json, type: oracledb.CLOB },
+          by: { val: cnUserName(req), type: oracledb.STRING },
+          new_id: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT }
+        },
+        { autoCommit: true }
+      );
+      return r.outBinds.new_id[0];
+    });
+    res.json({ ok: true, label_id: newId });
+  } catch (e) {
+    if (e.errorNum === 1) return res.status(409).json({ error: 'A label with that name already exists — choose a different name.' });
+    console.error(e); res.status(500).json({ error: e.message });
+  }
+});
+
+app.put('/api/labels/:id', async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id)) return res.status(400).json({ error: 'Bad label id' });
+  const p = parseLabelBody(req.body);
+  if (p.error) return res.status(400).json({ error: p.error });
+  try {
+    const rows = await withConnection(async conn => {
+      const r = await conn.execute(
+        `UPDATE LABEL_TEMPLATES
+            SET NAME = :name, NAME_KEY = :name_key, WIDTH_MM = :w, HEIGHT_MM = :h,
+                CONFIG = :config, UPDATED_BY = :by, UPDATED_AT = SYSTIMESTAMP
+          WHERE LABEL_ID = :id`,
+        {
+          name: { val: p.name, type: oracledb.STRING },
+          name_key: { val: p.nameKey, type: oracledb.STRING },
+          w: p.width,
+          h: p.height,
+          config: { val: p.json, type: oracledb.CLOB },
+          by: { val: cnUserName(req), type: oracledb.STRING },
+          id
+        },
+        { autoCommit: true }
+      );
+      return r.rowsAffected;
+    });
+    if (!rows) return res.status(404).json({ error: 'That label no longer exists.' });
+    res.json({ ok: true, label_id: id });
+  } catch (e) {
+    if (e.errorNum === 1) return res.status(409).json({ error: 'A label with that name already exists — choose a different name.' });
+    console.error(e); res.status(500).json({ error: e.message });
+  }
+});
+
+app.delete('/api/labels/:id', async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id)) return res.status(400).json({ error: 'Bad label id' });
+  try {
+    const rows = await withConnection(async conn => {
+      const r = await conn.execute(`DELETE FROM LABEL_TEMPLATES WHERE LABEL_ID = :id`, { id }, { autoCommit: true });
+      return r.rowsAffected;
+    });
+    if (!rows) return res.status(404).json({ error: 'That label no longer exists.' });
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
 initPool()
   .then(async () => {
     await ensureReturnsTables();
     await ensureSupplierCreditNoteTables();
+    await ensureLabelTemplatesTable();
     await ensureStockAdjustmentsTable();
     await ensureOnlineDataChecksTable();
     await ensureShopifySyncTable();
