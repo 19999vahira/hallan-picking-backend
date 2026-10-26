@@ -2072,7 +2072,11 @@ async function runOneWholesaleSchedule(schedule) {
       finalStatus = 'FAILED';
       resultMessage = `Nothing to export — the ${flyerModeLabel} list was empty at run time.`;
     } else {
-      const fileName = testOnly ? 'wholesale-price-update-test.csv' : 'wholesale-price-update.csv';
+      // Veg runs use their own file name so it's obvious in Vector's File Import
+      // window (and the queue/logs) which list is being imported. The till
+      // scripts take the name from the queue, so nothing there depends on it.
+      const filePrefix = flyerMode === 'VEG' ? 'wholesale-veg-price-update' : 'wholesale-price-update';
+      const fileName = testOnly ? `${filePrefix}-test.csv` : `${filePrefix}.csv`;
       const queueId = await withConnection(conn => queueVectorImport(conn, { file_name: fileName, csv_content: csvText, type: 'WHOLESALE' }));
 
       // Wait for the till's poller + vector_price_import.ps1 to pick it up
