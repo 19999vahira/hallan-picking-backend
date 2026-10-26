@@ -2040,6 +2040,19 @@ function nextRecurrenceRunAt(fromDate, recurrence) {
 }
 
 async function runOneWholesaleSchedule(schedule) {
+  // Safety net: the flyer choice (Whole / Veg) must always come from the saved
+  // schedule row. If the caller didn't load it, read it here rather than
+  // silently defaulting to WHOLE (that default is what caused Veg schedules
+  // to update the normal list).
+  if (schedule.flyer_mode === undefined || schedule.flyer_mode === null) {
+    try {
+      const fm = await withConnection(async conn => {
+        const r = await conn.execute(`SELECT FLYER_MODE FROM WHOLESALE_SCHEDULES WHERE SCHEDULE_ID = :id`, { id: schedule.schedule_id });
+        return r.rows.length ? lower(r.rows)[0].flyer_mode : null;
+      });
+      if (fm) schedule.flyer_mode = fm;
+    } catch (e) { console.error('Could not re-read FLYER_MODE for schedule', schedule.schedule_id, e.message); }
+  }
   const emails = (schedule.emails || '').split(',').map(e => e.trim()).filter(Boolean);
   const testOnly = !!schedule.test_only;
   const flyerMode = String(schedule.flyer_mode || 'WHOLE').toUpperCase() === 'VEG' ? 'VEG' : 'WHOLE';
@@ -2053,6 +2066,8 @@ async function runOneWholesaleSchedule(schedule) {
     const pricingRows = allPricingRows.filter(r => flyerMode === 'VEG' ? isWholesaleVegRowServer(r) : !isWholesaleVegRowServer(r));
     const locks = await withConnection(conn => getWholesalePriceLocks(conn));
     const { rows, csvText } = buildWholesaleCsvText(pricingRows, locks, testOnly);
+    const deptSummary = Array.from(new Set(rows.map(r => r['Department'] || 'Other'))).slice(0, 6).join(', ');
+    console.log(`[wholesale-schedule ${schedule.schedule_id}] mode=${flyerMode} rows=${rows.length} depts=${deptSummary}`);
     if (rows.length === 0) {
       finalStatus = 'FAILED';
       resultMessage = `Nothing to export — the ${flyerModeLabel} list was empty at run time.`;
@@ -2079,13 +2094,13 @@ async function runOneWholesaleSchedule(schedule) {
       }
       if (last.status === 'COMPLETED') {
         finalStatus = 'DONE';
-        resultMessage = `Queued ${rows.length} row(s) (${flyerModeLabel}) as ${fileName} and Vector confirmed the import completed. ` + (last.status_message || '');
+        resultMessage = `Queued ${rows.length} row(s) (${flyerModeLabel}; ${deptSummary}) as ${fileName} and Vector confirmed the import completed. ` + (last.status_message || '');
       } else if (last.status === 'FAILED') {
         finalStatus = 'FAILED';
         resultMessage = `Vector import failed: ${last.error_message || last.status_message || 'no further detail given'}`;
       } else {
         finalStatus = 'FAILED';
-        resultMessage = `Queued ${rows.length} row(s) (${flyerModeLabel}) as ${fileName}, but the till had not picked it up/finished within ${Math.round(WHOLESALE_IMPORT_TIMEOUT_MS / 60000)} minutes (last status: ${last.status}). Check that the till's poller and vector_price_import.ps1 are running.`;
+        resultMessage = `Queued ${rows.length} row(s) (${flyerModeLabel}; ${deptSummary}) as ${fileName}, but the till had not picked it up/finished within ${Math.round(WHOLESALE_IMPORT_TIMEOUT_MS / 60000)} minutes (last status: ${last.status}). Check that the till's poller and vector_price_import.ps1 are running.`;
       }
     }
   } catch (e) {
@@ -2137,7 +2152,7 @@ async function pollWholesaleSchedules() {
   try {
     const due = await withConnection(async conn => {
       const result = await conn.execute(
-        `SELECT SCHEDULE_ID, RUN_AT, RECURRENCE, TEST_ONLY, EMAILS
+        `SELECT SCHEDULE_ID, RUN_AT, RECURRENCE, TEST_ONLY, FLYER_MODE, EMAILS
          FROM WHOLESALE_SCHEDULES WHERE STATUS = 'PENDING' AND RUN_AT <= SYSTIMESTAMP`
       );
       return lower(result.rows);
