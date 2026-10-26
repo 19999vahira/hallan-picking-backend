@@ -6283,12 +6283,12 @@ const SH_IMG_CALL_MS = Math.max(40, Number(process.env.SH_IMAGE_CALL_SEC) || 110
 function shEditPromptLite(p, fixes) {
   const extra = (fixes && fixes.length) ? '\nAlso fix these problems found in an earlier attempt:\n' + fixes.map((f, i) => (i + 1) + '. ' + f).join('\n') : '';
   return `Edit this product photo of "${p.title}" into a clean e-commerce image of the same pack, front view only.
-- Keep the pack exactly as it is: same artwork, colours, shape, brand logo and ALL the text and lines printed on it. Do not remove or shorten any text, barcode or artwork that you can draw correctly; change only what is listed here.
-- Remove: any price label or sticker; any date or batch code; any shadow or reflection; hands, objects and the background.
-- If a word would come out garbled or unreadable, delete that word, and the whole line it belongs to; never invent words.
-- ALSO REMOVE EVERY WATERMARK: a faint, ghost-like, semi-transparent logo, icon or symbol drawn over the picture (for example a palm-tree, lamp or hands icon, or a shop / website mark). It is often in the MIDDLE of the pack over the flat colour areas, but may be in a corner or along an edge. It is not part of the pack: erase it completely and rebuild the colours and artwork underneath so the area looks clean and solid. Keep only the manufacturer's own brand logo that is part of the pack design.
-- Show the whole pack upright and facing the camera, centred in a square frame on a pure white background (#FFFFFF), longest side about 85% of the frame, with no shadow at all.${extra}
-Output one square 1:1 image.`;
+- Keep ALL the letters, numbers, barcodes and artwork on the pack exactly as printed. Do not delete, shorten or rewrite any text.
+- Make the light even: remove sunlight patches, glare and dark areas from the pack.
+- Remove: every price or price sticker; every date and batch code; hands, objects and the background; every shadow and reflection, especially under the pack.
+- Remove the faint semi-transparent logo or watermark over the middle of the pack (also in corners or edges) and rebuild the pack artwork underneath. Keep the manufacturer's own printed brand logo.
+- Show the whole pack upright and facing the camera, centred in a square frame on pure white (#FFFFFF), longest side 85% of the frame.${extra}
+Always return one square 1:1 image.`;
 }
 
 function shEditPrompt(p, fixes, hasPrevious, safeMode) {
@@ -6297,30 +6297,24 @@ THIS IS A RETRY. IMAGE 1 is the ORIGINAL photo (the only source of truth). IMAGE
 ${fixes.map((f, i) => (i + 1) + '. ' + f).join('\n')}
 ` : '';
   const safe = safeMode ? `
-SAFE MODE (the earlier attempts could not print the small text cleanly): delete ALL small and medium-sized text, every line of fine print, every multi-language line, every barcode and every number or code on the pack front, and fill those areas with the pack's own background colour or artwork. Keep ONLY the large brand name, the product name and the pack size, and only if you can draw them perfectly sharp and correctly spelled. A clean pack with less text is far better than any blurry or wrong word.
+SAFE MODE (earlier attempts could not print the small text cleanly): delete ALL small and medium-sized text, every line of fine print, every multi-language line, every barcode and every number or code on the pack front, and fill those areas with the pack's own background colour or artwork. Keep ONLY the large brand name, the product name and the pack size.
 ` : '';
-  return `This is a real picture of a retail product: "${p.title}". Turn it into ONE clean, final e-commerce product image of EXACTLY this pack (the FRONT of the pack only).
+  return `Edit this real photo of a retail product ("${p.title}") into ONE clean, final e-commerce image of the SAME pack, front of the pack only. Edit the photo; do not redraw or restyle the pack.
 ${retry}${safe}
-A. KEEP THE PACK AS PRINTED. Keep the same artwork, photos, brand logo, colours, proportions and shape, and every large word that is part of the pack's own design. Never redraw, restyle, translate, re-colour or invent anything on the pack. EDIT PRECISELY: change only the items listed in B and the unreadable words in C; every other line of text, barcode, icon, border and piece of artwork must stay exactly as in the photo. Do NOT remove or shorten any text, line or artwork that you can reproduce correctly.
+1. KEEP ALL THE LETTERS. Keep every word, number, barcode, icon and piece of artwork printed on the pack exactly as in the photo: same spelling, same lettering, same size, same position, same colours. Never delete, shorten, translate, rewrite or invent any text. Small print stays too: reproduce it letter by letter as close to the original as you can. Only the items in rule 3 may be removed.
 
-B. REMOVE COMPLETELY (paint over them and restore the pack artwork or background colour underneath so it looks as if they were never there):
- 1. EVERY PRICE: price tickets, price stickers, price-marker stamps, any "£" amount, "PMP", "was / now", and any offer, promo or shop label or flash added by a shop (not the manufacturer's own printed claims such as "New", "Vegan", "No added MSG", "Serves 4", which stay).
- 2. EVERY DATE AND BATCH CODE: Best Before / BBE / Use By / Expiry / EXP / MFD / production dates, lot and batch numbers, inkjet or laser-printed codes, and the stamped patch they sit on (on the crimp, lid, base or label). No date or code of any kind may remain.
- 3. EVERY WATERMARK: any faint, ghost-like, semi-transparent logo, icon or symbol laid over the picture by a website or shop (for example a hands-together icon, a palm-tree or lamp symbol, a Somaya's mark, a "Hallan" mark). LOOK CAREFULLY AT THE MIDDLE OF THE PACK and at large flat-colour areas, where these are easiest to miss, and also at corners and edges. They are NOT part of the pack. Erase them completely and rebuild the colours and artwork beneath them so the area looks clean and solid. Do NOT remove the manufacturer's own brand logo that is printed on the pack.
- 4. Hands, fingers, table, shelf, other products, security tags, stickers and the background.
- 5. EVERY SHADOW AND REFLECTION: no ground shadow, drop shadow, cast shadow, contact shadow or reflection anywhere - nothing under, behind or beside the pack, no grey patch or smudge on the white. The pack must not look like it floats above a shadow: it is a clean flat-on cut-out and everything around it is perfectly flat pure white (#FFFFFF).
+2. EVEN LIGHT. Remove sunlight patches, glare, hot spots, window or lamp reflections and dark or dim areas from the pack, so the whole pack is evenly lit with its true printed colours, like a soft studio photo. Do not change the pack's real colours or artwork while doing this.
 
-C. EVERY WORD MUST BE PERFECT. Check every single word that remains on the pack. All text must be real, correctly spelled, sharp, crisp and exactly as printed on the original pack.
- - If a word would come out garbled, misspelled, smeared, soft, blurry or meaningless (for example "kjjs" or "ndds"), DELETE that word.
- - If a garbled word sits inside a sentence or line, delete the WHOLE sentence or line, not just the word. Example: if "children harmful ndds" comes out wrong, remove all of "children harmful ndds".
- - After deleting, fill the space with the surrounding pack artwork or background colour so the pack looks natural and complete.
- - Never invent words, never guess letters. Do NOT delete a word, line, barcode or icon just because it is small: if you can draw it exactly as printed, keep it.${SH_KEEP_SMALL_PRINT
-    ? ' Only when you cannot draw a block of tiny print perfectly crisp and correct (every letter and digit), remove that whole block.'
-    : ' TEXT POLICY: KEEP only the LARGE text - the brand name, the product name, the flavour / variety, the pack size or weight, and big claim badges - drawn perfectly sharp and spelled exactly as on the pack. REMOVE ALL SMALL PRINT completely: small or medium lines of text, descriptions, multi-language lines, serving or cooking text, ingredient or nutrition text, legal / recycling / address text, small tables and barcodes with their digits. Fill each removed area with the pack\'s own background colour or artwork so the pack looks clean and natural.'}
- - Large legible text must stay exactly as on the pack.
+3. REMOVE THESE COMPLETELY. Paint over each one and rebuild the pack artwork or colour underneath so it looks as if it was never there:
+ a. EVERY PRICE: price tickets, price stickers, price-marker stamps, any "£" amount, PMP, was / now, and any offer, promo or shop label added by a shop. Keep the manufacturer's own printed claims such as "New", "Vegan", "No added MSG", "Serves 4".
+ b. EVERY DATE AND BATCH CODE: Best Before, BBE, Use By, Expiry, EXP, MFD, production dates, lot and batch numbers, inkjet or laser-printed codes, and the stamped patch they sit on (crimp, lid, base or label). No date or code of any kind may remain.
+ c. HANDS AND CLUTTER: hands, fingers, table, shelf, other products, security tags, stickers and the whole background.
+ d. THE CENTRE LOGO / WATERMARK: any faint, ghost-like, semi-transparent logo, icon or symbol laid over the picture by a website or shop (for example a hands-together icon, a palm-tree or lamp symbol, a Somaya's mark, a "Hallan" mark). It is usually in the MIDDLE of the pack over the flat colour areas; also check corners and edges. It is NOT part of the pack: erase it completely and rebuild the colours and artwork beneath it so the area looks clean and solid. Keep the manufacturer's own printed brand logo.
+ e. EVERY SHADOW AND REFLECTION, especially the shadow under the bottom of the pack: no ground, drop, cast or contact shadow and no reflection anywhere, nothing under, behind or beside the pack, no grey patch or smudge. The pack is a clean flat-on cut-out and everything around it is perfectly flat pure white (#FFFFFF).
 
-D. LAYOUT, IDENTICAL FOR EVERY PRODUCT. Straighten and square the pack so it faces the camera straight-on (no tilt, no perspective, no rotation, edges perfectly vertical and horizontal). Show the whole pack, nothing cropped. Place it dead centre of a square 1:1 frame on a pure white seamless background (#FFFFFF) with equal empty margins all round, scaled so the pack's longest side is exactly 85% of the frame. One pack only, no props, no border, no extra text, no watermark of your own. Even soft studio light on the pack, no glare, NO shadow of any kind. Sharp, high resolution, true colours.
-If an edge of the pack is cut off or hidden in the original, keep it as it appears and do not make up artwork for it. Output one square 1:1 image.`;
+4. LAYOUT. Show the whole pack, nothing cropped, upright and facing the camera straight-on (no tilt, no perspective, no rotation, edges perfectly vertical and horizontal). Place it dead centre of a square 1:1 frame on a seamless pure white background (#FFFFFF) with equal margins all round, scaled so the pack's longest side is 85% of the frame. One pack only: no props, no border, no extra text and no logo or watermark of your own. Sharp, high resolution, true colours.
+
+If an edge of the pack is cut off or hidden in the original, keep it as it appears and do not make up artwork for it. Always return the finished image: output one square 1:1 image.`;
 }
 
 async function shGeminiImageOnce(prompt, images, label, altPrompts, budget) {
@@ -6406,7 +6400,8 @@ Rules the edited picture must meet:
 - NO date or batch code of any kind (best before, use by, expiry, EXP, MFD, lot / batch numbers, printed codes).
 - NO semi-transparent logo, watermark or symbol laid over the picture (for example a hands-together icon, a palm-tree or lamp symbol, a Somaya's mark, a "Hallan" mark). These can be very FAINT and ghost-like: look specifically at the MIDDLE of the pack and at the big flat colour areas in IMAGE 2 and in every zoomed crop, and compare with IMAGE 1. The manufacturer's own printed brand logo is fine.
 - NO shadow or reflection of any kind: no grey shadow under, behind or beside the pack, no floating-above-a-shadow look, no grey smudge on the white background.
-- EVERY word must be a real, correctly spelled word that is also on the original pack AND must be sharp enough to read with certainty. Any word or line that is gibberish, misspelled, smeared, soft, blurry, too small to read with certainty, or invented (like "kjjs" or "ndds", or a barcode whose digits are not crisp) is a fault. For each fault give the bad word and the COMPLETE printed line or sentence it sits in (for a barcode give the digits line).
+- The text must match the original pack letter for letter. A word that is gibberish, misspelled, smeared or invented (not on the original), or a barcode whose digits differ from the original, is a fault. Text that is merely small is NOT a fault if it matches IMAGE 1. Text MISSING compared with IMAGE 1 is also a fault (list it under invented_or_changed_text with the missing words). For each fault give the bad word and the COMPLETE printed line or sentence it sits in.
+- The lighting on the pack must be even: NO sunlight patch, glare or hot spot, and NO dark or dim area that is not part of the printed artwork.
 - The pack artwork, colours and shape must match the original (apart from the removed items above). Text or artwork that exists only in IMAGE 2 is invented.
 - The whole pack must be visible (nothing cropped), upright and square to the camera (no tilt or perspective), alone (no hands or objects), centred on a plain white background.
 
@@ -6416,6 +6411,7 @@ Reply with ONE JSON object only, no markdown fences, exactly these keys:
  "date_or_batch_code_visible": false, "date_details": "",
  "overlay_logo_or_watermark_visible": false, "overlay_details": "",
  "shadow_or_reflection_visible": false, "shadow_details": "",
+ "uneven_light_visible": false, "light_details": "",
  "garbled_text": [{"text": "bad word", "line": "the complete line or sentence containing it"}],
  "invented_or_changed_text": [{"text": "word", "line": "the complete line or sentence"}],
  "pack_artwork_changed": false, "pack_cropped_or_cut_off": false, "pack_tilted_or_distorted": false,
@@ -6438,13 +6434,14 @@ Reply with ONE JSON object only, no markdown fences, exactly these keys:
   if (yes(j.shadow_or_reflection_visible)) { issues.push('a shadow / reflection is visible' + (j.shadow_details ? ' (' + shStr(j.shadow_details, 120) + ')' : '')); fixes.push('Remove every shadow and reflection' + (j.shadow_details ? ' (seen: ' + shStr(j.shadow_details, 120) + ')' : '') + ': the pack is a flat-on cut-out on perfectly flat pure white with NO shadow under, behind or beside it.'); }
   const garbled = list(j.garbled_text), changed = list(j.invented_or_changed_text);
   garbled.forEach(g => {
-    issues.push('unreadable text "' + (g.text || g.line) + '"');
-    fixes.push('Delete the garbled / blurry word "' + (g.text || g.line) + '"' + (g.line && g.line !== g.text ? ' AND delete the WHOLE line / sentence it belongs to: "' + g.line + '"' : '') + ', and fill the space naturally with the pack artwork or background colour.');
+    issues.push('wrong or unreadable text "' + (g.text || g.line) + '"');
+    fixes.push('The word "' + (g.text || g.line) + '"' + (g.line && g.line !== g.text ? ' (in the line "' + g.line + '")' : '') + ' came out wrong or blurry. Copy it letter by letter from IMAGE 1 so it is sharp and exactly as printed. Do NOT delete it.');
   });
   changed.forEach(g => {
-    issues.push('text that is not on the original pack "' + (g.text || g.line) + '"');
-    fixes.push('The text "' + (g.line || g.text) + '" does not match the original pack: delete that whole line / sentence (do not rewrite it) and fill the space naturally.');
+    issues.push('text differs from the original pack "' + (g.text || g.line) + '"');
+    fixes.push('The text "' + (g.line || g.text) + '" does not match IMAGE 1. Restore it exactly as printed in IMAGE 1, letter by letter. Do NOT delete it and do not rewrite it.');
   });
+  if (yes(j.uneven_light_visible)) { issues.push('uneven light: sunlight / glare / dark areas' + (j.light_details ? ' (' + shStr(j.light_details, 120) + ')' : '')); fixes.push('Remove every sunlight patch, glare, hot spot and dark or dim area' + (j.light_details ? ' (seen: ' + shStr(j.light_details, 120) + ')' : '') + ' so the whole pack is evenly lit with its true printed colours.'); }
   if (yes(j.pack_artwork_changed)) { issues.push('the pack artwork / colours differ from the original'); fixes.push('Keep the pack artwork, colours and shape exactly as in IMAGE 1; do not redraw or restyle anything.'); }
   if (yes(j.pack_cropped_or_cut_off)) { issues.push('the pack is cropped or cut off'); fixes.push('Show the whole pack inside the frame with equal white margins; nothing may be cut off.'); }
   if (yes(j.pack_tilted_or_distorted)) { issues.push('the pack is tilted or distorted'); fixes.push('Straighten the pack completely: no tilt, no perspective, no rotation, edges perfectly vertical and horizontal.'); }
