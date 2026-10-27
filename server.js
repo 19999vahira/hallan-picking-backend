@@ -6263,23 +6263,23 @@ async function shNormalizePack(buffer) {
 //    picture (SH_IMAGE_MAX_TRIES = 2 tries, never more than SH_IMAGE_MAX_REQUESTS = 2 picture requests per product in total,
 //    refusals included).
 // 5) The Hallan logo (turban + namaste, silver, 5% opacity) is laid over the middle of the final picture.
-// Env vars (all optional): SH_IMAGE_MAX_TRIES (1)  SH_IMAGE_MAX_REQUESTS (2 - the 2nd request is only made when the 1st returned no picture at all)  SH_IMAGE_CHECK=off (skip the automatic picture check)  SH_IMAGE_BUDGET_SEC (240)  SH_IMAGE_CALL_SEC (50)
+// Env vars (all optional): SH_IMAGE_MAX_TRIES (2)  SH_IMAGE_MAX_REQUESTS (2)  SH_IMAGE_BUDGET_SEC (240)  SH_IMAGE_CALL_SEC (110)
 //   SH_IMAGE_HOLD_FAILED=1 (hold a picture that still has problems back from the website; default: it is used as the final picture)
 //   SH_IMAGE_KEEP_SMALL_PRINT=0 (remove all small print instead of keeping it)   SH_IMAGE_SAFE_MODE=1 (second try removes all small print)
-//   SH_IMAGE_PROMPT=short (default is the long prompt first)   SH_WATERMARK=off   SH_WATERMARK_SIZE (0.14 = logo height as a fraction of the picture)   SH_WATERMARK_OPACITY (7 = x the built-in 5%)   SH_WATERMARK_GREY (70)   SH_WATERMARK_EMBOSS=off
-const SH_IMG_MAX_TRIES = Math.min(4, Math.max(1, Number(process.env.SH_IMAGE_MAX_TRIES) || 1));   // 1 = the picture is made ONCE and never redone because of the check
+//   SH_WATERMARK=off   SH_WATERMARK_SIZE (0.14 = logo height as a fraction of the picture)   SH_WATERMARK_OPACITY (7 = x the built-in 5%)   SH_WATERMARK_GREY (70)   SH_WATERMARK_EMBOSS=off
+const SH_IMG_MAX_TRIES = Math.min(4, Math.max(1, Number(process.env.SH_IMAGE_MAX_TRIES) || 2));
 const SH_IMG_MAX_REQUESTS = Math.min(6, Math.max(1, Number(process.env.SH_IMAGE_MAX_REQUESTS) || 2));
 const SH_IMG_BUDGET_MS = Math.max(60, Number(process.env.SH_IMAGE_BUDGET_SEC) || 240) * 1000;
 const SH_PIC_NOTE_TAG = 'Picture check: ';
 const SH_PROMPT_FIRST = (String(process.env.SH_IMAGE_PROMPT || '').trim().toLowerCase() === 'short') ? 'short' : 'full';   // the long prompt goes first (as originally); SH_IMAGE_PROMPT=short puts the short one first
-const SH_IMG_CHECK_ON = (String(process.env.SH_IMAGE_CHECK || '').trim().toLowerCase() !== 'off');
+const SH_IMG_CHECK_ON = true;
 const shEnvOn = (v, dflt) => { const x = String(v == null ? '' : v).trim().toLowerCase(); return x === '' ? dflt : ['1', 'true', 'yes', 'on'].includes(x); };
 // Small print is KEPT when the model can draw it correctly; only a word / line it cannot draw correctly is removed.
 const SH_KEEP_SMALL_PRINT = shEnvOn(process.env.SH_IMAGE_KEEP_SMALL_PRINT, true);
 const SH_SAFE_MODE = shEnvOn(process.env.SH_IMAGE_SAFE_MODE, false);
 const SH_IMG_HOLD_FAILED = shEnvOn(process.env.SH_IMAGE_HOLD_FAILED, false);
 // One picture request is never retried on a timeout inside the call: after SH_IMAGE_CALL_SEC (default 110) it is given up.
-const SH_IMG_CALL_MS = Math.max(30, Number(process.env.SH_IMAGE_CALL_SEC) || 50) * 1000;   // a normal picture takes ~25 s; Gemini sometimes just hangs, so a silent request is dropped after 50 s (was 110 s)
+const SH_IMG_CALL_MS = Math.max(40, Number(process.env.SH_IMAGE_CALL_SEC) || 110) * 1000;
 
 // A short, plain version of the instructions, used only when the full prompt is refused (IMAGE_SAFETY false alarms happen).
 function shEditPromptLite(p, fixes) {
@@ -6405,20 +6405,21 @@ async function shCheckPicture(original, edited, title) {
   const prompt = `You are a strict quality inspector for e-commerce product pictures. Product: "${title}".
 IMAGE 1 is the ORIGINAL photo. IMAGE 2 is the EDITED picture that will be published.${tiles.length ? ' After them come ' + tiles.length + ' ZOOMED CROPS of IMAGE 2 (labelled) so you can read the tiny print. Use them: read every line in them.' : ''} Inspect IMAGE 2 very closely.
 
-Judge only the points below. The words printed on the pack do NOT matter: never report blurry, garbled, misspelled, missing or changed text.
+First transcribe ALL the text you can see in IMAGE 2, line by line, exactly as it appears (including mistakes). Then judge it.
 
 Rules the edited picture must meet:
 - NO price of any kind (price stickers, "£" amounts, PMP, offer or promo labels added by a shop).
 - NO date or batch code of any kind (best before, use by, expiry, EXP, MFD, lot / batch numbers, printed codes).
 - NO semi-transparent logo, watermark or symbol laid over the picture (for example a hands-together icon, a palm-tree or lamp symbol, a Somaya's mark, a "Hallan" mark). These can be very FAINT and ghost-like: look specifically at the MIDDLE of the pack and at the big flat colour areas in IMAGE 2 and in every zoomed crop, and compare with IMAGE 1. The manufacturer's own printed brand logo is fine.
 - NO shadow or reflection of any kind: no grey shadow under, behind or beside the pack, no floating-above-a-shadow look, no grey smudge on the white background.
-- TEXT IS NOT CHECKED. Ignore every word, number and barcode on the pack, whether it is sharp, blurry, wrong or missing. Always leave garbled_text and invented_or_changed_text as empty lists.
-- The lighting on the pack must be even and matt: NO sunlight patch, glare, hot spot, shiny highlight, white or light streak across the plastic film, or reflection, and NO dark or dim area that is not part of the printed artwork. Compare with IMAGE 1: if light streaks or shine from the original are still there, report it.
+- The text must match the original pack letter for letter. A word that is gibberish, misspelled, smeared or invented (not on the original), or a barcode whose digits differ from the original, is a fault. Text that is merely small is NOT a fault if it matches IMAGE 1. Text MISSING compared with IMAGE 1 is also a fault (list it under invented_or_changed_text with the missing words). For each fault give the bad word and the COMPLETE printed line or sentence it sits in.
+- The lighting on the pack must be even: NO sunlight patch, glare or hot spot, and NO dark or dim area that is not part of the printed artwork.
 - The pack artwork, colours and shape must match the original (apart from the removed items above). Text or artwork that exists only in IMAGE 2 is invented.
 - The whole pack must be visible (nothing cropped), upright and square to the camera (no tilt or perspective), alone (no hands or objects), centred on a plain white background.
 
 Reply with ONE JSON object only, no markdown fences, exactly these keys:
-{"price_or_offer_visible": false, "price_details": "",
+{"all_text": ["line 1", "line 2"],
+ "price_or_offer_visible": false, "price_details": "",
  "date_or_batch_code_visible": false, "date_details": "",
  "overlay_logo_or_watermark_visible": false, "overlay_details": "",
  "shadow_or_reflection_visible": false, "shadow_details": "",
@@ -6443,7 +6444,7 @@ Reply with ONE JSON object only, no markdown fences, exactly these keys:
   if (yes(j.date_or_batch_code_visible)) { issues.push('a date / batch code is still visible' + (j.date_details ? ' (' + shStr(j.date_details, 120) + ')' : '')); fixes.push('Remove EVERY best-before / expiry / production date and batch or lot code' + (j.date_details ? ' (seen: ' + shStr(j.date_details, 120) + ')' : '') + ' including the stamped patch, and restore the pack surface underneath.'); }
   if (yes(j.overlay_logo_or_watermark_visible)) { issues.push('a transparent logo / watermark is still visible' + (j.overlay_details ? ' (' + shStr(j.overlay_details, 120) + ')' : '')); fixes.push('Remove the semi-transparent logo / watermark / symbol laid over the picture' + (j.overlay_details ? ' (seen: ' + shStr(j.overlay_details, 120) + ')' : '') + ' completely and rebuild the pack artwork beneath it. Keep only the manufacturer\'s own printed brand logo.'); }
   if (yes(j.shadow_or_reflection_visible)) { issues.push('a shadow / reflection is visible' + (j.shadow_details ? ' (' + shStr(j.shadow_details, 120) + ')' : '')); fixes.push('Remove every shadow and reflection' + (j.shadow_details ? ' (seen: ' + shStr(j.shadow_details, 120) + ')' : '') + ': the pack is a flat-on cut-out on perfectly flat pure white with NO shadow under, behind or beside it.'); }
-  const garbled = [], changed = [];   // words on the pack are deliberately NOT judged any more
+  const garbled = list(j.garbled_text), changed = list(j.invented_or_changed_text);
   garbled.forEach(g => {
     issues.push('wrong or unreadable text "' + (g.text || g.line) + '"');
     fixes.push('The word "' + (g.text || g.line) + '"' + (g.line && g.line !== g.text ? ' (in the line "' + g.line + '")' : '') + ' came out wrong or blurry. Copy it letter by letter from IMAGE 1 so it is sharp and exactly as printed. Do NOT delete it.');
