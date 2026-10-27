@@ -6271,12 +6271,11 @@ const SH_IMG_MAX_TRIES = Math.min(4, Math.max(1, Number(process.env.SH_IMAGE_MAX
 const SH_IMG_MAX_REQUESTS = Math.min(6, Math.max(1, Number(process.env.SH_IMAGE_MAX_REQUESTS) || 2));
 const SH_IMG_BUDGET_MS = Math.max(60, Number(process.env.SH_IMAGE_BUDGET_SEC) || 240) * 1000;
 const SH_PIC_NOTE_TAG = 'Picture check: ';
-const SH_PROMPT_FIRST = (String(process.env.SH_IMAGE_PROMPT || '').trim().toLowerCase() === 'short') ? 'short' : 'full';   // the long prompt goes first (as originally); SH_IMAGE_PROMPT=short puts the short one first
+// Only the SHORT prompt exists now (the long prompt was removed).
 const SH_IMG_CHECK_ON = true;
 const shEnvOn = (v, dflt) => { const x = String(v == null ? '' : v).trim().toLowerCase(); return x === '' ? dflt : ['1', 'true', 'yes', 'on'].includes(x); };
 // Small print is KEPT when the model can draw it correctly; only a word / line it cannot draw correctly is removed.
 const SH_KEEP_SMALL_PRINT = shEnvOn(process.env.SH_IMAGE_KEEP_SMALL_PRINT, true);
-const SH_SAFE_MODE = shEnvOn(process.env.SH_IMAGE_SAFE_MODE, false);
 const SH_IMG_HOLD_FAILED = shEnvOn(process.env.SH_IMAGE_HOLD_FAILED, false);
 // One picture request is never retried on a timeout inside the call: after SH_IMAGE_CALL_SEC (default 110) it is given up.
 const SH_IMG_CALL_MS = Math.max(40, Number(process.env.SH_IMAGE_CALL_SEC) || 110) * 1000;
@@ -6291,38 +6290,6 @@ function shEditPromptLite(p, fixes) {
 - ALSO REMOVE EVERY WATERMARK: a faint, ghost-like, semi-transparent logo, icon or symbol drawn over the picture (for example a palm-tree, lamp or hands icon, or a shop / website mark). It is often in the MIDDLE of the pack over the flat colour areas, but may be in a corner or along an edge. It is not part of the pack: erase it completely and rebuild the colours and artwork underneath so the area looks clean and solid. Keep only the manufacturer's own brand logo that is part of the pack design.
 - Show the whole pack upright and facing the camera, centred in a square frame on a pure white background (#FFFFFF), longest side about 85% of the frame, with no shadow at all.${extra}
 Output one square 1:1 image.`;
-}
-
-function shEditPrompt(p, fixes, hasPrevious, safeMode) {
-  const retry = hasPrevious ? `
-THIS IS A RETRY. IMAGE 1 is the ORIGINAL photo (the only source of truth). IMAGE 2 is a previous attempt that was checked and REJECTED. Start again from IMAGE 1 and do not copy IMAGE 2's mistakes. The check found these problems, fix every one of them:
-${fixes.map((f, i) => (i + 1) + '. ' + f).join('\n')}
-` : '';
-  const safe = safeMode ? `
-SAFE MODE (the earlier attempts could not print the small text cleanly): delete ALL small and medium-sized text, every line of fine print, every multi-language line, every barcode and every number or code on the pack front, and fill those areas with the pack's own background colour or artwork. Keep ONLY the large brand name, the product name and the pack size, and only if you can draw them perfectly sharp and correctly spelled. A clean pack with less text is far better than any blurry or wrong word.
-` : '';
-  return `This is a real picture of a retail product: "${p.title}". Turn it into ONE clean, final e-commerce product image of EXACTLY this pack (the FRONT of the pack only).
-${retry}${safe}
-A. KEEP THE PACK AS PRINTED. Keep the same artwork, photos, brand logo, colours, proportions and shape, and every large word that is part of the pack's own design. Never redraw, restyle, translate, re-colour or invent anything on the pack. EDIT PRECISELY: change only the items listed in B and the unreadable words in C; every other line of text, barcode, icon, border and piece of artwork must stay exactly as in the photo. Do NOT remove or shorten any text, line or artwork that you can reproduce correctly.
-
-B. REMOVE COMPLETELY (paint over them and restore the pack artwork or background colour underneath so it looks as if they were never there):
- 1. EVERY PRICE: price tickets, price stickers, price-marker stamps, any "£" amount, "PMP", "was / now", and any offer, promo or shop label or flash added by a shop (not the manufacturer's own printed claims such as "New", "Vegan", "No added MSG", "Serves 4", which stay).
- 2. EVERY DATE AND BATCH CODE: Best Before / BBE / Use By / Expiry / EXP / MFD / production dates, lot and batch numbers, inkjet or laser-printed codes, and the stamped patch they sit on (on the crimp, lid, base or label). No date or code of any kind may remain.
- 3. EVERY WATERMARK: any faint, ghost-like, semi-transparent logo, icon or symbol laid over the picture by a website or shop (for example a hands-together icon, a palm-tree or lamp symbol, a Somaya's mark, a "Hallan" mark). LOOK CAREFULLY AT THE MIDDLE OF THE PACK and at large flat-colour areas, where these are easiest to miss, and also at corners and edges. They are NOT part of the pack. Erase them completely and rebuild the colours and artwork beneath them so the area looks clean and solid. Do NOT remove the manufacturer's own brand logo that is printed on the pack.
- 4. Hands, fingers, table, shelf, other products, security tags, stickers and the background.
- 5. EVERY SHADOW AND REFLECTION: no ground shadow, drop shadow, cast shadow, contact shadow or reflection anywhere - nothing under, behind or beside the pack, no grey patch or smudge on the white. The pack must not look like it floats above a shadow: it is a clean flat-on cut-out and everything around it is perfectly flat pure white (#FFFFFF).
-
-C. EVERY WORD MUST BE PERFECT. Check every single word that remains on the pack. All text must be real, correctly spelled, sharp, crisp and exactly as printed on the original pack.
- - If a word would come out garbled, misspelled, smeared, soft, blurry or meaningless (for example "kjjs" or "ndds"), DELETE that word.
- - If a garbled word sits inside a sentence or line, delete the WHOLE sentence or line, not just the word. Example: if "children harmful ndds" comes out wrong, remove all of "children harmful ndds".
- - After deleting, fill the space with the surrounding pack artwork or background colour so the pack looks natural and complete.
- - Never invent words, never guess letters. Do NOT delete a word, line, barcode or icon just because it is small: if you can draw it exactly as printed, keep it.${SH_KEEP_SMALL_PRINT
-    ? ' Only when you cannot draw a block of tiny print perfectly crisp and correct (every letter and digit), remove that whole block.'
-    : ' TEXT POLICY: KEEP only the LARGE text - the brand name, the product name, the flavour / variety, the pack size or weight, and big claim badges - drawn perfectly sharp and spelled exactly as on the pack. REMOVE ALL SMALL PRINT completely: small or medium lines of text, descriptions, multi-language lines, serving or cooking text, ingredient or nutrition text, legal / recycling / address text, small tables and barcodes with their digits. Fill each removed area with the pack\'s own background colour or artwork so the pack looks clean and natural.'}
- - Large legible text must stay exactly as on the pack.
-
-D. LAYOUT, IDENTICAL FOR EVERY PRODUCT. Straighten and square the pack so it faces the camera straight-on (no tilt, no perspective, no rotation, edges perfectly vertical and horizontal). Show the whole pack, nothing cropped. Place it dead centre of a square 1:1 frame on a pure white seamless background (#FFFFFF) with equal empty margins all round, scaled so the pack's longest side is exactly 85% of the frame. One pack only, no props, no border, no extra text, no watermark of your own. Even soft studio light on the pack, no glare, NO shadow of any kind. Sharp, high resolution, true colours.
-If an edge of the pack is cut off or hidden in the original, keep it as it appears and do not make up artwork for it. Output one square 1:1 image.`;
 }
 
 async function shGeminiImageOnce(prompt, images, label, altPrompts, budget) {
@@ -6550,12 +6517,11 @@ async function shEditFrontPhoto(p, front) {
     let final = null, warnings = [], layout = { ok: true, issues: [] }, qa, model = GEMINI_IMAGE_MODEL, cur_prompt_kind = '?';
     try {
       const retry = !!(prev && fixes.length);
-      const safe = retry && textFault && SH_SAFE_MODE;
-      console.log('[shopify][PICLOG] ' + budget.tag + ' -- TRY ' + attempt + ' of ' + SH_IMG_MAX_TRIES + ': ' + (retry ? 'RETRY (sends the ORIGINAL photo + the previous rejected picture + ' + fixes.length + ' fixes)' : 'FIRST try (sends the original photo only)') + (safe ? ' | SAFE MODE' : '') + ' | requests left=' + budget.left);
-      const fullP = shEditPrompt(p, fixes, retry, safe), shortP = shEditPromptLite(p, retry ? fixes : []);
-      budget.kinds = SH_PROMPT_FIRST === 'short' ? ['SHORT (lite) prompt', 'FULL (long) prompt'] : ['FULL (long) prompt', 'SHORT (lite) prompt'];
-      const raw = await shGeminiImageOnce(SH_PROMPT_FIRST === 'short' ? shortP : fullP, retry ? [front, prev] : [front],
-        retry ? 'Tidying the front photo (second try)' : 'Tidying the front photo', [SH_PROMPT_FIRST === 'short' ? fullP : shortP], budget);
+      console.log('[shopify][PICLOG] ' + budget.tag + ' -- TRY ' + attempt + ' of ' + SH_IMG_MAX_TRIES + ': ' + (retry ? 'RETRY (sends the ORIGINAL photo + the previous rejected picture + ' + fixes.length + ' fixes)' : 'FIRST try (sends the original photo only)') + ' | requests left=' + budget.left);
+      const shortP = shEditPromptLite(p, retry ? fixes : []);
+      budget.kinds = ['SHORT (lite) prompt'];
+      const raw = await shGeminiImageOnce(shortP, retry ? [front, prev] : [front],
+        retry ? 'Tidying the front photo (second try)' : 'Tidying the front photo', [], budget);
       model = raw.model || model;
       cur_prompt_kind = raw.promptKind || '?';
       console.log('[shopify] picture stock ' + p.stockid + ' try ' + attempt + ': ' + model + ' answered in ' + Math.round((Date.now() - t0) / 1000) + 's');
