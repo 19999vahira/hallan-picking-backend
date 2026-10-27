@@ -6266,11 +6266,12 @@ async function shNormalizePack(buffer) {
 // Env vars (all optional): SH_IMAGE_MAX_TRIES (1)  SH_IMAGE_MAX_REQUESTS (2 - the 2nd request is only made when the 1st returned no picture at all)  SH_IMAGE_CHECK=off (skip the automatic picture check)  SH_IMAGE_BUDGET_SEC (240)  SH_IMAGE_CALL_SEC (110)
 //   SH_IMAGE_HOLD_FAILED=1 (hold a picture that still has problems back from the website; default: it is used as the final picture)
 //   SH_IMAGE_KEEP_SMALL_PRINT=0 (remove all small print instead of keeping it)   SH_IMAGE_SAFE_MODE=1 (second try removes all small print)
-//   SH_WATERMARK=off   SH_WATERMARK_SIZE (0.14 = logo height as a fraction of the picture)   SH_WATERMARK_OPACITY (7 = x the built-in 5%)   SH_WATERMARK_GREY (70)   SH_WATERMARK_EMBOSS=off
+//   SH_IMAGE_PROMPT=full (default is the short prompt first)   SH_WATERMARK=off   SH_WATERMARK_SIZE (0.14 = logo height as a fraction of the picture)   SH_WATERMARK_OPACITY (7 = x the built-in 5%)   SH_WATERMARK_GREY (70)   SH_WATERMARK_EMBOSS=off
 const SH_IMG_MAX_TRIES = Math.min(4, Math.max(1, Number(process.env.SH_IMAGE_MAX_TRIES) || 1));   // 1 = the picture is made ONCE and never redone because of the check
 const SH_IMG_MAX_REQUESTS = Math.min(6, Math.max(1, Number(process.env.SH_IMAGE_MAX_REQUESTS) || 2));
 const SH_IMG_BUDGET_MS = Math.max(60, Number(process.env.SH_IMAGE_BUDGET_SEC) || 240) * 1000;
 const SH_PIC_NOTE_TAG = 'Picture check: ';
+const SH_PROMPT_FIRST = (String(process.env.SH_IMAGE_PROMPT || '').trim().toLowerCase() === 'full') ? 'full' : 'short';   // SH_IMAGE_PROMPT=full puts the long prompt first again
 const SH_IMG_CHECK_ON = (String(process.env.SH_IMAGE_CHECK || '').trim().toLowerCase() !== 'off');
 const shEnvOn = (v, dflt) => { const x = String(v == null ? '' : v).trim().toLowerCase(); return x === '' ? dflt : ['1', 'true', 'yes', 'on'].includes(x); };
 // Small print is KEPT when the model can draw it correctly; only a word / line it cannot draw correctly is removed.
@@ -6284,8 +6285,9 @@ const SH_IMG_CALL_MS = Math.max(40, Number(process.env.SH_IMAGE_CALL_SEC) || 110
 function shEditPromptLite(p, fixes) {
   const extra = (fixes && fixes.length) ? '\nAlso fix these problems found in an earlier attempt:\n' + fixes.map((f, i) => (i + 1) + '. ' + f).join('\n') : '';
   return `Edit this product photo of "${p.title}" into a clean e-commerce image of the same pack, front view only.
-- Keep ALL the letters, numbers, barcodes and artwork on the pack exactly as printed. Do not delete, shorten or rewrite any text.
+- Keep the brand logo, brand name, product name, pack size, pictures and colours exactly as printed. Tiny fine print only has to look like the same small print in the same place; it does not need to be readable, and must not spoil how sharp the rest of the pack looks.
 - Remove ALL light falling on the pack: every white or light streak on the plastic film, every shiny highlight, glare, hot spot, reflection and sunlight patch, and every dark patch that is not printed artwork. Paint over them with the colour or artwork really underneath, so the pack looks matt, flat and evenly lit with rich true colours, no gloss anywhere.
+- Make the pack look new and neat: smooth out every crumple, wrinkle, crease, curl and fold in the film, and make ragged, torn, wavy or crumpled edges clean and straight with a tidy outline. No dark blobs or debris along the edges. What you see through a window (powder, nuts, spices) should look clean, natural and evenly coloured.
 - Remove: every price or price sticker; every date and batch code; hands, objects and the background; every shadow and reflection, especially under the pack.
 - Remove the faint semi-transparent logo or watermark over the middle of the pack (also in corners or edges) and rebuild the pack artwork underneath. Keep the manufacturer's own printed brand logo.
 - Show the whole pack upright and facing the camera, centred in a square frame on pure white (#FFFFFF), longest side 85% of the frame.${extra}
@@ -6313,7 +6315,7 @@ ${retry}${safe}
  d. THE CENTRE LOGO / WATERMARK: any faint, ghost-like, semi-transparent logo, icon or symbol laid over the picture by a website or shop (for example a hands-together icon, a palm-tree or lamp symbol, a Somaya's mark, a "Hallan" mark). It is usually in the MIDDLE of the pack over the flat colour areas; also check corners and edges. It is NOT part of the pack: erase it completely and rebuild the colours and artwork beneath it so the area looks clean and solid. Keep the manufacturer's own printed brand logo.
  e. EVERY SHADOW AND REFLECTION, especially the shadow under the bottom of the pack: no ground, drop, cast or contact shadow and no reflection anywhere, nothing under, behind or beside the pack, no grey patch or smudge. The pack is a clean flat-on cut-out and everything around it is perfectly flat pure white (#FFFFFF).
 
-4. LAYOUT. Show the whole pack, nothing cropped, upright and facing the camera straight-on (no tilt, no perspective, no rotation, edges perfectly vertical and horizontal). Place it dead centre of a square 1:1 frame on a seamless pure white background (#FFFFFF) with equal margins all round, scaled so the pack's longest side is 85% of the frame. One pack only: no props, no border, no extra text and no logo or watermark of your own. Sharp, high resolution, true colours.
+4. LAYOUT. Show the whole pack, nothing cropped, upright and facing the camera straight-on (no tilt, no perspective, no rotation, edges perfectly vertical and horizontal). The pack must look new and neat: smooth out every crumple, wrinkle, crease, curl and fold in the film, and make ragged, torn, wavy or crumpled edges clean and straight with a tidy outline; no dark blobs or debris along the edges; whatever is seen through a window (powder, nuts, spices) looks clean, natural and evenly coloured. Place it dead centre of a square 1:1 frame on a seamless pure white background (#FFFFFF) with equal margins all round, scaled so the pack's longest side is 85% of the frame. One pack only: no props, no border, no extra text and no logo or watermark of your own. Sharp, high resolution, true colours.
 
 If an edge of the pack is cut off or hidden in the original, keep it as it appears and do not make up artwork for it. Before you answer, look at your picture once more: if any glare, gloss, light streak, bright patch or reflection is still visible on the pack, remove it. Always return the finished image: output one square 1:1 image.`;
 }
@@ -6333,7 +6335,7 @@ async function shGeminiImageOnce(prompt, images, label, altPrompts, budget) {
     const imageConfig = { aspectRatio: '1:1' };
     if (withSize) imageConfig.imageSize = GEMINI_IMAGE_REQUEST_SIZE;
     const body = { contents: [{ role: 'user', parts: [{ text: cycle[i % cycle.length] }].concat(imgParts) }], generationConfig: { responseModalities: ['TEXT', 'IMAGE'], imageConfig } };
-    const promptKind = (i % cycle.length) === 0 ? 'FULL (long) prompt' : 'SHORT (lite) prompt';
+    const promptKind = (budget.kinds && budget.kinds[i % cycle.length]) || ((i % cycle.length) === 0 ? 'FULL (long) prompt' : 'SHORT (lite) prompt');
     const tReq = Date.now();
     console.log('[shopify][PICLOG] ' + tag + ' >> REQUEST to Gemini: model=' + model + ' | ' + promptKind + ' (' + String(cycle[i % cycle.length]).length + ' chars) | input images=' + images.length + ' | size=' + (withSize ? GEMINI_IMAGE_REQUEST_SIZE : 'default') + ' | requests left in budget=' + budget.left);
     let data;
@@ -6547,8 +6549,10 @@ async function shEditFrontPhoto(p, front) {
       const retry = !!(prev && fixes.length);
       const safe = retry && textFault && SH_SAFE_MODE;
       console.log('[shopify][PICLOG] ' + budget.tag + ' -- TRY ' + attempt + ' of ' + SH_IMG_MAX_TRIES + ': ' + (retry ? 'RETRY (sends the ORIGINAL photo + the previous rejected picture + ' + fixes.length + ' fixes)' : 'FIRST try (sends the original photo only)') + (safe ? ' | SAFE MODE' : '') + ' | requests left=' + budget.left);
-      const raw = await shGeminiImageOnce(shEditPrompt(p, fixes, retry, safe), retry ? [front, prev] : [front],
-        retry ? 'Tidying the front photo (second try)' : 'Tidying the front photo', [shEditPromptLite(p, retry ? fixes : [])], budget);
+      const fullP = shEditPrompt(p, fixes, retry, safe), shortP = shEditPromptLite(p, retry ? fixes : []);
+      budget.kinds = SH_PROMPT_FIRST === 'short' ? ['SHORT (lite) prompt', 'FULL (long) prompt'] : ['FULL (long) prompt', 'SHORT (lite) prompt'];
+      const raw = await shGeminiImageOnce(SH_PROMPT_FIRST === 'short' ? shortP : fullP, retry ? [front, prev] : [front],
+        retry ? 'Tidying the front photo (second try)' : 'Tidying the front photo', [SH_PROMPT_FIRST === 'short' ? fullP : shortP], budget);
       model = raw.model || model;
       cur_prompt_kind = raw.promptKind || '?';
       console.log('[shopify] picture stock ' + p.stockid + ' try ' + attempt + ': ' + model + ' answered in ' + Math.round((Date.now() - t0) / 1000) + 's');
