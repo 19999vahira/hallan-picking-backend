@@ -6263,15 +6263,15 @@ async function shNormalizePack(buffer) {
 //    picture (SH_IMAGE_MAX_TRIES = 2 tries, never more than SH_IMAGE_MAX_REQUESTS = 2 picture requests per product in total,
 //    refusals included).
 // 5) The Hallan logo (turban + namaste, silver, 5% opacity) is laid over the middle of the final picture.
-// Env vars (all optional): SH_IMAGE_MAX_TRIES (1)  SH_IMAGE_MAX_REQUESTS (2 - the 2nd request is only made when the 1st returned no picture at all)  SH_IMAGE_CHECK=off (skip the automatic picture check)  SH_IMAGE_BUDGET_SEC (240)  SH_IMAGE_CALL_SEC (110)
+// Env vars (all optional): SH_IMAGE_MAX_TRIES (1)  SH_IMAGE_MAX_REQUESTS (2 - the 2nd request is only made when the 1st returned no picture at all)  SH_IMAGE_CHECK=off (skip the automatic picture check)  SH_IMAGE_BUDGET_SEC (240)  SH_IMAGE_CALL_SEC (50)
 //   SH_IMAGE_HOLD_FAILED=1 (hold a picture that still has problems back from the website; default: it is used as the final picture)
 //   SH_IMAGE_KEEP_SMALL_PRINT=0 (remove all small print instead of keeping it)   SH_IMAGE_SAFE_MODE=1 (second try removes all small print)
-//   SH_IMAGE_PROMPT=full (default is the short prompt first)   SH_WATERMARK=off   SH_WATERMARK_SIZE (0.14 = logo height as a fraction of the picture)   SH_WATERMARK_OPACITY (7 = x the built-in 5%)   SH_WATERMARK_GREY (70)   SH_WATERMARK_EMBOSS=off
+//   SH_IMAGE_PROMPT=short (default is the long prompt first)   SH_WATERMARK=off   SH_WATERMARK_SIZE (0.14 = logo height as a fraction of the picture)   SH_WATERMARK_OPACITY (7 = x the built-in 5%)   SH_WATERMARK_GREY (70)   SH_WATERMARK_EMBOSS=off
 const SH_IMG_MAX_TRIES = Math.min(4, Math.max(1, Number(process.env.SH_IMAGE_MAX_TRIES) || 1));   // 1 = the picture is made ONCE and never redone because of the check
 const SH_IMG_MAX_REQUESTS = Math.min(6, Math.max(1, Number(process.env.SH_IMAGE_MAX_REQUESTS) || 2));
 const SH_IMG_BUDGET_MS = Math.max(60, Number(process.env.SH_IMAGE_BUDGET_SEC) || 240) * 1000;
 const SH_PIC_NOTE_TAG = 'Picture check: ';
-const SH_PROMPT_FIRST = (String(process.env.SH_IMAGE_PROMPT || '').trim().toLowerCase() === 'full') ? 'full' : 'short';   // SH_IMAGE_PROMPT=full puts the long prompt first again
+const SH_PROMPT_FIRST = (String(process.env.SH_IMAGE_PROMPT || '').trim().toLowerCase() === 'short') ? 'short' : 'full';   // the long prompt goes first (as originally); SH_IMAGE_PROMPT=short puts the short one first
 const SH_IMG_CHECK_ON = (String(process.env.SH_IMAGE_CHECK || '').trim().toLowerCase() !== 'off');
 const shEnvOn = (v, dflt) => { const x = String(v == null ? '' : v).trim().toLowerCase(); return x === '' ? dflt : ['1', 'true', 'yes', 'on'].includes(x); };
 // Small print is KEPT when the model can draw it correctly; only a word / line it cannot draw correctly is removed.
@@ -6279,15 +6279,14 @@ const SH_KEEP_SMALL_PRINT = shEnvOn(process.env.SH_IMAGE_KEEP_SMALL_PRINT, true)
 const SH_SAFE_MODE = shEnvOn(process.env.SH_IMAGE_SAFE_MODE, false);
 const SH_IMG_HOLD_FAILED = shEnvOn(process.env.SH_IMAGE_HOLD_FAILED, false);
 // One picture request is never retried on a timeout inside the call: after SH_IMAGE_CALL_SEC (default 110) it is given up.
-const SH_IMG_CALL_MS = Math.max(40, Number(process.env.SH_IMAGE_CALL_SEC) || 110) * 1000;
+const SH_IMG_CALL_MS = Math.max(30, Number(process.env.SH_IMAGE_CALL_SEC) || 50) * 1000;   // a normal picture takes ~25 s; Gemini sometimes just hangs, so a silent request is dropped after 50 s (was 110 s)
 
 // A short, plain version of the instructions, used only when the full prompt is refused (IMAGE_SAFETY false alarms happen).
 function shEditPromptLite(p, fixes) {
   const extra = (fixes && fixes.length) ? '\nAlso fix these problems found in an earlier attempt:\n' + fixes.map((f, i) => (i + 1) + '. ' + f).join('\n') : '';
   return `Edit this product photo of "${p.title}" into a clean e-commerce image of the same pack, front view only.
-- Keep the brand logo, brand name, product name, pack size, pictures and colours exactly as printed. Tiny fine print only has to look like the same small print in the same place; it does not need to be readable, and must not spoil how sharp the rest of the pack looks.
-- Remove ALL light falling on the pack: every white or light streak on the plastic film, every shiny highlight, glare, hot spot, reflection and sunlight patch, and every dark patch that is not printed artwork. Paint over them with the colour or artwork really underneath, so the pack looks matt, flat and evenly lit with rich true colours, no gloss anywhere.
-- Make the pack look new and neat: smooth out every crumple, wrinkle, crease, curl and fold in the film, and make ragged, torn, wavy or crumpled edges clean and straight with a tidy outline. No dark blobs or debris along the edges. What you see through a window (powder, nuts, spices) should look clean, natural and evenly coloured.
+- Keep ALL the letters, numbers, barcodes and artwork on the pack exactly as printed. Do not delete, shorten or rewrite any text.
+- Make the light even: remove sunlight patches, glare and dark areas from the pack.
 - Remove: every price or price sticker; every date and batch code; hands, objects and the background; every shadow and reflection, especially under the pack.
 - Remove the faint semi-transparent logo or watermark over the middle of the pack (also in corners or edges) and rebuild the pack artwork underneath. Keep the manufacturer's own printed brand logo.
 - Show the whole pack upright and facing the camera, centred in a square frame on pure white (#FFFFFF), longest side 85% of the frame.${extra}
@@ -6304,9 +6303,9 @@ SAFE MODE (earlier attempts could not print the small text cleanly): delete ALL 
 ` : '';
   return `Edit this real photo of a retail product ("${p.title}") into ONE clean, final e-commerce image of the SAME pack, front of the pack only. Edit the photo; do not redraw or restyle the pack.
 ${retry}${safe}
-1. KEEP THE PACK AS IT IS. Keep the brand logo, brand name, product name, pack size, pictures, icons, colours and layout exactly as in the photo, in the same positions. Do not redraw, restyle, translate or invent anything. Tiny fine print (ingredient lists, multi-language lines, barcode digits, small legal text) only has to look like the same small print in the same place: it does NOT have to be readable, so never let it spoil how sharp and clean the rest of the pack looks. Do not delete it or leave a blank patch where it is. Only the items in rule 3 may be removed.
+1. KEEP ALL THE LETTERS. Keep every word, number, barcode, icon and piece of artwork printed on the pack exactly as in the photo: same spelling, same lettering, same size, same position, same colours. Never delete, shorten, translate, rewrite or invent any text. Small print stays too: reproduce it letter by letter as close to the original as you can. Only the items in rule 3 may be removed.
 
-2. NO LIGHT FALLING ON THE PACK (very important). The photo was taken in a room or in sunlight, so light is falling on the shiny plastic film and washing the printed colours out. Remove ALL of it: every white or light streak, band or stripe lying across the film, every shiny or glossy highlight, every glare or hot spot, every window or lamp reflection, every sunlight patch, every misty or washed-out area, and every dark or dim patch that is not printed artwork. Paint over each one with the colour or artwork that is really underneath it: the pack's own background colour and pattern, and the real brown of the nuts, seeds, rice or other food seen through the window. The finished pack must look like flat, matt printed artwork photographed in perfectly even, soft, shadowless studio light: the same rich colour from edge to edge, no bright spot, no streak and no gloss anywhere, not even a little. Keep real printed features such as the crimped sealed edges at the top and bottom, but make them evenly coloured too, with no shine. The result must look bright, crisp and clean like a professional catalogue photo: sharp edges, vivid true colours, nothing dull, grey, dark or blurry. Do not change the pack's real printed colours or artwork while doing this.
+2. EVEN LIGHT. Remove sunlight patches, glare, hot spots, window or lamp reflections and dark or dim areas from the pack, so the whole pack is evenly lit with its true printed colours, like a soft studio photo. Do not change the pack's real colours or artwork while doing this.
 
 3. REMOVE THESE COMPLETELY. Paint over each one and rebuild the pack artwork or colour underneath so it looks as if it was never there:
  a. EVERY PRICE: price tickets, price stickers, price-marker stamps, any "£" amount, PMP, was / now, and any offer, promo or shop label added by a shop. Keep the manufacturer's own printed claims such as "New", "Vegan", "No added MSG", "Serves 4".
@@ -6315,9 +6314,9 @@ ${retry}${safe}
  d. THE CENTRE LOGO / WATERMARK: any faint, ghost-like, semi-transparent logo, icon or symbol laid over the picture by a website or shop (for example a hands-together icon, a palm-tree or lamp symbol, a Somaya's mark, a "Hallan" mark). It is usually in the MIDDLE of the pack over the flat colour areas; also check corners and edges. It is NOT part of the pack: erase it completely and rebuild the colours and artwork beneath it so the area looks clean and solid. Keep the manufacturer's own printed brand logo.
  e. EVERY SHADOW AND REFLECTION, especially the shadow under the bottom of the pack: no ground, drop, cast or contact shadow and no reflection anywhere, nothing under, behind or beside the pack, no grey patch or smudge. The pack is a clean flat-on cut-out and everything around it is perfectly flat pure white (#FFFFFF).
 
-4. LAYOUT. Show the whole pack, nothing cropped, upright and facing the camera straight-on (no tilt, no perspective, no rotation, edges perfectly vertical and horizontal). The pack must look new and neat: smooth out every crumple, wrinkle, crease, curl and fold in the film, and make ragged, torn, wavy or crumpled edges clean and straight with a tidy outline; no dark blobs or debris along the edges; whatever is seen through a window (powder, nuts, spices) looks clean, natural and evenly coloured. Place it dead centre of a square 1:1 frame on a seamless pure white background (#FFFFFF) with equal margins all round, scaled so the pack's longest side is 85% of the frame. One pack only: no props, no border, no extra text and no logo or watermark of your own. Sharp, high resolution, true colours.
+4. LAYOUT. Show the whole pack, nothing cropped, upright and facing the camera straight-on (no tilt, no perspective, no rotation, edges perfectly vertical and horizontal). Place it dead centre of a square 1:1 frame on a seamless pure white background (#FFFFFF) with equal margins all round, scaled so the pack's longest side is 85% of the frame. One pack only: no props, no border, no extra text and no logo or watermark of your own. Sharp, high resolution, true colours.
 
-If an edge of the pack is cut off or hidden in the original, keep it as it appears and do not make up artwork for it. Before you answer, look at your picture once more: if any glare, gloss, light streak, bright patch or reflection is still visible on the pack, remove it. Always return the finished image: output one square 1:1 image.`;
+If an edge of the pack is cut off or hidden in the original, keep it as it appears and do not make up artwork for it. Always return the finished image: output one square 1:1 image.`;
 }
 
 async function shGeminiImageOnce(prompt, images, label, altPrompts, budget) {
