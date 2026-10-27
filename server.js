@@ -6657,6 +6657,13 @@ async function shGenerateOne(r, by, force, part) {
     catch (e) {
       // Could not tidy it: the real photo is kept so the product still has a true picture, but it may show a price / date / watermark, so it is held back
       console.error('[shopify] photo tidy failed for stock ' + p.stockid + ':', e.message);
+      // A picture is already chosen for this product (for example the one made earlier): leave it exactly as it is, only say that this try failed.
+      if (existing && existing.has_image) {
+        console.log('[shopify][PICLOG] stock ' + p.stockid + ' tidy failed, the picture that was already chosen (' + existing.image_source + ') is KEPT unchanged');
+        const keptWhy = 'a new picture could not be made this time (' + e.message + '). The picture you had before was kept unchanged.';
+        const nrKept = await noteAfterPicture(keptWhy);
+        return { status: 'generated', needs_review: nrKept, hold_website: existing.image_source !== 'edited', note: 'Picture not changed — ' + e.message + '. The previous picture was kept.' };
+      }
       let std = null;
       try { std = await shNormalizePack(front.buffer); } catch (_) { std = null; }   // no AI: only centre it at the standard size on white and drop a floating shadow
       await shSaveContent(p.stockid, { image_mime: std ? std.mime : front.mime, image_data: std ? std.buffer : front.buffer, image_source: 'original', image_model: null }, { stamp: true });
