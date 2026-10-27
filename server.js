@@ -6267,12 +6267,12 @@ async function shNormalizePack(buffer) {
 //   SH_IMAGE_HOLD_FAILED=1 (hold a picture that still has problems back from the website; default: it is used as the final picture)
 //   SH_IMAGE_KEEP_SMALL_PRINT=0 (remove all small print instead of keeping it)   SH_IMAGE_SAFE_MODE=1 (second try removes all small print)
 //   SH_WATERMARK=off   SH_WATERMARK_SIZE (0.14 = logo height as a fraction of the picture)   SH_WATERMARK_OPACITY (7 = x the built-in 5%)   SH_WATERMARK_GREY (70)   SH_WATERMARK_EMBOSS=off
-const SH_IMG_MAX_TRIES = Math.min(4, Math.max(1, Number(process.env.SH_IMAGE_MAX_TRIES) || 2));
+const SH_IMG_MAX_TRIES = 1;   // one picture per product: no automatic checker and no automatic redo (the person compares it with the real pack)
 const SH_IMG_MAX_REQUESTS = Math.min(6, Math.max(1, Number(process.env.SH_IMAGE_MAX_REQUESTS) || 2));
 const SH_IMG_BUDGET_MS = Math.max(60, Number(process.env.SH_IMAGE_BUDGET_SEC) || 240) * 1000;
 const SH_PIC_NOTE_TAG = 'Picture check: ';
 // Only the SHORT prompt exists now (the long prompt was removed).
-const SH_IMG_CHECK_ON = true;
+const SH_IMG_CHECK_ON = false;   // the Gemini picture checker is switched off
 const shEnvOn = (v, dflt) => { const x = String(v == null ? '' : v).trim().toLowerCase(); return x === '' ? dflt : ['1', 'true', 'yes', 'on'].includes(x); };
 // Small print is KEPT when the model can draw it correctly; only a word / line it cannot draw correctly is removed.
 const SH_KEEP_SMALL_PRINT = shEnvOn(process.env.SH_IMAGE_KEEP_SMALL_PRINT, true);
@@ -6339,6 +6339,11 @@ async function shGeminiImageOnce(prompt, images, label, altPrompts, budget) {
     console.error('[shopify][PICLOG] ' + tag + ' << NO PICTURE after ' + Math.round((Date.now() - tReq) / 1000) + 's: model=' + model + ' | ' + promptKind + ' | finishReason=' + ((cand && cand.finishReason) || '-') + ' | blockReason=' + ((data && data.promptFeedback && data.promptFeedback.blockReason) || '-') + (sayText ? ' | model said: ' + sayText : ''));
     lastWhy = (cand && cand.finishReason) || (data && data.promptFeedback && data.promptFeedback.blockReason) || 'no image in the reply';
     console.error('[shopify] gemini photo edit', model, 'request ' + asked + ' gave no image:', lastWhy);
+    // A safety refusal is the same every time: asking the same model again only wastes a request. Go on only if a DIFFERENT model is still to try.
+    if (/SAFETY|PROHIBITED|BLOCK|RECITATION/i.test(lastWhy) && (!GEMINI_IMAGE_FALLBACK || model === GEMINI_IMAGE_FALLBACK)) {
+      console.warn('[shopify][PICLOG] ' + tag + ' -- refused (' + lastWhy + ') and no other model left to try, so no second request is made');
+      break;
+    }
     await shSleep(1200);
   }
   const blocked = /SAFETY|PROHIBITED|BLOCK|RECITATION/i.test(lastWhy);
@@ -6520,7 +6525,7 @@ async function shEditFrontPhoto(p, front) {
       console.log('[shopify][PICLOG] ' + budget.tag + ' -- TRY ' + attempt + ' of ' + SH_IMG_MAX_TRIES + ': ' + (retry ? 'RETRY (sends the ORIGINAL photo + the previous rejected picture + ' + fixes.length + ' fixes)' : 'FIRST try (sends the original photo only)') + ' | requests left=' + budget.left);
       const shortP = shEditPromptLite(p, retry ? fixes : []);
       budget.kinds = ['SHORT (lite) prompt'];
-      const raw = await shGeminiImageOnce(shortP, retry ? [front, prev] : [front],
+      const raw = await shGeminiImageOnce(shortP, [front],
         retry ? 'Tidying the front photo (second try)' : 'Tidying the front photo', [], budget);
       model = raw.model || model;
       cur_prompt_kind = raw.promptKind || '?';
@@ -6528,8 +6533,7 @@ async function shEditFrontPhoto(p, front) {
       console.log('[shopify][PICLOG] ' + budget.tag + ' -- TRY ' + attempt + ' picture came from: ' + model + ' using the ' + cur_prompt_kind + ' (picture requests used so far in this run: ' + (SH_IMG_MAX_REQUESTS - budget.left) + ')');
       const norm = await shNormalizePack(raw.buffer);
       final = norm || raw;
-      if (norm) layout = await shCheckLayout(final.buffer);
-      else if (sharpLib) warnings.push('the picture could not be set to the standard size (pack edges not found)');
+      if (!norm && sharpLib) warnings.push('the picture could not be set to the standard size (pack edges not found)');
     } catch (e) {
       lastErr = e;
       console.error('[shopify] picture try ' + attempt + ' for stock ' + p.stockid + ' failed:', e.message);
@@ -6546,7 +6550,8 @@ async function shEditFrontPhoto(p, front) {
     const issues = qa.issues.concat(layout.issues);
     const ok = qa.ok && layout.ok;
     console.log('[shopify] picture stock ' + p.stockid + ' try ' + attempt + ' checked in ' + Math.round((Date.now() - t0) / 1000) + 's total: ' + (ok ? 'PASS' : 'FAIL - ' + issues.join('; ').slice(0, 300)));
-    const score = unverified ? 50 : issues.length;
+    const HEAVY = /background|artwork|colours? differ|shadow|price|date|batch|watermark|logo|cropped|tilt|not centred|standard size/i;
+    const score = unverified ? 50 : issues.reduce((n, t) => n + (HEAVY.test(String(t)) ? 10 : 1), 0);   // a wrong background must never beat a few doubtful words
     const cand = { img: final, model, score, result: { ok, attempts: attempt, issues, warnings }, promptKind: cur_prompt_kind };
     console.log('[shopify][PICLOG] ' + budget.tag + ' -- TRY ' + attempt + ' RESULT: ' + (ok ? 'PASS' : 'FAIL') + ' | score=' + score + ' (fewer problems = better)' + (issues.length ? ' | problems: ' + issues.join(' ;; ').slice(0, 900) : ''));
     if (!best || score < best.score) { best = cand; console.log('[shopify][PICLOG] ' + budget.tag + ' -- TRY ' + attempt + ' is now the BEST picture so far'); }
