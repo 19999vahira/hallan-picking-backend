@@ -957,6 +957,29 @@ app.get('/api/stock/:stockid/retail-price', async (req, res) => {
   }
 });
  
+// ---- Label Printer "Add product": name, all barcodes and the retail price (PRICEID = 1, same price the rest of the portal calls Retail) for one stockid ----
+app.get('/api/stock/:stockid/label-info', async (req, res) => {
+  try {
+    const out = await withConnection(async conn => {
+      const st = await conn.execute(`SELECT STOCKID, NAME FROM VESTOCK WHERE STOCKID = :id`, { id: req.params.stockid });
+      const bc = await conn.execute(`SELECT BARCODE FROM VEBARCODES WHERE STOCKID = :id ORDER BY BARCODE`, { id: req.params.stockid });
+      const pr = await conn.execute(`SELECT PRICE_NET FROM STOCK_PRICES WHERE STOCKID = :id AND PRICEID = 1`, { id: req.params.stockid });
+      const s0 = lower(st.rows)[0];
+      const p0 = lower(pr.rows)[0];
+      return {
+        stockid: s0 ? s0.stockid : null,
+        name: s0 ? s0.name : null,
+        barcodes: lower(bc.rows).map(r => String(r.barcode || '').trim()).filter(Boolean),
+        retail_price: p0 ? p0.price_net : null
+      };
+    });
+    res.json(out);
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
 // ---- Barcode lookup: barcode -> stock item ----
 // Requires a VEBARCODE table (BARCODE, STOCKID) synced from Firebird. See test_oracle.py.
 app.get('/api/stock/barcode/:code', async (req, res) => {
