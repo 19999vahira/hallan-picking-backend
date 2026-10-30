@@ -13476,11 +13476,157 @@ app.delete('/api/labels/:id', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
+/* ---------------------------------------------------------
+   STANDARD LABELS (Label Printer -> "Standard labels")
+   A standard label is a reusable template: a fixed label size plus the
+   size/position of every text box and barcode (text boxes can be set to
+   "auto-fit" so the biggest font that fits is used). Choosing one under
+   New label or in the Print queue starts from this layout.
+   Same shape as LABEL_TEMPLATES, in its own table so the two lists never
+   mix. Table is created automatically on boot (ensureLabelStandardsTable).
+
+   Endpoints (gated by the 'labels' module, the /api/labels prefix covers them):
+     GET    /api/labels-standards        -> { standards: [...] }
+     POST   /api/labels-standards        -> create { name, width_mm, height_mm, config }
+     PUT    /api/labels-standards/:id    -> edit / rename
+     DELETE /api/labels-standards/:id    -> delete
+   --------------------------------------------------------- */
+async function ensureLabelStandardsTable() {
+  const statements = [
+    `CREATE TABLE LABEL_STANDARDS (
+       STANDARD_ID NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+       NAME        VARCHAR2(200) NOT NULL,
+       NAME_KEY    VARCHAR2(200) NOT NULL,
+       WIDTH_MM    NUMBER(7,2) NOT NULL,
+       HEIGHT_MM   NUMBER(7,2) NOT NULL,
+       CONFIG      CLOB NOT NULL,
+       CREATED_BY  VARCHAR2(200),
+       CREATED_AT  TIMESTAMP DEFAULT SYSTIMESTAMP,
+       UPDATED_BY  VARCHAR2(200),
+       UPDATED_AT  TIMESTAMP
+     )`,
+    `CREATE UNIQUE INDEX LABEL_STANDARDS_NAME_UX ON LABEL_STANDARDS (NAME_KEY)`
+  ];
+  await withConnection(async conn => {
+    for (const sql of statements) {
+      try {
+        await conn.execute(sql, {}, { autoCommit: true });
+        console.log('[label-standards] applied:', sql.trim().split(/\s+/).slice(0, 3).join(' '));
+      } catch (e) {
+        if (e.errorNum !== 955) console.error('[label-standards] schema error:', e.message);
+      }
+    }
+  });
+}
+
+app.get('/api/labels-standards', async (req, res) => {
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT STANDARD_ID, NAME, WIDTH_MM, HEIGHT_MM, CONFIG, CREATED_BY, CREATED_AT, UPDATED_BY, UPDATED_AT
+       FROM LABEL_STANDARDS
+       ORDER BY LOWER(NAME), STANDARD_ID`,
+      {},
+      { fetchInfo: { CONFIG: { type: oracledb.STRING } } }
+    ));
+    const standards = lower(result.rows).map(r => {
+      let elements = [];
+      try { elements = (JSON.parse(r.config || '{}').elements) || []; } catch (_) { elements = []; }
+      return {
+        standard_id: r.standard_id,
+        name: r.name,
+        width_mm: Number(r.width_mm),
+        height_mm: Number(r.height_mm),
+        elements,
+        created_by: r.created_by,
+        updated_by: r.updated_by || r.created_by,
+        updated_at: r.updated_at || r.created_at
+      };
+    });
+    res.json({ standards });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/labels-standards', async (req, res) => {
+  const p = parseLabelBody(req.body);
+  if (p.error) return res.status(400).json({ error: p.error.replace('the label', 'the standard label') });
+  try {
+    const newId = await withConnection(async conn => {
+      const r = await conn.execute(
+        `INSERT INTO LABEL_STANDARDS (NAME, NAME_KEY, WIDTH_MM, HEIGHT_MM, CONFIG, CREATED_BY)
+         VALUES (:std_name, :std_key, :std_w, :std_h, :std_config, :std_user)
+         RETURNING STANDARD_ID INTO :std_new_id`,
+        {
+          std_name: { val: p.name, type: oracledb.STRING },
+          std_key: { val: p.nameKey, type: oracledb.STRING },
+          std_w: p.width,
+          std_h: p.height,
+          std_config: { val: p.json, type: oracledb.CLOB },
+          std_user: { val: cnUserName(req), type: oracledb.STRING },
+          std_new_id: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT }
+        },
+        { autoCommit: true }
+      );
+      return r.outBinds.std_new_id[0];
+    });
+    res.json({ ok: true, standard_id: newId });
+  } catch (e) {
+    if (e.errorNum === 1) return res.status(409).json({ error: 'A standard label with that name already exists — choose a different name.' });
+    console.error(e); res.status(500).json({ error: e.message });
+  }
+});
+
+app.put('/api/labels-standards/:id', async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id)) return res.status(400).json({ error: 'Bad standard label id' });
+  const p = parseLabelBody(req.body);
+  if (p.error) return res.status(400).json({ error: p.error.replace('the label', 'the standard label') });
+  try {
+    const rows = await withConnection(async conn => {
+      const r = await conn.execute(
+        `UPDATE LABEL_STANDARDS
+            SET NAME = :std_name, NAME_KEY = :std_key, WIDTH_MM = :std_w, HEIGHT_MM = :std_h,
+                CONFIG = :std_config, UPDATED_BY = :std_user, UPDATED_AT = SYSTIMESTAMP
+          WHERE STANDARD_ID = :std_id`,
+        {
+          std_name: { val: p.name, type: oracledb.STRING },
+          std_key: { val: p.nameKey, type: oracledb.STRING },
+          std_w: p.width,
+          std_h: p.height,
+          std_config: { val: p.json, type: oracledb.CLOB },
+          std_user: { val: cnUserName(req), type: oracledb.STRING },
+          std_id: id
+        },
+        { autoCommit: true }
+      );
+      return r.rowsAffected;
+    });
+    if (!rows) return res.status(404).json({ error: 'That standard label no longer exists.' });
+    res.json({ ok: true, standard_id: id });
+  } catch (e) {
+    if (e.errorNum === 1) return res.status(409).json({ error: 'A standard label with that name already exists — choose a different name.' });
+    console.error(e); res.status(500).json({ error: e.message });
+  }
+});
+
+app.delete('/api/labels-standards/:id', async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id)) return res.status(400).json({ error: 'Bad standard label id' });
+  try {
+    const rows = await withConnection(async conn => {
+      const r = await conn.execute(`DELETE FROM LABEL_STANDARDS WHERE STANDARD_ID = :std_id`, { std_id: id }, { autoCommit: true });
+      return r.rowsAffected;
+    });
+    if (!rows) return res.status(404).json({ error: 'That standard label no longer exists.' });
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
 initPool()
   .then(async () => {
     await ensureReturnsTables();
     await ensureSupplierCreditNoteTables();
     await ensureLabelTemplatesTable();
+    await ensureLabelStandardsTable();
     await ensureStockAdjustmentsTable();
     await ensureOnlineDataChecksTable();
     await ensureShopifySyncTable();
