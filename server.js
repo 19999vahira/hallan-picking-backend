@@ -13621,12 +13621,180 @@ app.delete('/api/labels-standards/:id', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
+/* ---------------------------------------------------------
+   LABEL PRINT QUEUE (shared by every device)
+   Labels waiting to be printed. Stored on the server so a label added
+   on a phone / scanner shows up on every other device that opens the
+   queue. One row per queued label (with its own copies count).
+
+   Table (created on boot by ensureLabelQueueTable):
+     LABEL_QUEUE (QUEUE_ID, NAME, WIDTH_MM, HEIGHT_MM, CONFIG CLOB,
+                  COPIES, PRINTED 0/1, CREATED_BY/AT, PRINTED_AT)
+
+   Endpoints (gated by the 'labels' module via the /api/labels prefix):
+     GET    /api/labels-queue               -> { items: [...] } oldest first
+     POST   /api/labels-queue               -> add { name, width_mm, height_mm, config, copies }
+     PUT    /api/labels-queue/:id           -> change { copies } (also resets to "waiting")
+     POST   /api/labels-queue/mark-printed  -> { ids: [...] }
+     POST   /api/labels-queue/clear         -> { only_printed: true|false }
+     DELETE /api/labels-queue/:id           -> remove one
+   --------------------------------------------------------- */
+async function ensureLabelQueueTable() {
+  const statements = [
+    `CREATE TABLE LABEL_QUEUE (
+       QUEUE_ID   NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+       NAME       VARCHAR2(200),
+       WIDTH_MM   NUMBER(7,2) NOT NULL,
+       HEIGHT_MM  NUMBER(7,2) NOT NULL,
+       CONFIG     CLOB NOT NULL,
+       COPIES     NUMBER(5) DEFAULT 1 NOT NULL,
+       PRINTED    NUMBER(1) DEFAULT 0 NOT NULL,
+       CREATED_BY VARCHAR2(200),
+       CREATED_AT TIMESTAMP DEFAULT SYSTIMESTAMP,
+       PRINTED_AT TIMESTAMP
+     )`
+  ];
+  await withConnection(async conn => {
+    for (const sql of statements) {
+      try {
+        await conn.execute(sql, {}, { autoCommit: true });
+        console.log('[label-queue] applied:', sql.trim().split(/\s+/).slice(0, 3).join(' '));
+      } catch (e) {
+        if (e.errorNum !== 955) console.error('[label-queue] schema error:', e.message);
+      }
+    }
+  });
+}
+
+function labelQueueCopies(v) {
+  let n = parseInt(v, 10);
+  if (!(n >= 1)) n = 1;
+  return Math.min(500, n);
+}
+
+app.get('/api/labels-queue', async (req, res) => {
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT QUEUE_ID, NAME, WIDTH_MM, HEIGHT_MM, CONFIG, COPIES, PRINTED, CREATED_BY, CREATED_AT
+         FROM LABEL_QUEUE
+        ORDER BY QUEUE_ID`,
+      {},
+      { fetchInfo: { CONFIG: { type: oracledb.STRING } } }
+    ));
+    const items = lower(result.rows).map(r => {
+      let elements = [];
+      try { elements = (JSON.parse(r.config || '{}').elements) || []; } catch (_) { elements = []; }
+      return {
+        queue_id: r.queue_id,
+        name: r.name || '',
+        width_mm: Number(r.width_mm),
+        height_mm: Number(r.height_mm),
+        elements,
+        copies: Number(r.copies) || 1,
+        printed: Number(r.printed) === 1,
+        created_by: r.created_by,
+        created_at: r.created_at
+      };
+    });
+    res.json({ items });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/labels-queue', async (req, res) => {
+  const body = req.body || {};
+  const w = Number(body.width_mm), h = Number(body.height_mm);
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w < 5 || h < 5 || w > 500 || h > 500) {
+    return res.status(400).json({ error: 'Label width and height must be between 5 and 500 mm' });
+  }
+  const cfg = body.config;
+  if (!cfg || !Array.isArray(cfg.elements) || cfg.elements.length > 60) {
+    return res.status(400).json({ error: 'The label design is missing or too large' });
+  }
+  const json = JSON.stringify({ elements: cfg.elements });
+  if (json.length > 200000) return res.status(400).json({ error: 'The label design is too large' });
+  try {
+    const newId = await withConnection(async conn => {
+      const r = await conn.execute(
+        `INSERT INTO LABEL_QUEUE (NAME, WIDTH_MM, HEIGHT_MM, CONFIG, COPIES, PRINTED, CREATED_BY)
+         VALUES (:q_name, :q_w, :q_h, :q_config, :q_copies, :q_printed, :q_user)
+         RETURNING QUEUE_ID INTO :q_new_id`,
+        {
+          q_name: { val: String(body.name || '').trim().slice(0, 200), type: oracledb.STRING },
+          q_w: Math.round(w * 100) / 100,
+          q_h: Math.round(h * 100) / 100,
+          q_config: { val: json, type: oracledb.CLOB },
+          q_copies: labelQueueCopies(body.copies),
+          q_printed: body.printed ? 1 : 0,
+          q_user: { val: cnUserName(req), type: oracledb.STRING },
+          q_new_id: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT }
+        },
+        { autoCommit: true }
+      );
+      return r.outBinds.q_new_id[0];
+    });
+    res.json({ ok: true, queue_id: newId });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/labels-queue/mark-printed', async (req, res) => {
+  const ids = (Array.isArray((req.body || {}).ids) ? req.body.ids : []).map(Number).filter(Number.isInteger).slice(0, 500);
+  if (!ids.length) return res.json({ ok: true, updated: 0 });
+  try {
+    const n = await withConnection(async conn => {
+      const binds = {}; const ph = ids.map((id, i) => { binds['q' + i] = id; return ':q' + i; });
+      const r = await conn.execute(
+        `UPDATE LABEL_QUEUE SET PRINTED = 1, PRINTED_AT = SYSTIMESTAMP WHERE QUEUE_ID IN (${ph.join(',')})`,
+        binds, { autoCommit: true });
+      return r.rowsAffected;
+    });
+    res.json({ ok: true, updated: n });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/labels-queue/clear', async (req, res) => {
+  const onlyPrinted = !!(req.body || {}).only_printed;
+  try {
+    const n = await withConnection(async conn => {
+      const r = await conn.execute(
+        onlyPrinted ? `DELETE FROM LABEL_QUEUE WHERE PRINTED = 1` : `DELETE FROM LABEL_QUEUE`,
+        {}, { autoCommit: true });
+      return r.rowsAffected;
+    });
+    res.json({ ok: true, removed: n });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.put('/api/labels-queue/:id', async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id)) return res.status(400).json({ error: 'Bad queue id' });
+  try {
+    const rows = await withConnection(async conn => {
+      const r = await conn.execute(
+        `UPDATE LABEL_QUEUE SET COPIES = :q_copies, PRINTED = 0, PRINTED_AT = NULL WHERE QUEUE_ID = :q_id`,
+        { q_copies: labelQueueCopies((req.body || {}).copies), q_id: id }, { autoCommit: true });
+      return r.rowsAffected;
+    });
+    if (!rows) return res.status(404).json({ error: 'That queued label no longer exists (it may have been removed on another device).' });
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.delete('/api/labels-queue/:id', async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id)) return res.status(400).json({ error: 'Bad queue id' });
+  try {
+    await withConnection(conn => conn.execute(`DELETE FROM LABEL_QUEUE WHERE QUEUE_ID = :q_id`, { q_id: id }, { autoCommit: true }));
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
 initPool()
   .then(async () => {
     await ensureReturnsTables();
     await ensureSupplierCreditNoteTables();
     await ensureLabelTemplatesTable();
     await ensureLabelStandardsTable();
+    await ensureLabelQueueTable();
     await ensureStockAdjustmentsTable();
     await ensureOnlineDataChecksTable();
     await ensureShopifySyncTable();
