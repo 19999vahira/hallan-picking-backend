@@ -13350,6 +13350,17 @@ async function ensureLabelTemplatesTable() {
   });
 }
 
+// Pictures on labels are stored inside the label design as data: URLs (the browser shrinks them first).
+const LABEL_MAX_JSON_CHARS = 8000000;
+function labelElementsOk(elements) {
+  for (const el of elements) {
+    if (el && el.type === 'image') {
+      if (typeof el.src !== 'string' || !/^data:image\/(png|jpe?g|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(el.src)) return false;
+    }
+  }
+  return true;
+}
+
 // Validates a create/edit body. Returns { error } or the cleaned values.
 function parseLabelBody(body) {
   body = body || {};
@@ -13363,8 +13374,9 @@ function parseLabelBody(body) {
   const cfg = body.config;
   if (!cfg || !Array.isArray(cfg.elements)) return { error: 'The label design is missing' };
   if (cfg.elements.length > 60) return { error: 'A label can have at most 60 items' };
+  if (!labelElementsOk(cfg.elements)) return { error: 'One of the pictures on the label is not a valid image' };
   const json = JSON.stringify({ elements: cfg.elements });
-  if (json.length > 200000) return { error: 'The label design is too large' };
+  if (json.length > LABEL_MAX_JSON_CHARS) return { error: 'The label design is too large (try smaller pictures)' };
   return {
     name,
     nameKey: name.toLowerCase(),
@@ -13710,8 +13722,9 @@ app.post('/api/labels-queue', async (req, res) => {
   if (!cfg || !Array.isArray(cfg.elements) || cfg.elements.length > 60) {
     return res.status(400).json({ error: 'The label design is missing or too large' });
   }
+  if (!labelElementsOk(cfg.elements)) return res.status(400).json({ error: 'One of the pictures on the label is not a valid image' });
   const json = JSON.stringify({ elements: cfg.elements });
-  if (json.length > 200000) return res.status(400).json({ error: 'The label design is too large' });
+  if (json.length > LABEL_MAX_JSON_CHARS) return res.status(400).json({ error: 'The label design is too large (try smaller pictures)' });
   try {
     const newId = await withConnection(async conn => {
       const r = await conn.execute(
