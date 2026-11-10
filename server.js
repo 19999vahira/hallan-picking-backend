@@ -12580,6 +12580,83 @@ app.post('/api/returns/lists/:id/credit-note-received', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
+// ---- \"Partial Credit Received\": the supplier has only credited SOME of the items.
+//      The ticked items (credit received) move to a new Returned Goods batch that keeps the same
+//      dates / sign-off / signature; the unticked items (no credit yet) stay in this Awaiting Credit
+//      Note list. If every item is ticked it is the same as \"Credit Notes Received\". ----
+app.post('/api/returns/lists/:id/partial-credit-received', async (req, res) => {
+  const ids = Array.from(new Set(((req.body && req.body.received_item_ids) || []).map(Number).filter(n => Number.isFinite(n))));
+  if (!ids.length) return res.status(400).json({ error: 'Tick at least one item that the credit was received for' });
+  try {
+    const out = await withConnection(async conn => {
+      try {
+        const lr = await conn.execute(
+          `SELECT RETURN_ID, SUPPID, SUPPLIER_NAME, STATUS, CREATED_BY, CREATED_AT, CLOSED_AT, RETURNED_AT,
+                  RETURNED_BY, ACCEPTED_BY, SIGNOFF_DATE, SIGNATURE
+             FROM RETURNS_LISTS WHERE RETURN_ID = :id`,
+          { id: req.params.id }
+        );
+        const list = lower(lr.rows)[0];
+        if (!list) throw Object.assign(new Error('List not found'), { status: 404 });
+        if (list.status !== 'AWAITING_CREDIT') throw Object.assign(new Error('Only a list that is awaiting a credit note can be partly credited'), { status: 409 });
+        const sig = list.signature ? await clobToString(list.signature) : null;
+
+        const all = await conn.execute(
+          `SELECT ITEM_ID FROM RETURNS_ITEMS WHERE RETURN_ID = :id AND DESTINATION IS NULL`,
+          { id: req.params.id }
+        );
+        const allIds = lower(all.rows).map(r => Number(r.item_id));
+        const received = ids.filter(i => allIds.includes(i));
+        if (!received.length) throw Object.assign(new Error('None of the ticked items are on this list'), { status: 400 });
+
+        // everything ticked -> the whole list is credited
+        if (received.length === allIds.length) {
+          await conn.execute(
+            `UPDATE RETURNS_LISTS SET STATUS = 'RETURNED', CREDIT_NOTE_AT = SYSTIMESTAMP WHERE RETURN_ID = :id AND STATUS = 'AWAITING_CREDIT'`,
+            { id: req.params.id }
+          );
+          await conn.commit();
+          return { ok: true, whole_list: true, received: received.length, remaining: 0 };
+        }
+
+        const created = await conn.execute(
+          `INSERT INTO RETURNS_LISTS (SUPPID, SUPPLIER_NAME, STATUS, CREATED_BY, CREATED_AT, CLOSED_AT, RETURNED_AT, CREDIT_NOTE_AT,
+                                      RETURNED_BY, ACCEPTED_BY, SIGNOFF_DATE, SIGNATURE)
+           VALUES (:suppid, :supplier_name, 'RETURNED', :created_by, :created_at, :closed_at, :returned_at, SYSTIMESTAMP,
+                   :returned_by, :accepted_by, :signoff_date, :signature)
+           RETURNING RETURN_ID INTO :out_id`,
+          {
+            suppid: { val: list.suppid === null || list.suppid === undefined ? null : Number(list.suppid), type: oracledb.NUMBER },
+            supplier_name: list.supplier_name,
+            created_by: { val: list.created_by || null, type: oracledb.STRING },
+            created_at: { val: list.created_at || null, type: oracledb.DATE },
+            closed_at: { val: list.closed_at || null, type: oracledb.DATE },
+            returned_at: { val: list.returned_at || null, type: oracledb.DATE },
+            returned_by: { val: list.returned_by || null, type: oracledb.STRING },
+            accepted_by: { val: list.accepted_by || null, type: oracledb.STRING },
+            signoff_date: { val: list.signoff_date || null, type: oracledb.DATE },
+            signature: { val: sig, type: oracledb.CLOB },
+            out_id: { dir: oracledb.BIND_OUT, type: oracledb.NUMBER }
+          }
+        );
+        const newId = created.outBinds.out_id[0];
+        const binds = { new_id: newId, old_id: req.params.id };
+        const ph = received.map((id, i) => { binds['i' + i] = id; return ':i' + i; }).join(',');
+        await conn.execute(
+          `UPDATE RETURNS_ITEMS SET RETURN_ID = :new_id WHERE RETURN_ID = :old_id AND DESTINATION IS NULL AND ITEM_ID IN (${ph})`,
+          binds
+        );
+        await conn.commit();
+        return { ok: true, whole_list: false, credited_return_id: newId, received: received.length, remaining: allIds.length - received.length };
+      } catch (e) {
+        try { await conn.rollback(); } catch (_) {}
+        throw e;
+      }
+    });
+    res.json(out);
+  } catch (e) { console.error(e); res.status(e.status || 500).json({ error: e.message }); }
+});
+
 // ---- "Close": archives a finished RETURNED batch so it drops off the
 //      Returned Goods screen. Deliberately a status change rather than a
 //      DELETE — the return record and its items stay in the database for
