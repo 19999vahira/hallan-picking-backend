@@ -916,6 +916,21 @@ app.get('/api/stock/search', async (req, res) => {
       .sort((a, b) => b.score.matchedCount - a.score.matchedCount || a.score.distance - b.score.distance)
       .slice(0, 40)
       .map(x => x.row);
+
+    // Retail price (PRICEID = 1) for just the rows we are returning, so the scan / search box can show it.
+    if (scored.length) {
+      try {
+        const pBinds = {};
+        const pPh = scored.map((r, i) => { pBinds['p' + i] = r.stockid; return ':p' + i; }).join(',');
+        const pr = await withConnection(conn => conn.execute(
+          `SELECT STOCKID, MAX(PRICE_NET) AS PRICE_NET FROM STOCK_PRICES WHERE PRICEID = 1 AND STOCKID IN (${pPh}) GROUP BY STOCKID`,
+          pBinds
+        ));
+        const priceMap = {};
+        lower(pr.rows).forEach(r => { priceMap[r.stockid] = r.price_net; });
+        scored.forEach(r => { r.retail_price = priceMap[r.stockid] !== undefined ? priceMap[r.stockid] : null; });
+      } catch (pe) { console.error('stock/search price lookup', pe); }
+    }
  
     res.json({ items: scored });
   } catch (e) {
@@ -987,7 +1002,8 @@ app.get('/api/stock/barcode/:code', async (req, res) => {
   if (!code) return res.json({ item: null });
   try {
     const result = await withConnection(conn => conn.execute(
-      `SELECT s.STOCKID, s.NAME, s.QUANTITY, s.REORDERLEVEL, s.MAXSTOCKLEVEL, s.DEPTID, b.BARCODE
+      `SELECT s.STOCKID, s.NAME, s.QUANTITY, s.REORDERLEVEL, s.MAXSTOCKLEVEL, s.DEPTID, b.BARCODE,
+              (SELECT MAX(p.PRICE_NET) FROM STOCK_PRICES p WHERE p.STOCKID = s.STOCKID AND p.PRICEID = 1) AS RETAIL_PRICE
        FROM VEBARCODES b
        JOIN VESTOCK s ON s.STOCKID = b.STOCKID
        WHERE b.BARCODE = :code`,
