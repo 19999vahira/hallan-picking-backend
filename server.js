@@ -10028,12 +10028,12 @@ app.post('/api/staff/holiday-upload', staffAuthMiddleware, requireStaffRole('hr'
             await conn.execute(
               `INSERT INTO staff_holiday_history
                  (employee_id, employee_name, start_date, end_date, days, holiday_type, note, approved_by, source)
-               VALUES (:id, :name, TO_DATE(:sd,'YYYY-MM-DD'), TO_DATE(:ed,'YYYY-MM-DD'), :days, :type, :note, :by, 'upload')`,
+               VALUES (:id, :name, TO_DATE(:sd,'YYYY-MM-DD'), TO_DATE(:ed,'YYYY-MM-DD'), :days, :htype, :note, :approver, 'upload')`,
               {
                 id, name: r.name ? String(r.name).slice(0, 200) : null, sd, ed, days,
-                type: String(r.type || 'Holiday').slice(0, 50),
+                htype: String(r.type || 'Holiday').slice(0, 50),
                 note: r.note ? String(r.note).slice(0, 500) : null,
-                by: String(req.staffUser.employeeId).slice(0, 100)
+                approver: String(req.staffUser.employeeId).slice(0, 100)
               });
             result.inserted++;
           } catch (e) {
@@ -10133,13 +10133,13 @@ app.patch('/api/staff/leave-requests/:id/status', staffAuthMiddleware, requireSt
         await conn.execute(
           `INSERT INTO staff_holiday_history
              (employee_id, employee_name, start_date, end_date, days, holiday_type, note, approved_by, source, request_id)
-           VALUES (:emp, :name, :sd, :ed, :days, 'Holiday', :note, :by, 'request', :rid)`,
+           VALUES (:emp, :name, :sd, :ed, :days, 'Holiday', :note, :approver, 'request', :rid)`,
           {
             emp: String(cur.employee_id),
             name: (lower(nm.rows)[0] || {}).full_name || null,
             sd: cur.start_date, ed: cur.end_date, days: newDays || null,
             note: note ? String(note).slice(0, 500) : null,
-            by: String(req.staffUser.employeeId).slice(0, 100),
+            approver: String(req.staffUser.employeeId).slice(0, 100),
             rid: Number(req.params.id)
           });
       }
