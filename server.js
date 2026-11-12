@@ -6065,12 +6065,12 @@ const SH_PHOTOS_TO_GEMINI = 6;
 async function shLoadPhotos(stockid, withData) {
   return withConnection(async conn => {
     const res = await conn.execute(
-      `SELECT ID, ROLE, MIME, CREATED_AT, CREATED_BY${withData ? ', IMAGE_DATA' : ''}
+      `SELECT ID, ROLE, MIME, CREATED_AT, CREATED_BY, SOURCE${withData ? ', IMAGE_DATA' : ''}
          FROM SHOPIFY_PHOTOS WHERE STOCKID = :id
         ORDER BY CASE ROLE WHEN 'front' THEN 0 WHEN 'back' THEN 1 WHEN 'nutrition' THEN 2 WHEN 'side' THEN 3 ELSE 4 END, ID`,
       { id: stockid });
     return lower(res.rows).map(r => ({
-      id: Number(r.id), role: r.role, mime: r.mime || 'image/jpeg', created_at: r.created_at, created_by: r.created_by,
+      id: Number(r.id), role: r.role, mime: r.mime || 'image/jpeg', created_at: r.created_at, created_by: r.created_by, source: r.source || '',
       buffer: withData ? r.image_data : null
     }));
   });
@@ -6306,20 +6306,64 @@ async function shNormalizePack(buffer) {
 //   SH_IMAGE_HOLD_FAILED=1 (hold a picture that still has problems back from the website; default: it is used as the final picture)
 //   SH_IMAGE_KEEP_SMALL_PRINT=0 (remove all small print instead of keeping it)   SH_IMAGE_SAFE_MODE=1 (second try removes all small print)
 //   SH_WATERMARK=off   SH_WATERMARK_SIZE (0.14 = logo height as a fraction of the picture)   SH_WATERMARK_OPACITY (7 = x the built-in 5%)   SH_WATERMARK_GREY (70)   SH_WATERMARK_EMBOSS=off
-const SH_IMG_MAX_TRIES = 1;   // one picture per product: no automatic checker and no automatic redo (the person compares it with the real pack)
+const SH_IMG_MAX_TRIES = 2;   // at most: 1 edit + 1 correction (the correction only happens when the check finds a real fault). Never more.
 const SH_IMG_MAX_REQUESTS = Math.min(6, Math.max(1, Number(process.env.SH_IMAGE_MAX_REQUESTS) || 2));
 const SH_IMG_BUDGET_MS = Math.max(60, Number(process.env.SH_IMAGE_BUDGET_SEC) || 240) * 1000;
 const SH_PIC_NOTE_TAG = 'Picture check: ';
 // Only the SHORT prompt exists now (the long prompt was removed).
-const SH_IMG_CHECK_ON = false;   // the Gemini picture checker is switched off
 const shEnvOn = (v, dflt) => { const x = String(v == null ? '' : v).trim().toLowerCase(); return x === '' ? dflt : ['1', 'true', 'yes', 'on'].includes(x); };
 // Small print is KEPT when the model can draw it correctly; only a word / line it cannot draw correctly is removed.
 const SH_KEEP_SMALL_PRINT = shEnvOn(process.env.SH_IMAGE_KEEP_SMALL_PRINT, true);
-const SH_IMG_HOLD_FAILED = shEnvOn(process.env.SH_IMAGE_HOLD_FAILED, false);
+// The automatic picture check (a cheap Gemini TEXT call that reads the result). ON by default; SH_IMAGE_CHECK=off switches it off.
+const SH_IMG_CHECK_ON = shEnvOn(process.env.SH_IMAGE_CHECK, true);
+// A picture that still has a fault after the correction is HELD BACK (not sent to Shopify / the website) until a person looks at it.
+const SH_IMG_HOLD_FAILED = shEnvOn(process.env.SH_IMAGE_HOLD_FAILED, true);
 // One picture request is never retried on a timeout inside the call: after SH_IMAGE_CALL_SEC (default 110) it is given up.
 const SH_IMG_CALL_MS = Math.max(40, Number(process.env.SH_IMAGE_CALL_SEC) || 110) * 1000;
 
-// A short, plain version of the instructions, used only when the full prompt is refused (IMAGE_SAFETY false alarms happen).
+// ---- The three picture instructions (the model is told what to KEEP first, then what to REMOVE, then the output) ----
+const SH_PIC_OUTPUT_SPEC = `OUTPUT: one sharp, evenly lit SQUARE (1:1) image. The WHOLE pack upright and facing the camera, centred on a pure white background (#FFFFFF), its longest side about 85% of the frame, with NO shadow, reflection, border or frame. Do not add any logo, text, badge or decoration of your own.`;
+// Photo copied from the website: already a studio shot, so ONLY the shop's watermark is removed (fewer changes = the pack stays exactly as it is).
+function shEditPromptWebsite(p) {
+  return `Edit the attached product photo of "${p.title}" (a packaged food product).
+
+REMOVE ONLY this: the semi-transparent watermark / ghost logo / shop or website mark laid over the picture. It is usually in the MIDDLE over the flat colour areas, but can sit in a corner or along an edge. It is NOT part of the pack. Erase it completely and rebuild the artwork and colours underneath so the area looks like clean, untouched printing.
+Also remove, if present: a price label or sticker, and any shadow or reflection.
+
+KEEP EXACTLY AS IT IS (do not redraw, restyle, recolour, translate or reword): the pack shape and proportions, all artwork and colours, the manufacturer's own brand logo, and every printed word, number, symbol and certification mark.
+
+TEXT RULE: if any word or line cannot be reproduced exactly and sharply, remove that whole line cleanly instead of drawing approximate letters. Never invent text.
+
+${SH_PIC_OUTPUT_SPEC}`;
+}
+// Photo taken in the warehouse: price stickers, dates, hands and a messy background have to go as well.
+function shEditPromptCamera(p) {
+  return `Edit the attached product photo of "${p.title}" (a packaged food product) into a clean e-commerce image of the SAME pack, front view only.
+
+KEEP EXACTLY AS IT IS (do not redraw, restyle, recolour, translate or reword): the pack shape and proportions, all artwork and colours, the manufacturer's own brand logo, and every printed word, number, symbol and certification mark.
+
+REMOVE COMPLETELY and rebuild the area underneath so it looks like clean, untouched printing:
+1. Any price label, price sticker, "£" amount or shop offer / promotion label.
+2. Any best-before / use-by / expiry date, production date or batch / lot code.
+3. Any semi-transparent watermark, ghost logo or shop / website mark laid over the picture (often in the middle over flat colour; NOT the manufacturer's logo).
+4. Hands, fingers, other objects, the background, every shadow and every reflection.
+
+TEXT RULE: if any word or line cannot be reproduced exactly and sharply, remove that whole line cleanly instead of drawing approximate letters. Never invent text.
+
+${SH_PIC_OUTPUT_SPEC}`;
+}
+// The ONE correction: works on the picture that was just made (not on the original again) and fixes only what the check found.
+function shEditPromptFix(p, fixes) {
+  return `IMAGE 1 is the ORIGINAL photo of "${p.title}" (reference only: the true artwork, colours and wording). IMAGE 2 is a cleaned-up version of it that still has problems.
+Return a corrected version of IMAGE 2. Fix ONLY these problems:
+${(fixes || []).map((f, i) => (i + 1) + '. ' + f).join('\n')}
+
+Change NOTHING else in IMAGE 2: keep the pack shape, artwork, colours, the manufacturer's logo and every correct word exactly as they are. Never invent text.
+
+${SH_PIC_OUTPUT_SPEC}`;
+}
+
+// (kept for reference, no longer used) A short, plain version of the instructions (IMAGE_SAFETY false alarms happen).
 function shEditPromptLite(p, fixes) {
   const extra = (fixes && fixes.length) ? '\nAlso fix these problems found in an earlier attempt:\n' + fixes.map((f, i) => (i + 1) + '. ' + f).join('\n') : '';
   return `Edit this product photo of "${p.title}" into a clean e-commerce image of the same pack, front view only.
@@ -6562,10 +6606,11 @@ async function shEditFrontPhoto(p, front) {
     try {
       const retry = !!(prev && fixes.length);
       console.log('[shopify][PICLOG] ' + budget.tag + ' -- TRY ' + attempt + ' of ' + SH_IMG_MAX_TRIES + ': ' + (retry ? 'RETRY (sends the ORIGINAL photo + the previous rejected picture + ' + fixes.length + ' fixes)' : 'FIRST try (sends the original photo only)') + ' | requests left=' + budget.left);
-      const shortP = shEditPromptLite(p, retry ? fixes : []);
-      budget.kinds = ['SHORT (lite) prompt'];
-      const raw = await shGeminiImageOnce(shortP, [front],
-        retry ? 'Tidying the front photo (second try)' : 'Tidying the front photo', [], budget);
+      const isWeb = String(front.source || '') === 'website';
+      const editP = retry ? shEditPromptFix(p, fixes) : (isWeb ? shEditPromptWebsite(p) : shEditPromptCamera(p));
+      budget.kinds = [retry ? 'CORRECTION prompt (original + the picture to fix)' : (isWeb ? 'WEBSITE prompt (watermark only)' : 'CAMERA prompt (full clean-up)')];
+      const raw = await shGeminiImageOnce(editP, retry ? [front, prev] : [front],
+        retry ? 'Correcting the picture' : 'Tidying the front photo', [], budget);
       model = raw.model || model;
       cur_prompt_kind = raw.promptKind || '?';
       console.log('[shopify] picture stock ' + p.stockid + ' try ' + attempt + ': ' + model + ' answered in ' + Math.round((Date.now() - t0) / 1000) + 's');
@@ -6976,6 +7021,488 @@ app.post('/api/stock/shopify/completed', async (req, res) => {
       }
     });
     res.json({ ok: true, completed: done === 1 });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ====================================================================
+//  SHOPIFY AUTOMATION  (Stock Info > Shopify > Supplier > Automate)
+//  Runs the same steps you press by hand, one product at a time, in the background on the server:
+//    1) Pull from website (copies the website pictures in)   2) Generate: text, then the tidied picture (Gemini)
+//    3) Send to Shopify (optional, new products are created as draft)   4) delete the website pictures once the tidied picture is saved
+//  Products are put in batches of the size you choose (Batch 1, Batch 2 ...). When a batch is finished the next one
+//  starts straight away, until the whole supplier is done. The "Completed" tick stays yours (the Complete button in each batch).
+//  Safety: Pause / Stop any time; the run pauses itself after several failures in a row (so it never burns Gemini credit
+//  in a loop); nothing already Completed is touched; a picture that failed its check is NOT sent and its pictures are kept.
+//  Tables (created automatically on boot): SHOPIFY_AUTO_RUN, SHOPIFY_AUTO_ITEM.
+//  Optional env vars:  SH_AUTO_PHOTO_WAIT_MIN (default 6)  SH_AUTO_MAX_FAILS_IN_ROW (default 5)
+//                      SH_AUTO_KEEP_WEBSITE_PHOTOS=1  (never delete the website pictures)
+// ====================================================================
+const SH_AUTO_PHOTO_WAIT_MS = Math.max(1, Number(process.env.SH_AUTO_PHOTO_WAIT_MIN) || 6) * 60000;
+const SH_AUTO_MAX_FAILS = Math.max(2, Number(process.env.SH_AUTO_MAX_FAILS_IN_ROW) || 5);
+const SH_AUTO_KEEP_PHOTOS = ['1', 'true', 'yes'].includes(String(process.env.SH_AUTO_KEEP_WEBSITE_PHOTOS || '').trim().toLowerCase());
+const SH_AUTO_POLL_MS = 15000;
+const SH_AUTO_PREFETCH = 8;      // how many products ahead get their website pictures requested (the pull takes about a minute)
+const SH_AUTO_MAX_BATCH = 500;
+const shAuto = { busy: false, fails: 0, prefetched: new Set(), thumbs: new Map() };
+
+async function ensureShopifyAutoTables() {
+  const ddls = [
+    `CREATE TABLE SHOPIFY_AUTO_RUN (
+       ID           NUMBER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+       SUPPID       NUMBER NOT NULL,
+       SUPP_NAME    VARCHAR2(300),
+       LIST_KIND    VARCHAR2(10) NOT NULL,
+       BATCH_SIZE   NUMBER NOT NULL,
+       SEND_SHOPIFY NUMBER(1) DEFAULT 1 NOT NULL,
+       STATUS       VARCHAR2(12) DEFAULT 'running' NOT NULL,
+       NOTE         VARCHAR2(500),
+       CREATED_AT   TIMESTAMP DEFAULT SYSTIMESTAMP,
+       CREATED_BY   VARCHAR2(200),
+       FINISHED_AT  TIMESTAMP
+     )`,
+    `CREATE TABLE SHOPIFY_AUTO_ITEM (
+       ID         NUMBER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+       RUN_ID     NUMBER NOT NULL,
+       BATCH_NO   NUMBER NOT NULL,
+       POS        NUMBER NOT NULL,
+       STOCKID    NUMBER NOT NULL,
+       STATE      VARCHAR2(12) DEFAULT 'waiting' NOT NULL,
+       STEP       VARCHAR2(200),
+       MESSAGE    VARCHAR2(1000),
+       MSG_TYPE   VARCHAR2(8),
+       UPDATED_AT TIMESTAMP DEFAULT SYSTIMESTAMP
+     )`,
+    `CREATE INDEX SHOPIFY_AUTO_ITEM_IX ON SHOPIFY_AUTO_ITEM (RUN_ID, BATCH_NO)`,
+    `CREATE INDEX SHOPIFY_AUTO_ITEM_SX ON SHOPIFY_AUTO_ITEM (STOCKID)`
+  ];
+  for (const sql of ddls) {
+    try { await withConnection(conn => conn.execute(sql, [], { autoCommit: true })); console.log('[shopify][auto] applied:', sql.trim().split(/\s+/).slice(0, 3).join(' ')); }
+    catch (e) { if (e.errorNum !== 955 && e.errorNum !== 1408) console.error('[shopify][auto] schema error:', e.message); }
+  }
+}
+
+// ---------- small helpers ----------
+async function shAutoSetItem(itemId, state, step, msg, type) {
+  await withConnection(conn => conn.execute(
+    `UPDATE SHOPIFY_AUTO_ITEM SET STATE = :s, STEP = :st, MESSAGE = :m, MSG_TYPE = :t, UPDATED_AT = SYSTIMESTAMP WHERE ID = :id`,
+    { s: state, st: step ? shStr(step, 200) : null, m: msg ? shStr(msg, 1000) : null, t: type || null, id: itemId }, { autoCommit: true }));
+}
+async function shAutoIsRunning(runId) {
+  const r = lower((await withConnection(conn => conn.execute(`SELECT STATUS FROM SHOPIFY_AUTO_RUN WHERE ID = :id`, { id: runId }))).rows)[0];
+  return !!r && r.status === 'running';
+}
+async function shAutoPauseRun(runId, note) {
+  await withConnection(conn => conn.execute(
+    `UPDATE SHOPIFY_AUTO_RUN SET STATUS = 'paused', NOTE = :n WHERE ID = :id AND STATUS = 'running'`,
+    { n: shStr(note, 500), id: runId }, { autoCommit: true }));
+}
+// Gives a claimed product back (the run was paused / stopped while it was waiting for something)
+async function shAutoRelease(itemId, runId) {
+  await withConnection(async conn => {
+    await conn.execute(`UPDATE SHOPIFY_AUTO_ITEM SET STATE = 'waiting', STEP = NULL, UPDATED_AT = SYSTIMESTAMP WHERE ID = :id AND STATE = 'working'`, { id: itemId }, { autoCommit: true });
+    const r = lower((await conn.execute(`SELECT STATUS FROM SHOPIFY_AUTO_RUN WHERE ID = :id`, { id: runId })).rows)[0];
+    if (r && r.status === 'stopped') await conn.execute(`DELETE FROM SHOPIFY_AUTO_ITEM WHERE ID = :id AND STATE = 'waiting'`, { id: itemId }, { autoCommit: true });
+  });
+}
+async function shAutoLoadRow(stockid) {
+  return lower((await withConnection(conn => conn.execute(`${SH_STOCK_SELECT} WHERE s.STOCKID = :id`, { id: stockid }))).rows)[0] || null;
+}
+// "Pull from website" for products (same thing the camera window's button does)
+async function shAutoRequestPull(ids, by) {
+  await withConnection(async conn => {
+    for (const id of ids) {
+      await conn.execute(
+        `MERGE INTO WOO_PHOTO_IMPORT t USING (SELECT :id AS STOCKID FROM dual) s ON (t.STOCKID = s.STOCKID)
+         WHEN MATCHED THEN UPDATE SET t.STATUS = 'PENDING', t.REQUESTED_AT = SYSTIMESTAMP, t.REQUESTED_BY = :byu, t.FINISHED_AT = NULL, t.MESSAGE = NULL
+         WHEN NOT MATCHED THEN INSERT (STOCKID, STATUS, REQUESTED_BY) VALUES (s.STOCKID, 'PENDING', :byu2)`,
+        { id, byu: by || null, byu2: by || null }, { autoCommit: true });
+      shAuto.prefetched.add(id);
+    }
+  });
+}
+// Asks the website for the pictures of the next few products now, so they are ready when their turn comes
+async function shAutoPrefetch(runId, by) {
+  try {
+    const rows = lower((await withConnection(conn => conn.execute(
+      `SELECT i.STOCKID FROM SHOPIFY_AUTO_ITEM i
+        WHERE i.RUN_ID = :r AND i.STATE = 'waiting'
+          AND NOT EXISTS (SELECT 1 FROM SHOPIFY_PHOTOS p WHERE p.STOCKID = i.STOCKID)
+          AND NOT EXISTS (SELECT 1 FROM SHOPIFY_CONTENT c WHERE c.STOCKID = i.STOCKID AND DBMS_LOB.GETLENGTH(c.DESCRIPTION) > 0
+                           AND DBMS_LOB.GETLENGTH(c.IMAGE_DATA) > 0 AND c.IMAGE_SOURCE IS NOT NULL)
+        ORDER BY i.BATCH_NO, i.POS FETCH FIRST ${SH_AUTO_PREFETCH} ROWS ONLY`, { r: runId }))).rows);
+    const todo = rows.map(r => Number(r.stockid)).filter(id => !shAuto.prefetched.has(id));
+    if (todo.length) await shAutoRequestPull(todo, by);
+  } catch (e) { console.error('[shopify][auto] prefetch:', e.message); }
+}
+async function shAutoWaitForPhotos(runId, id, by) {
+  if (!shAuto.prefetched.has(id)) await shAutoRequestPull([id], by);
+  const deadline = Date.now() + SH_AUTO_PHOTO_WAIT_MS;
+  for (;;) {
+    const row = lower((await withConnection(conn => conn.execute(
+      `SELECT (SELECT COUNT(*) FROM SHOPIFY_PHOTOS WHERE STOCKID = :a) AS N,
+              (SELECT MAX(STATUS)  FROM WOO_PHOTO_IMPORT WHERE STOCKID = :b) AS ST,
+              (SELECT MAX(MESSAGE) FROM WOO_PHOTO_IMPORT WHERE STOCKID = :c) AS MSG
+         FROM dual`, { a: id, b: id, c: id }))).rows)[0];
+    if (Number(row.n) > 0) return { ok: true };
+    const st = String(row.st || '').toUpperCase();
+    if (st && st !== 'PENDING') {
+      return { ok: false, kind: 'none', message: st === 'ERROR'
+        ? 'Pull from website failed: ' + (row.msg || 'unknown error')
+        : 'No pictures found on the website for this product — add photos with the camera button, then press Retry' };
+    }
+    if (Date.now() > deadline) return { ok: false, kind: 'timeout', message: 'The website did not send the pictures within ' + Math.round(SH_AUTO_PHOTO_WAIT_MS / 60000) + ' minutes (is the website sync, Hallan-WooSync.ps1, running?). Press Retry later.' };
+    await shSleep(10000);
+    if (!(await shAutoIsRunning(runId))) return { ok: false, kind: 'aborted' };
+  }
+}
+
+// ---------- the worker: one product at a time ----------
+async function shAutoClaimNext() {
+  return withConnection(async conn => {
+    const runs = lower((await conn.execute(`SELECT ID, SUPPID, SEND_SHOPIFY, CREATED_BY FROM SHOPIFY_AUTO_RUN WHERE STATUS = 'running' ORDER BY ID`)).rows);
+    for (const run of runs) {
+      const it = lower((await conn.execute(
+        `SELECT ID, STOCKID, BATCH_NO FROM SHOPIFY_AUTO_ITEM WHERE RUN_ID = :r AND STATE = 'waiting' ORDER BY BATCH_NO, POS FETCH FIRST 1 ROWS ONLY`, { r: run.id })).rows)[0];
+      if (!it) {
+        const w = lower((await conn.execute(`SELECT COUNT(*) AS N FROM SHOPIFY_AUTO_ITEM WHERE RUN_ID = :r AND STATE = 'working'`, { r: run.id })).rows)[0];
+        if (!Number(w.n)) await conn.execute(`UPDATE SHOPIFY_AUTO_RUN SET STATUS = 'finished', FINISHED_AT = SYSTIMESTAMP WHERE ID = :r AND STATUS = 'running'`, { r: run.id }, { autoCommit: true });
+        continue;
+      }
+      const up = await conn.execute(
+        `UPDATE SHOPIFY_AUTO_ITEM SET STATE = 'working', STEP = 'Starting…', MESSAGE = NULL, MSG_TYPE = NULL, UPDATED_AT = SYSTIMESTAMP WHERE ID = :id AND STATE = 'waiting'`,
+        { id: it.id }, { autoCommit: true });
+      if (up.rowsAffected === 1) return { run, item: it };
+    }
+    return null;
+  });
+}
+
+async function shAutoProcess(run, item) {
+  const id = Number(item.stockid), itemId = Number(item.id), runId = Number(run.id);
+  const by = (run.created_by ? run.created_by + ' ' : '') + '(automation)';
+  const finish = (state, msg, type) => shAutoSetItem(itemId, state, null, msg, type);
+  const step = s => shAutoSetItem(itemId, 'working', s, null, null);
+  try {
+    shAutoPrefetch(runId, by).catch(() => {});
+    let r = await shAutoLoadRow(id);
+    if (!r) { await finish('failed', 'Product not found', 'err'); return; }
+    if (Number(r.sh_completed) === 1) { await finish('done', 'Already marked Completed — nothing to do', 'ok'); shAuto.fails = 0; return; }
+
+    let held = false, needsReview = Number(r.content_review) === 1, picOk = false;
+    const notes = [];
+
+    // 1) pictures + 2) generate (skipped when the content is already there — no Gemini cost)
+    if (Number(r.content_ready) !== 1) {
+      if (!Number(r.photo_count)) {
+        await step('Pulling the pictures from the website…');
+        const ph = await shAutoWaitForPhotos(runId, id, by);
+        if (!ph.ok) {
+          if (ph.kind === 'aborted') { await shAutoRelease(itemId, runId); return; }
+          await finish('failed', ph.message, ph.kind === 'none' ? 'warn' : 'err');
+          if (ph.kind === 'timeout') await shAutoFailCount(runId, 'The website is not sending pictures');
+          return;
+        }
+      }
+      await step('Writing the text with Gemini…');
+      const t = await shGenerateOne(r, by, false, 'text');
+      needsReview = !!t.needs_review;
+      await step('Tidying and checking the picture with Gemini (about 1–2 minutes)…');
+      const g = await shGenerateOne(r, by, false, 'image');
+      held = !!g.hold_website;
+      picOk = !!g.picture_checked;
+      needsReview = !!g.needs_review;
+      if (g.note) notes.push(g.note);
+      if (!held) await wooAutoQueue(id, by, WOO_GENERATE_MODE, 'generated');   // website (same as the Generate button)
+      // The tidied picture is saved and passed its check: the pictures copied from the website are no longer needed.
+      // Only when a REAL picture check ran (SH_IMG_CHECK_ON): with the checker off, "picOk" proves nothing, so the website pictures are kept.
+      if (picOk && !held && !needsReview && !SH_AUTO_KEEP_PHOTOS && SH_IMG_CHECK_ON) {
+        const c = await shLoadContent(id, false);
+        if (c && c.has_edited && c.image_source === 'edited') {
+          const del = await withConnection(conn => conn.execute(`DELETE FROM SHOPIFY_PHOTOS WHERE STOCKID = :id AND SOURCE = 'website'`, { id }, { autoCommit: true }));
+          if (del.rowsAffected) notes.push('website pictures deleted (' + del.rowsAffected + ')');
+        }
+      } else if (picOk && !SH_IMG_CHECK_ON && !SH_AUTO_KEEP_PHOTOS) {
+        notes.push('website pictures kept — the automatic picture check is switched off');
+      } else if (picOk && needsReview) {
+        notes.push('content needs checking — website pictures kept for comparing');
+      }
+    }
+
+    // 3) Shopify
+    if (Number(run.send_shopify) === 1) {
+      if (held) {
+        await finish('held', (notes.join(' · ') || 'The picture needs checking') + ' — NOT sent to Shopify. Open Content, check or change the picture, then press "Send now".', 'warn');
+        shAuto.fails = 0;
+        return;
+      }
+      if (!shConfigured()) throw new Error('Shopify is not set up yet — add the SHOPIFY_ variables on Render');
+      await step('Sending to Shopify…');
+      r = await shAutoLoadRow(id);
+      const out = await shPushOne(r, by, { requireContent: true });
+      let what = (out.action === 'created' ? 'Created on Shopify' : 'Updated on Shopify') + (out.price ? ' at £' + out.price : '');
+      if (out.warning) notes.push(out.warning);
+      if (needsReview) notes.push('content still needs checking (press Check)');
+      await finish('done', [what].concat(notes).join(' · '), (out.warning || needsReview) ? 'warn' : 'ok');
+    } else {
+      if (needsReview) notes.push('please check the ingredients / nutrition (press Check)');
+      await finish('done', ['Content generated (not sent to Shopify)'].concat(notes).join(' · '), needsReview ? 'warn' : 'ok');
+    }
+    shAuto.fails = 0;
+  } catch (e) {
+    console.error('[shopify][auto] stock ' + id + ' failed:', e.message);
+    try { await finish('failed', e.message, 'err'); } catch (_) {}
+    await shAutoFailCount(runId, 'Several products failed in a row (last error: ' + shStr(e.message, 200) + ')');
+  }
+}
+async function shAutoFailCount(runId, why) {
+  shAuto.fails++;
+  if (shAuto.fails >= SH_AUTO_MAX_FAILS) {
+    shAuto.fails = 0;
+    await shAutoPauseRun(runId, 'Paused automatically after ' + SH_AUTO_MAX_FAILS + ' problems in a row so no more Gemini credit is used. ' + why + '. Fix it, then press Resume.');
+    console.error('[shopify][auto] run ' + runId + ' paused automatically: ' + why);
+  }
+}
+async function shAutoTick() {
+  if (shAuto.busy) return;
+  shAuto.busy = true;
+  try {
+    for (;;) {
+      const next = await shAutoClaimNext();
+      if (!next) break;
+      await shAutoProcess(next.run, next.item);
+    }
+  } catch (e) { console.error('[shopify][auto] worker error:', e.message); }
+  finally { shAuto.busy = false; }
+}
+function startShopifyAutomation() {
+  // a restart / redeploy in the middle of a product: that product simply goes back in the queue
+  withConnection(conn => conn.execute(`UPDATE SHOPIFY_AUTO_ITEM SET STATE = 'waiting', STEP = NULL WHERE STATE = 'working'`, [], { autoCommit: true }))
+    .catch(e => console.error('[shopify][auto] restart recovery:', e.message))
+    .finally(() => {
+      setInterval(() => { shAutoTick().catch(() => {}); }, SH_AUTO_POLL_MS);
+      shAutoTick().catch(() => {});
+      console.log('[shopify][auto] automation worker started');
+    });
+}
+const shAutoKick = () => { setTimeout(() => { shAutoTick().catch(() => {}); }, 300); };
+
+// ---------- small tidy pictures for the batch list (cached, so polling is cheap) ----------
+async function shAutoThumbs(ids) {
+  const out = new Map();
+  if (!sharpLib || !ids.length) return out;
+  const binds = {};
+  const inList = ids.map((id, i) => { binds['t' + i] = id; return ':t' + i; }).join(',');
+  const metas = lower((await withConnection(conn => conn.execute(
+    `SELECT STOCKID, DBMS_LOB.GETLENGTH(IMAGE_DATA) AS L, IMAGE_SOURCE, TO_CHAR(GENERATED_AT, 'YYYYMMDDHH24MISSFF3') AS G
+       FROM SHOPIFY_CONTENT WHERE STOCKID IN (${inList}) AND IMAGE_SOURCE IS NOT NULL`, binds))).rows);
+  for (const m of metas) {
+    const sid = Number(m.stockid);
+    if (!(Number(m.l) > 0)) continue;
+    const key = sid + ':' + m.g + ':' + m.l + ':' + m.image_source;
+    let hit = shAuto.thumbs.get(sid);
+    if (!hit || hit.key !== key) {
+      try {
+        const c = await shLoadContent(sid, true);
+        const buf = c && c.image && c.image.buffer;
+        if (!buf) continue;
+        const jpg = await sharpLib(Buffer.from(buf)).resize(150, 150, { fit: 'contain', background: '#ffffff' }).flatten({ background: '#ffffff' }).jpeg({ quality: 70 }).toBuffer();
+        hit = { key, url: 'data:image/jpeg;base64,' + jpg.toString('base64') };
+        shAuto.thumbs.set(sid, hit);
+        if (shAuto.thumbs.size > 1500) shAuto.thumbs.delete(shAuto.thumbs.keys().next().value);
+      } catch (e) { console.error('[shopify][auto] thumbnail for ' + sid + ':', e.message); continue; }
+    }
+    out.set(sid, hit.url);
+  }
+  return out;
+}
+
+// ---------- routes ----------
+// Suppliers that have already been worked on (so they do not have to be searched for again)
+app.get('/api/stock/shopify/auto/suppliers', async (req, res) => {
+  try {
+    const rows = lower((await withConnection(conn => conn.execute(
+      `WITH started AS (
+         SELECT STOCKID FROM SHOPIFY_CONTENT
+         UNION
+         SELECT STOCKID FROM SHOPIFY_PHOTOS
+       ), cand AS (
+         SELECT ss.SUPPID FROM SUPPLIER_STOCK ss JOIN started st ON st.STOCKID = ss.STOCKID WHERE ss.PREFERRED = 1
+         UNION
+         SELECT SUPPID FROM SHOPIFY_AUTO_RUN
+       )
+       SELECT su.SUPPID, su.NAME,
+              COUNT(DISTINCT ss.STOCKID) AS TOTAL,
+              COUNT(DISTINCT st.STOCKID) AS STARTED,
+              COUNT(DISTINCT CASE WHEN ct.COMPLETED = 1 THEN ss.STOCKID END) AS COMPLETED,
+              (SELECT MAX(r.STATUS) FROM SHOPIFY_AUTO_RUN r WHERE r.SUPPID = su.SUPPID AND r.STATUS IN ('running', 'paused')) AS AUTO_STATUS
+         FROM cand c
+         JOIN SUPPLIERS su ON su.SUPPID = c.SUPPID
+         JOIN SUPPLIER_STOCK ss ON ss.SUPPID = su.SUPPID
+         LEFT JOIN started st ON st.STOCKID = ss.STOCKID
+         LEFT JOIN SHOPIFY_CONTENT ct ON ct.STOCKID = ss.STOCKID
+        GROUP BY su.SUPPID, su.NAME
+        ORDER BY STARTED DESC, su.NAME`))).rows);
+    res.json({ items: rows.map(r => ({ suppid: Number(r.suppid), name: r.name, total: Number(r.total) || 0, started: Number(r.started) || 0,
+                                       completed: Number(r.completed) || 0, auto_status: r.auto_status || '' })) });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// The newest automation of a supplier (a running / paused one first) with its batches (counts only)
+app.get('/api/stock/shopify/auto/latest', async (req, res) => {
+  const suppId = Number(req.query.suppid);
+  if (!Number.isFinite(suppId)) return res.status(400).json({ error: 'suppid is required' });
+  try {
+    const out = await withConnection(async conn => {
+      const run = lower((await conn.execute(
+        `SELECT ID, SUPPID, SUPP_NAME, LIST_KIND, BATCH_SIZE, SEND_SHOPIFY, STATUS, NOTE, CREATED_AT, CREATED_BY, FINISHED_AT
+           FROM SHOPIFY_AUTO_RUN WHERE SUPPID = :s
+          ORDER BY CASE WHEN STATUS IN ('running', 'paused') THEN 0 ELSE 1 END, ID DESC FETCH FIRST 1 ROWS ONLY`, { s: suppId })).rows)[0];
+      if (!run) return { run: null, batches: [] };
+      const b = lower((await conn.execute(
+        `SELECT i.BATCH_NO,
+                COUNT(*) AS TOTAL,
+                SUM(CASE WHEN i.STATE = 'done' THEN 1 ELSE 0 END) AS DONE,
+                SUM(CASE WHEN i.STATE = 'held' THEN 1 ELSE 0 END) AS HELD,
+                SUM(CASE WHEN i.STATE = 'failed' THEN 1 ELSE 0 END) AS FAILED,
+                SUM(CASE WHEN i.STATE = 'working' THEN 1 ELSE 0 END) AS WORKING,
+                SUM(CASE WHEN i.STATE = 'waiting' THEN 1 ELSE 0 END) AS WAITING,
+                SUM(CASE WHEN NVL(ct.COMPLETED, 0) = 1 THEN 1 ELSE 0 END) AS COMPLETED
+           FROM SHOPIFY_AUTO_ITEM i LEFT JOIN SHOPIFY_CONTENT ct ON ct.STOCKID = i.STOCKID
+          WHERE i.RUN_ID = :r GROUP BY i.BATCH_NO ORDER BY i.BATCH_NO`, { r: run.id })).rows);
+      const batches = b.map(x => ({ batch_no: Number(x.batch_no), total: Number(x.total) || 0, done: Number(x.done) || 0, held: Number(x.held) || 0,
+                                   failed: Number(x.failed) || 0, working: Number(x.working) || 0, waiting: Number(x.waiting) || 0, completed: Number(x.completed) || 0 }));
+      const sum = k => batches.reduce((a, x) => a + x[k], 0);
+      return {
+        run: { id: Number(run.id), supp_name: run.supp_name, list: run.list_kind, batch_size: Number(run.batch_size), send_shopify: Number(run.send_shopify) === 1,
+               status: run.status, note: run.note || '', created_at: run.created_at, created_by: run.created_by || '', finished_at: run.finished_at },
+        batches,
+        totals: { total: sum('total'), completed: sum('completed'), processed: sum('done') + sum('held') + sum('failed') }
+      };
+    });
+    res.json(out);
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// One batch with everything per product (name, Shopify + website links, picture, status ...)
+app.get('/api/stock/shopify/auto/batch', async (req, res) => {
+  const runId = Number(req.query.run), batch = Number(req.query.batch);
+  if (!Number.isFinite(runId) || !Number.isFinite(batch)) return res.status(400).json({ error: 'run and batch are required' });
+  try {
+    const items = lower((await withConnection(conn => conn.execute(
+      `SELECT ID, STOCKID, POS, STATE, STEP, MESSAGE, MSG_TYPE FROM SHOPIFY_AUTO_ITEM WHERE RUN_ID = :r AND BATCH_NO = :b ORDER BY POS`, { r: runId, b: batch }))).rows);
+    if (!items.length) return res.json({ items: [] });
+    const ids = items.map(i => Number(i.stockid));
+    const binds = {};
+    const inList = ids.map((id, i) => { binds['i' + i] = id; return ':i' + i; }).join(',');
+    const [dbRows, cat, web, wooLinks, wooQueue, thumbs] = await Promise.all([
+      withConnection(conn => conn.execute(`${SH_STOCK_SELECT} WHERE s.STOCKID IN (${inList})`, binds)),
+      shGetCatalogue(false), wcGetProducts(false), wooLinkMap(), wooQueueMap(), shAutoThumbs(ids)
+    ]);
+    const byId = new Map(lower(dbRows.rows).map(r => [Number(r.stockid), r]));
+    res.json({
+      shopify_ok: !!(cat.configured && !cat.error && cat.map),
+      website_ok: !!web.map || wooLinks.size > 0,
+      items: items.map(it => {
+        const sid = Number(it.stockid), r = byId.get(sid) || {};
+        const st = shStatusFor(cat, r), p = shBuildPayload(r);
+        const wb = wooResolve(sid, String(r.barcodes || '').split(',').map(b => b.trim()).filter(Boolean), wooLinks, web.map);
+        const wq = wooQueue.get(sid) || null;
+        return {
+          stockid: sid, pos: Number(it.pos), state: it.state, step: it.step || '', message: it.message || '', msg_type: it.msg_type || '',
+          name: r.name || ('Product ' + sid), sku: p.sku, price: p.price, qty: p.qty,
+          content_ready: Number(r.content_ready) === 1, content_review: Number(r.content_review) === 1,
+          photo_count: Number(r.photo_count) || 0, sh_completed: Number(r.sh_completed) === 1,
+          shopify_status: st.shopify_status, shopify_url: st.shopify_url,
+          web_status: wb.web_status, web_id: wb.web_id, web_url: wb.web_url, web_edit_url: wb.web_edit_url,
+          web_queue: wq ? wq.status : '', web_queue_msg: wq ? wq.message : '',
+          thumb: thumbs.get(sid) || null
+        };
+      })
+    });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// Start an automation. Body: { suppid, list:'yes'|'no'|'both', batch_size, send }
+app.post('/api/stock/shopify/auto/start', async (req, res) => {
+  const b = req.body || {};
+  const suppId = Number(b.suppid);
+  const list = ['yes', 'no', 'both'].includes(b.list) ? b.list : null;
+  const size = Math.floor(Number(b.batch_size));
+  if (!Number.isFinite(suppId) || !list) return res.status(400).json({ error: 'suppid and list are required' });
+  if (!Number.isFinite(size) || size < 1 || size > SH_AUTO_MAX_BATCH) return res.status(400).json({ error: 'Products per batch must be between 1 and ' + SH_AUTO_MAX_BATCH });
+  if (!process.env.GEMINI_API_KEY) return res.status(400).json({ error: 'GEMINI_API_KEY is not set on the server (Render environment variables).' });
+  const send = b.send === false ? 0 : 1;
+  if (send && !shConfigured()) return res.status(400).json({ error: 'Shopify is not set up yet — add the SHOPIFY_ variables on Render (or untick "Send to Shopify").' });
+  const by = (req.portalUser && req.portalUser.name) || null;
+  try {
+    const out = await withConnection(async conn => {
+      const act = lower((await conn.execute(`SELECT COUNT(*) AS N FROM SHOPIFY_AUTO_RUN WHERE SUPPID = :s AND STATUS IN ('running', 'paused')`, { s: suppId })).rows)[0];
+      if (Number(act.n) > 0) return { error: 'This supplier already has an automation running or paused. Stop it first, or let it finish.' };
+      const sup = lower((await conn.execute(`SELECT NAME FROM SUPPLIERS WHERE SUPPID = :s`, { s: suppId })).rows)[0];
+      const clause = list === 'yes' ? 'AND ss.PREFERRED = 1' : list === 'no' ? 'AND NVL(ss.PREFERRED, 0) != 1' : '';
+      const rows = lower((await conn.execute(
+        `SELECT s.STOCKID FROM VESTOCK s
+           LEFT JOIN SHOPIFY_CONTENT ct ON ct.STOCKID = s.STOCKID
+          WHERE s.STOCKID IN (SELECT ss.STOCKID FROM SUPPLIER_STOCK ss WHERE ss.SUPPID = :suppId ${clause})
+            AND NVL(ct.COMPLETED, 0) <> 1
+            AND NOT EXISTS (SELECT 1 FROM SHOPIFY_AUTO_ITEM i JOIN SHOPIFY_AUTO_RUN r ON r.ID = i.RUN_ID
+                             WHERE i.STOCKID = s.STOCKID AND (i.STATE IN ('done', 'held') OR r.STATUS IN ('running', 'paused')))
+          ORDER BY (SELECT MAX(NVL(s2.PREFERRED, 0)) FROM SUPPLIER_STOCK s2 WHERE s2.STOCKID = s.STOCKID AND s2.SUPPID = :suppId2) DESC, s.NAME`,
+        { suppId, suppId2: suppId })).rows);
+      if (!rows.length) return { error: 'Nothing to do — every product on this list is already Completed or already done by an earlier automation.' };
+      const ins = await conn.execute(
+        `INSERT INTO SHOPIFY_AUTO_RUN (SUPPID, SUPP_NAME, LIST_KIND, BATCH_SIZE, SEND_SHOPIFY, CREATED_BY)
+         VALUES (:s, :n, :l, :b, :snd, :byu) RETURNING ID INTO :oid`,
+        { s: suppId, n: sup ? sup.name : null, l: list, b: size, snd: send, byu: by, oid: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT } }, { autoCommit: true });
+      const runId = Number(ins.outBinds.oid[0]);
+      const binds = rows.map((r, i) => ({ run: runId, b: Math.floor(i / size) + 1, pos: i + 1, sid: Number(r.stockid) }));
+      await conn.executeMany(`INSERT INTO SHOPIFY_AUTO_ITEM (RUN_ID, BATCH_NO, POS, STOCKID) VALUES (:run, :b, :pos, :sid)`, binds, { autoCommit: true });
+      return { ok: true, run_id: runId, total: rows.length, batches: Math.ceil(rows.length / size) };
+    });
+    if (out.error) return res.status(400).json({ error: out.error });
+    shAuto.fails = 0;
+    shAutoKick();
+    res.json(out);
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// Pause / resume / stop.  POST /api/stock/shopify/auto/run/:id/pause | resume | stop
+app.post('/api/stock/shopify/auto/run/:id/:action', async (req, res) => {
+  const id = Number(req.params.id), action = req.params.action;
+  if (!Number.isFinite(id) || !['pause', 'resume', 'stop'].includes(action)) return res.status(400).json({ error: 'Bad request' });
+  try {
+    await withConnection(async conn => {
+      if (action === 'pause') await conn.execute(`UPDATE SHOPIFY_AUTO_RUN SET STATUS = 'paused', NOTE = 'Paused by you. The product being worked on finishes first.' WHERE ID = :id AND STATUS = 'running'`, { id }, { autoCommit: true });
+      if (action === 'resume') await conn.execute(`UPDATE SHOPIFY_AUTO_RUN SET STATUS = 'running', NOTE = NULL WHERE ID = :id AND STATUS = 'paused'`, { id }, { autoCommit: true });
+      if (action === 'stop') {
+        await conn.execute(`UPDATE SHOPIFY_AUTO_RUN SET STATUS = 'stopped', NOTE = 'Stopped by you.', FINISHED_AT = SYSTIMESTAMP WHERE ID = :id AND STATUS IN ('running', 'paused')`, { id }, { autoCommit: true });
+        await conn.execute(`DELETE FROM SHOPIFY_AUTO_ITEM WHERE RUN_ID = :id AND STATE = 'waiting'`, { id }, { autoCommit: true });   // finished products stay as they are
+      }
+    });
+    if (action === 'resume') { shAuto.fails = 0; shAutoKick(); }
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// Try one product again (failed) or send it now after you checked its picture (held). Body: { run, stockid }
+app.post('/api/stock/shopify/auto/retry', async (req, res) => {
+  const runId = Number(req.body && req.body.run), stockid = Number(req.body && req.body.stockid);
+  if (!Number.isFinite(runId) || !Number.isFinite(stockid)) return res.status(400).json({ error: 'run and stockid are required' });
+  try {
+    const out = await withConnection(async conn => {
+      const run = lower((await conn.execute(`SELECT STATUS FROM SHOPIFY_AUTO_RUN WHERE ID = :id`, { id: runId })).rows)[0];
+      if (!run) return { error: 'Automation not found' };
+      if (run.status === 'stopped') return { error: 'This automation was stopped — start a new one' };
+      const up = await conn.execute(
+        `UPDATE SHOPIFY_AUTO_ITEM SET STATE = 'waiting', STEP = NULL, MESSAGE = NULL, MSG_TYPE = NULL, UPDATED_AT = SYSTIMESTAMP
+          WHERE RUN_ID = :r AND STOCKID = :s AND STATE IN ('failed', 'held')`, { r: runId, s: stockid }, { autoCommit: true });
+      if (!up.rowsAffected) return { error: 'That product is not waiting for a retry' };
+      await conn.execute(`UPDATE SHOPIFY_AUTO_RUN SET STATUS = 'running', NOTE = NULL, FINISHED_AT = NULL WHERE ID = :r AND STATUS = 'finished'`, { r: runId }, { autoCommit: true });
+      return { ok: true, paused: run.status === 'paused' };
+    });
+    if (out.error) return res.status(400).json({ error: out.error });
+    shAutoKick();
+    res.json(out);
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
@@ -10028,12 +10555,12 @@ app.post('/api/staff/holiday-upload', staffAuthMiddleware, requireStaffRole('hr'
             await conn.execute(
               `INSERT INTO staff_holiday_history
                  (employee_id, employee_name, start_date, end_date, days, holiday_type, note, approved_by, source)
-               VALUES (:id, :name, TO_DATE(:sd,'YYYY-MM-DD'), TO_DATE(:ed,'YYYY-MM-DD'), :days, :htype, :note, :approver, 'upload')`,
+               VALUES (:id, :name, TO_DATE(:sd,'YYYY-MM-DD'), TO_DATE(:ed,'YYYY-MM-DD'), :days, :type, :note, :by, 'upload')`,
               {
                 id, name: r.name ? String(r.name).slice(0, 200) : null, sd, ed, days,
-                htype: String(r.type || 'Holiday').slice(0, 50),
+                type: String(r.type || 'Holiday').slice(0, 50),
                 note: r.note ? String(r.note).slice(0, 500) : null,
-                approver: String(req.staffUser.employeeId).slice(0, 100)
+                by: String(req.staffUser.employeeId).slice(0, 100)
               });
             result.inserted++;
           } catch (e) {
@@ -10133,13 +10660,13 @@ app.patch('/api/staff/leave-requests/:id/status', staffAuthMiddleware, requireSt
         await conn.execute(
           `INSERT INTO staff_holiday_history
              (employee_id, employee_name, start_date, end_date, days, holiday_type, note, approved_by, source, request_id)
-           VALUES (:emp, :name, :sd, :ed, :days, 'Holiday', :note, :approver, 'request', :rid)`,
+           VALUES (:emp, :name, :sd, :ed, :days, 'Holiday', :note, :by, 'request', :rid)`,
           {
             emp: String(cur.employee_id),
             name: (lower(nm.rows)[0] || {}).full_name || null,
             sd: cur.start_date, ed: cur.end_date, days: newDays || null,
             note: note ? String(note).slice(0, 500) : null,
-            approver: String(req.staffUser.employeeId).slice(0, 100),
+            by: String(req.staffUser.employeeId).slice(0, 100),
             rid: Number(req.params.id)
           });
       }
@@ -13905,6 +14432,7 @@ initPool()
     await ensureOnlineDataChecksTable();
     await ensureShopifySyncTable();
     await ensureShopifyContentTable();
+    await ensureShopifyAutoTables();
     await ensureWooTables();
     await ensureInvoiceSupplierChecksTable();
     await ensureNewItemListsTable();
@@ -13933,6 +14461,8 @@ initPool()
     setInterval(pollWholesaleFlyerWebpageSchedules, WHOLESALE_FLYER_WEB_SCHEDULE_POLL_MS);
     // Shopify continuous stock sync (EPOS quantity -> Shopify). Needs SHOPIFY_SYNC_STOCK=1 + SHOPIFY_LOCATION_ID.
     startShopifyStockSync();
+    // Shopify automation worker (Stock Info > Shopify > supplier > Automate)
+    startShopifyAutomation();
   })
   .catch(err => {
     console.error('Failed to create Oracle pool:', err);
