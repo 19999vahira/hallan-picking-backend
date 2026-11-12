@@ -5825,7 +5825,7 @@ const GEMINI_TEXT_MODEL = (process.env.GEMINI_CONTENT_MODEL || 'gemini-3.5-flash
 // Set GEMINI_IMAGE_MODEL / GEMINI_IMAGE_FALLBACK on Render to change them (an old GEMINI_IMAGE_MODEL value there overrides this default).
 const GEMINI_IMAGE_MODEL = (process.env.GEMINI_IMAGE_MODEL || 'gemini-3-pro-image').trim();
 const GEMINI_IMAGE_FALLBACK = (process.env.GEMINI_IMAGE_FALLBACK || '').trim();   // empty = only GEMINI_IMAGE_MODEL is ever used
-const GEMINI_IMAGE_REQUEST_SIZE = (process.env.SH_IMAGE_REQUEST_SIZE || '2K').trim();   // size Gemini draws at (1K / 2K / 4K); it is scaled down to the final size afterwards
+const GEMINI_IMAGE_REQUEST_SIZE = (() => { const v = (process.env.SH_IMAGE_REQUEST_SIZE || '2K').trim().toUpperCase(); return (v === '1K' || v === '') ? '2K' : v; })();   // 1K costs the same as 2K but blurs small print, so 1K is raised to 2K   // size Gemini draws at (1K / 2K / 4K); it is scaled down to the final size afterwards
 const GEMINI_CONTENT_GROUNDING = !['0', 'false', 'no', 'off'].includes(String(process.env.GEMINI_CONTENT_GROUNDING || '1').trim().toLowerCase());
 const SH_GEN_MAX_PER_REQUEST = 2;
 const shGenInFlight = new Set();
@@ -6271,8 +6271,9 @@ async function shRemoveFloatingShadow(flat) {
   }
 }
 
-async function shNormalizePack(buffer) {
+async function shNormalizePack(buffer, canvasPx) {
   if (!sharpLib) return null;
+  const CANVAS = canvasPx || SH_IMG_CANVAS;
   try {
     let flat = await sharpLib(buffer).flatten({ background: '#ffffff' }).toBuffer();
     flat = await shRemoveFloatingShadow(flat);
@@ -6283,9 +6284,9 @@ async function shNormalizePack(buffer) {
       console.warn('[shopify] picture not size-normalised: could not find the pack edges');
       return null;
     }
-    const target = Math.round(SH_IMG_CANVAS * SH_IMG_FILL);
+    const target = Math.round(CANVAS * SH_IMG_FILL);
     const scaled = await sharpLib(data).resize({ width: target, height: target, fit: 'inside', kernel: 'lanczos3' }).toBuffer();
-    const out = await sharpLib({ create: { width: SH_IMG_CANVAS, height: SH_IMG_CANVAS, channels: 3, background: '#ffffff' } })
+    const out = await sharpLib({ create: { width: CANVAS, height: CANVAS, channels: 3, background: '#ffffff' } })
       .composite([{ input: scaled, gravity: 'centre' }]).jpeg({ quality: 92, mozjpeg: true }).toBuffer();
     return { buffer: out, mime: 'image/jpeg' };
   } catch (e) {
@@ -6307,8 +6308,8 @@ async function shNormalizePack(buffer) {
 //   SH_IMAGE_KEEP_SMALL_PRINT=0 (remove all small print instead of keeping it)   SH_IMAGE_SAFE_MODE=1 (second try removes all small print)
 //   SH_WATERMARK=off   SH_WATERMARK_SIZE (0.14 = logo height as a fraction of the picture)   SH_WATERMARK_OPACITY (7 = x the built-in 5%)   SH_WATERMARK_GREY (70)   SH_WATERMARK_EMBOSS=off
 const SH_IMG_MAX_TRIES = 2;   // at most: 1 edit + 1 correction (the correction only happens when the check finds a real fault). Never more.
-const SH_IMG_MAX_REQUESTS = Math.min(6, Math.max(1, Number(process.env.SH_IMAGE_MAX_REQUESTS) || 2));
-const SH_IMG_BUDGET_MS = Math.max(60, Number(process.env.SH_IMAGE_BUDGET_SEC) || 240) * 1000;
+const SH_IMG_MAX_REQUESTS = Math.min(6, Math.max(1, Number(process.env.SH_IMAGE_MAX_REQUESTS) || 3));   // 3 = camera photo: step 1 + step 2 + one correction; website photo: edit + one correction
+const SH_IMG_BUDGET_MS = Math.max(60, Number(process.env.SH_IMAGE_BUDGET_SEC) || 600) * 1000;
 const SH_PIC_NOTE_TAG = 'Picture check: ';
 // Only the SHORT prompt exists now (the long prompt was removed).
 const shEnvOn = (v, dflt) => { const x = String(v == null ? '' : v).trim().toLowerCase(); return x === '' ? dflt : ['1', 'true', 'yes', 'on'].includes(x); };
@@ -6349,6 +6350,24 @@ REMOVE COMPLETELY and rebuild the area underneath so it looks like clean, untouc
 4. Hands, fingers, other objects, the background, every shadow and every reflection.
 
 TEXT RULE: if any word or line cannot be reproduced exactly and sharply, remove that whole line cleanly instead of drawing approximate letters. Never invent text.
+
+${SH_PIC_OUTPUT_SPEC}`;
+}
+// Camera photo, done as TWO short prompts one after the other (each step takes the picture the step before made).
+function shEditPromptCamera1(p) {
+  return `Edit the attached product photo of "${p.title}" (a packaged food product). This is STEP 1 of a clean-up: do ONLY this.
+
+REMOVE, and rebuild the printing underneath so it looks clean and untouched:
+1. Any price label, price sticker, "£" amount or shop offer / promotion label.
+2. Any best-before / use-by / expiry date, production date or batch / lot code.
+3. Any semi-transparent watermark, ghost logo or shop / website mark laid over the picture (often in the middle; it is NOT the manufacturer's own logo).
+
+Change NOTHING else: keep the framing, the pack shape and proportions, all artwork and colours, the manufacturer's own logo and every printed word, number and symbol exactly as they are. Never invent or alter any text. Do not add anything. Return the same picture with the same framing.`;
+}
+function shEditPromptCamera2(p) {
+  return `Edit the attached product photo of "${p.title}" (a packaged food product). This is STEP 2 of a clean-up: the printing on the pack is already clean, so do NOT change anything printed on it.
+
+Remove hands, fingers, other objects, the background, every shadow and every reflection. Show the WHOLE pack upright and facing the camera. Keep every colour, all artwork, the manufacturer's own logo and every printed word exactly as they are; never invent or alter any text.
 
 ${SH_PIC_OUTPUT_SPEC}`;
 }
@@ -6550,7 +6569,7 @@ async function shCheckLayout(buffer) {
 // ---- The Hallan logo (turban + namaste, silver, 5% opacity), laid over the middle of every tidied picture -----------------
 // Embedded here (a lossless 27 KB PNG, only the cropped logo) so nothing extra has to be uploaded next to server.js.
 const SH_WATERMARK_ON = shEnvOn(process.env.SH_WATERMARK, true);
-const SH_WATERMARK_SIZE = Math.min(1, Math.max(0.04, Number(process.env.SH_WATERMARK_SIZE) || 0.14));
+const SH_WATERMARK_SIZE = Math.min(1, Math.max(0.04, Number(process.env.SH_WATERMARK_SIZE) || 0.22));   // logo height as a fraction of the picture (was 0.14)
 const SH_WATERMARK_OPACITY = Math.min(19, Math.max(0.1, Number(process.env.SH_WATERMARK_OPACITY) || 7));   // x the built-in ~5% opacity (7 = about 35%)
 const SH_WATERMARK_GREY = (() => { const v = (process.env.SH_WATERMARK_GREY || '').trim(); const n = Number(v); return v !== '' && Number.isFinite(n) ? Math.min(255, Math.max(0, n)) : 70; })();   // 0 black .. 255 white
 const SH_WATERMARK_EMBOSS = shEnvOn(process.env.SH_WATERMARK_EMBOSS, true);   // a light copy 2-3 px behind the dark one, so the symbol shows on dark AND light packs
@@ -6590,7 +6609,8 @@ async function shApplyWatermark(buffer, mime) {
 // Cleans up the REAL front photo and CHECKS the result. Returns { buffer, mime, model, qa:{ ok, attempts, issues[], warnings[] } }.
 // The pack artwork is kept as photographed - nothing is drawn from scratch. At most SH_IMG_MAX_TRIES tries (2) and
 // SH_IMG_MAX_REQUESTS picture requests (2) per product; the best picture after that is the final one, with the logo added.
-async function shEditFrontPhoto(p, front) {
+async function shEditFrontPhoto(p, front, opts) {
+  opts = opts || {};
   const started = Date.now();
   const budget = { left: SH_IMG_MAX_REQUESTS };
   budget.tag = 'stock ' + p.stockid + ' "' + String(p.title || '').slice(0, 40) + '"';
@@ -6602,30 +6622,51 @@ async function shEditFrontPhoto(p, front) {
     if (attempt > 1 && (Date.now() - started) + lastMs > SH_IMG_BUDGET_MS) { console.warn('[shopify] second picture try skipped: time budget used for stock ' + p.stockid); break; }
     const t0 = Date.now();
     tries = attempt;
-    let final = null, warnings = [], layout = { ok: true, issues: [] }, qa, model = GEMINI_IMAGE_MODEL, cur_prompt_kind = '?';
+    let final = null, checkImg = null, warnings = [], layout = { ok: true, issues: [] }, qa, model = GEMINI_IMAGE_MODEL, cur_prompt_kind = '?';
     try {
       const retry = !!(prev && fixes.length);
       console.log('[shopify][PICLOG] ' + budget.tag + ' -- TRY ' + attempt + ' of ' + SH_IMG_MAX_TRIES + ': ' + (retry ? 'RETRY (sends the ORIGINAL photo + the previous rejected picture + ' + fixes.length + ' fixes)' : 'FIRST try (sends the original photo only)') + ' | requests left=' + budget.left);
       const isWeb = String(front.source || '') === 'website';
-      const editP = retry ? shEditPromptFix(p, fixes) : (isWeb ? shEditPromptWebsite(p) : shEditPromptCamera(p));
-      budget.kinds = [retry ? 'CORRECTION prompt (original + the picture to fix)' : (isWeb ? 'WEBSITE prompt (watermark only)' : 'CAMERA prompt (full clean-up)')];
-      const raw = await shGeminiImageOnce(editP, retry ? [front, prev] : [front],
-        retry ? 'Correcting the picture' : 'Tidying the front photo', [], budget);
+      let raw;
+      if (retry) {
+        budget.kinds = ['CORRECTION prompt (original + the picture to fix)'];
+        if (opts.onStep) await opts.onStep('Picture: correcting the faults the check found…');
+        raw = await shGeminiImageOnce(shEditPromptFix(p, fixes), [front, prev], 'Correcting the picture', [], budget);
+      } else {
+        const stages = (opts.chain && !isWeb)
+          ? [ { k: 'CAMERA step 1 of 2 (remove prices, dates, watermarks)', t: shEditPromptCamera1(p) }, { k: 'CAMERA step 2 of 2 (remove hands, background, shadow)', t: shEditPromptCamera2(p) } ]
+          : [ { k: isWeb ? 'WEBSITE prompt (watermark only)' : 'CAMERA prompt (full clean-up)', t: isWeb ? shEditPromptWebsite(p) : shEditPromptCamera(p) } ];
+        let cur = front;
+        for (let si = 0; si < stages.length; si++) {
+          budget.kinds = [stages[si].k];
+          if (opts.onStep) await opts.onStep('Picture: step ' + (si + 1) + ' of ' + stages.length + ' with Gemini (about a minute)…');
+          try {
+            raw = await shGeminiImageOnce(stages[si].t, [cur], si === 0 ? 'Tidying the front photo' : 'Tidying the front photo (step ' + (si + 1) + ')', [], budget);
+          } catch (e) {
+            if (si === 0) throw e;                       // nothing made yet: the whole attempt failed
+            console.error('[shopify][PICLOG] ' + budget.tag + ' -- step ' + (si + 1) + ' failed, the picture from step ' + si + ' is used: ' + e.message);
+            break;                                       // later step failed: keep what the step before made (the check will judge it)
+          }
+          cur = { buffer: raw.buffer, mime: raw.mime };
+        }
+      }
       model = raw.model || model;
       cur_prompt_kind = raw.promptKind || '?';
       console.log('[shopify] picture stock ' + p.stockid + ' try ' + attempt + ': ' + model + ' answered in ' + Math.round((Date.now() - t0) / 1000) + 's');
       console.log('[shopify][PICLOG] ' + budget.tag + ' -- TRY ' + attempt + ' picture came from: ' + model + ' using the ' + cur_prompt_kind + ' (picture requests used so far in this run: ' + (SH_IMG_MAX_REQUESTS - budget.left) + ')');
       const norm = await shNormalizePack(raw.buffer);
       final = norm || raw;
+      // The check reads a SHARPER copy (2000 px) so tiny print is judged fairly; the published picture stays at the standard size.
+      checkImg = SH_IMG_CHECK_ON ? ((await shNormalizePack(raw.buffer, 2000)) || final) : final;
       if (!norm && sharpLib) warnings.push('the picture could not be set to the standard size (pack edges not found)');
     } catch (e) {
       lastErr = e;
       console.error('[shopify] picture try ' + attempt + ' for stock ' + p.stockid + ' failed:', e.message);
       lastMs = Date.now() - t0;
-      continue;
+      break;      // no automatic repeat of a failed request (money)
     }
     let unverified = false;
-    try { qa = SH_IMG_CHECK_ON ? await shCheckPicture(front, final, p.title) : { ok: true, issues: [], fixes: [], textFault: false, summary: 'check switched off' }; }
+    try { qa = SH_IMG_CHECK_ON ? await shCheckPicture(front, checkImg || final, p.title) : { ok: true, issues: [], fixes: [], textFault: false, summary: 'check switched off' }; }
     catch (e) {
       console.error('[shopify] picture check failed for stock ' + p.stockid + ':', e.message);
       unverified = true;
@@ -6644,7 +6685,7 @@ async function shEditFrontPhoto(p, front) {
     if (unverified) break;     // another edit cannot fix a checker that did not run
     fixes = qa.fixes.slice(0, 12);
     textFault = !!qa.textFault;
-    prev = final;
+    prev = checkImg || final;
     lastMs = Date.now() - t0;
   }
   if (!best) { console.error('[shopify][PICLOG] ' + budget.tag + ' == PICTURE RUN FAILED after ' + Math.round((Date.now() - started) / 1000) + 's: ' + (lastErr && lastErr.message)); throw (lastErr || new Error('Gemini could not tidy the photo')); }
@@ -6658,7 +6699,7 @@ async function shEditFrontPhoto(p, front) {
 
 // Generate whatever is missing for one product (or redo a part when forced).
 // part: 'all' | 'text' | 'image'.   Needs at least a FRONT photo taken with the camera button.
-async function shGenerateOne(r, by, force, part) {
+async function shGenerateOne(r, by, force, part, opts) {
   const p = shBuildPayload(r);
   if (shGenInFlight.has(p.stockid)) throw new Error('This product is already being generated');
   shGenInFlight.add(p.stockid);
@@ -6708,7 +6749,7 @@ async function shGenerateOne(r, by, force, part) {
       return !!(cur && cur.needs_review);
     };
     let img;
-    try { img = await shEditFrontPhoto(p, front); }
+    try { img = await shEditFrontPhoto(p, front, opts); }
     catch (e) {
       // Could not tidy it: the real photo is kept so the product still has a true picture, but it may show a price / date / watermark, so it is held back
       console.error('[shopify] photo tidy failed for stock ' + p.stockid + ':', e.message);
@@ -7072,12 +7113,13 @@ async function ensureShopifyAutoTables() {
        MSG_TYPE   VARCHAR2(8),
        UPDATED_AT TIMESTAMP DEFAULT SYSTIMESTAMP
      )`,
+    `ALTER TABLE SHOPIFY_AUTO_ITEM ADD (REDO NUMBER(1) DEFAULT 0 NOT NULL)`,
     `CREATE INDEX SHOPIFY_AUTO_ITEM_IX ON SHOPIFY_AUTO_ITEM (RUN_ID, BATCH_NO)`,
     `CREATE INDEX SHOPIFY_AUTO_ITEM_SX ON SHOPIFY_AUTO_ITEM (STOCKID)`
   ];
   for (const sql of ddls) {
     try { await withConnection(conn => conn.execute(sql, [], { autoCommit: true })); console.log('[shopify][auto] applied:', sql.trim().split(/\s+/).slice(0, 3).join(' ')); }
-    catch (e) { if (e.errorNum !== 955 && e.errorNum !== 1408) console.error('[shopify][auto] schema error:', e.message); }
+    catch (e) { if (e.errorNum !== 955 && e.errorNum !== 1408 && e.errorNum !== 1430) console.error('[shopify][auto] schema error:', e.message); }
   }
 }
 
@@ -7162,14 +7204,14 @@ async function shAutoClaimNext() {
     const runs = lower((await conn.execute(`SELECT ID, SUPPID, SEND_SHOPIFY, CREATED_BY FROM SHOPIFY_AUTO_RUN WHERE STATUS = 'running' ORDER BY ID`)).rows);
     for (const run of runs) {
       const it = lower((await conn.execute(
-        `SELECT ID, STOCKID, BATCH_NO FROM SHOPIFY_AUTO_ITEM WHERE RUN_ID = :r AND STATE = 'waiting' ORDER BY BATCH_NO, POS FETCH FIRST 1 ROWS ONLY`, { r: run.id })).rows)[0];
+        `SELECT ID, STOCKID, BATCH_NO, REDO FROM SHOPIFY_AUTO_ITEM WHERE RUN_ID = :r AND STATE = 'waiting' ORDER BY BATCH_NO, POS FETCH FIRST 1 ROWS ONLY`, { r: run.id })).rows)[0];
       if (!it) {
         const w = lower((await conn.execute(`SELECT COUNT(*) AS N FROM SHOPIFY_AUTO_ITEM WHERE RUN_ID = :r AND STATE = 'working'`, { r: run.id })).rows)[0];
         if (!Number(w.n)) await conn.execute(`UPDATE SHOPIFY_AUTO_RUN SET STATUS = 'finished', FINISHED_AT = SYSTIMESTAMP WHERE ID = :r AND STATUS = 'running'`, { r: run.id }, { autoCommit: true });
         continue;
       }
       const up = await conn.execute(
-        `UPDATE SHOPIFY_AUTO_ITEM SET STATE = 'working', STEP = 'Starting…', MESSAGE = NULL, MSG_TYPE = NULL, UPDATED_AT = SYSTIMESTAMP WHERE ID = :id AND STATE = 'waiting'`,
+        `UPDATE SHOPIFY_AUTO_ITEM SET STATE = 'working', STEP = 'Starting…', MESSAGE = NULL, MSG_TYPE = NULL, REDO = 0, UPDATED_AT = SYSTIMESTAMP WHERE ID = :id AND STATE = 'waiting'`,
         { id: it.id }, { autoCommit: true });
       if (up.rowsAffected === 1) return { run, item: it };
     }
@@ -7188,11 +7230,12 @@ async function shAutoProcess(run, item) {
     if (!r) { await finish('failed', 'Product not found', 'err'); return; }
     if (Number(r.sh_completed) === 1) { await finish('done', 'Already marked Completed — nothing to do', 'ok'); shAuto.fails = 0; return; }
 
+    const redo = Number(item.redo) === 1;     // you pressed "Retry selected": make the picture again (the text stays)
     let held = false, needsReview = Number(r.content_review) === 1, picOk = false;
     const notes = [];
 
-    // 1) pictures + 2) generate (skipped when the content is already there — no Gemini cost)
-    if (Number(r.content_ready) !== 1) {
+    // 1) pictures + 2) generate (skipped when the content is already there — no Gemini cost, unless you asked for a redo)
+    if (redo || Number(r.content_ready) !== 1) {
       if (!Number(r.photo_count)) {
         await step('Pulling the pictures from the website…');
         const ph = await shAutoWaitForPhotos(runId, id, by);
@@ -7203,11 +7246,13 @@ async function shAutoProcess(run, item) {
           return;
         }
       }
-      await step('Writing the text with Gemini…');
-      const t = await shGenerateOne(r, by, false, 'text');
-      needsReview = !!t.needs_review;
-      await step('Tidying and checking the picture with Gemini (about 1–2 minutes)…');
-      const g = await shGenerateOne(r, by, false, 'image');
+      if (!redo) {
+        await step('Writing the text with Gemini…');
+        const t = await shGenerateOne(r, by, false, 'text');
+        needsReview = !!t.needs_review;
+      }
+      await step('Picture: starting…');
+      const g = await shGenerateOne(r, by, redo, 'image', { chain: true, onStep: step });
       held = !!g.hold_website;
       picOk = !!g.picture_checked;
       needsReview = !!g.needs_review;
@@ -7484,23 +7529,36 @@ app.post('/api/stock/shopify/auto/run/:id/:action', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
-// Try one product again (failed) or send it now after you checked its picture (held). Body: { run, stockid }
+// Retry. Body: { run, stockids:[...] or stockid, redo:true|false }
+//   failed          -> tried again from where it stopped
+//   held / done     -> redo:false = just send it now (after you checked it);  redo:true = make the PICTURE again (uses Gemini, the text stays)
+// Products already marked Completed are never touched.
 app.post('/api/stock/shopify/auto/retry', async (req, res) => {
-  const runId = Number(req.body && req.body.run), stockid = Number(req.body && req.body.stockid);
-  if (!Number.isFinite(runId) || !Number.isFinite(stockid)) return res.status(400).json({ error: 'run and stockid are required' });
+  const b = req.body || {};
+  const runId = Number(b.run);
+  const ids = (Array.isArray(b.stockids) ? b.stockids : (b.stockid != null ? [b.stockid] : [])).map(Number).filter(Number.isFinite).slice(0, 1000);
+  const redo = b.redo === true ? 1 : 0;
+  if (!Number.isFinite(runId) || !ids.length) return res.status(400).json({ error: 'run and stockids are required' });
   try {
     const out = await withConnection(async conn => {
       const run = lower((await conn.execute(`SELECT STATUS FROM SHOPIFY_AUTO_RUN WHERE ID = :id`, { id: runId })).rows)[0];
       if (!run) return { error: 'Automation not found' };
       if (run.status === 'stopped') return { error: 'This automation was stopped — start a new one' };
-      const up = await conn.execute(
-        `UPDATE SHOPIFY_AUTO_ITEM SET STATE = 'waiting', STEP = NULL, MESSAGE = NULL, MSG_TYPE = NULL, UPDATED_AT = SYSTIMESTAMP
-          WHERE RUN_ID = :r AND STOCKID = :s AND STATE IN ('failed', 'held')`, { r: runId, s: stockid }, { autoCommit: true });
-      if (!up.rowsAffected) return { error: 'That product is not waiting for a retry' };
+      let changed = 0;
+      for (const sid of ids) {
+        const up = await conn.execute(
+          `UPDATE SHOPIFY_AUTO_ITEM SET REDO = CASE WHEN STATE = 'failed' THEN 0 ELSE :redo END, STATE = 'waiting', STEP = NULL, MESSAGE = NULL, MSG_TYPE = NULL, UPDATED_AT = SYSTIMESTAMP
+            WHERE RUN_ID = :r AND STOCKID = :s AND STATE IN ('failed', 'held', 'done')
+              AND NOT EXISTS (SELECT 1 FROM SHOPIFY_CONTENT c WHERE c.STOCKID = :s2 AND c.COMPLETED = 1)`,
+          { redo, r: runId, s: sid, s2: sid }, { autoCommit: true });
+        changed += up.rowsAffected || 0;
+      }
+      if (!changed) return { error: 'Nothing to retry — those products are already Completed or still being worked on' };
       await conn.execute(`UPDATE SHOPIFY_AUTO_RUN SET STATUS = 'running', NOTE = NULL, FINISHED_AT = NULL WHERE ID = :r AND STATUS = 'finished'`, { r: runId }, { autoCommit: true });
-      return { ok: true, paused: run.status === 'paused' };
+      return { ok: true, changed, paused: run.status === 'paused' };
     });
     if (out.error) return res.status(400).json({ error: out.error });
+    shAuto.fails = 0;
     shAutoKick();
     res.json(out);
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
