@@ -6137,7 +6137,9 @@ ${photos.map((ph, i) => '- Photo ' + (i + 1) + ': ' + shPhotoRolePhrase(ph.role)
 These photos are the SOURCE OF TRUTH. Read the brand, variant, pack size, claims (for example Vegan, Vegetarian, No Added MSG), ingredients, allergens, nutrition table, storage and origin EXACTLY as printed on them. Transcribe the ingredients word for word. If a value is not clearly legible in the photos, leave it empty - never guess it. Use web search only to fill gaps, and never to contradict what is printed on the pack. Describe the pack in pack_description exactly as it appears in the photos.
 ` : '';
   const barcodes = String(r.barcodes || '').split(',').map(x => x.trim()).filter(Boolean);
-  return `You are a senior UK e-commerce copywriter and food-data specialist for Hallan Cash & Carry (hallans.co.uk), an online grocery and wholesale store in the UK. Write the product page content for ONE product.
+  return `You are a senior UK e-commerce copywriter and food-data specialist for Hallans Cash & Carry (hallans.co.uk), an online grocery and wholesale store in the UK. Write the product page content for ONE product.
+
+BRITISH ENGLISH ONLY (very important): every word you write must be British (UK) English, never American. Spelling: colour, flavour, favourite, savoury, centre, litre, fibre, grey, yoghurt, chilli, aluminium, sulphur, and -ise endings (organise, pasteurised, caramelised). Vocabulary: biscuits (not cookies, unless the product is American-style cookies by name), sweets (not candy), crisps (not chips), aubergine, courgette, coriander (not cilantro), spring onion, icing sugar, plain flour, bicarbonate of soda, mince, takeaway. Units and money: g, kg, ml, l, £. Our shop name is spelled HALLANS (Hallans Cash & Carry): always write exactly Hallans (never Hallan, Halen, Hallan's or Hallans'; no apostrophe).
 
 PRODUCT
 - Name in our system: ${p.title}
@@ -6158,7 +6160,7 @@ STEP 3 - WRITE (UK English, SEO-minded but natural, no keyword stuffing)
 - short_description: plain text, 140-200 characters, 1-2 sentences, starts with the main search phrase (brand + product + size).
 - description_html: 120-220 words using ONLY these HTML tags: <p>, <ul>, <li>, <strong>. Open with a sentence containing brand + product name + pack size. Then: what it is and how it is used, taste / texture / quality points that are true for this product, and a short bullet list (<ul>) of key features. Work in the phrases UK shoppers actually search for (for example "buy ... online UK", the product type, the main use) once or twice each, naturally. Never invent claims (no "organic", "halal", "vegan", "gluten free" or health claims unless verified on the pack). No prices, no offers, no competitor names, no superlatives like "best in the world".
 - storage: storage and use-by advice from the pack, or "".
-- seo_title: max 60 characters, brand + product + size + a short benefit, e.g. "Brand Product 500g | Buy Online UK | Hallan".
+- seo_title: max 60 characters, brand + product + size + a short benefit, e.g. "Brand Product 500g | Buy Online UK | Hallans".
 - seo_description: max 155 characters, a clear sentence with a reason to click.
 - tags: 5-8 lowercase search tags (brand, product type, category, key use).
 - pack_description: one sentence describing what the real pack looks like (container type - bag, tin, box, bottle, jar, tub, sachet - and its main colours / label style), used to draw a picture.
@@ -6167,6 +6169,42 @@ STEP 3 - WRITE (UK English, SEO-minded but natural, no keyword stuffing)
 OUTPUT: reply with ONE JSON object and nothing else (no markdown fences), exactly these keys:
 {"is_food": true|false, "verified": true|false, "confidence": "high"|"medium"|"low", "review_note": "", "brand": "", "short_description": "", "description_html": "", "ingredients": "", "allergens": "", "nutrition": {"per": "per 100g", "energy_kj": "", "energy_kcal": "", "fat": "", "saturates": "", "carbohydrate": "", "sugars": "", "fibre": "", "protein": "", "salt": ""}, "storage": "", "seo_title": "", "seo_description": "", "tags": [], "pack_description": ""}
 "verified" = true only if the exact product was identified and the ingredients / nutrition (where food) were read from the photos of its real pack or from its manufacturer data.`;
+}
+
+// ---- British English + shop name safety net (the prompt asks for it; this fixes anything that still slips through) ----
+const SH_UK_SPELL = {
+  color:'colour', colors:'colours', colored:'coloured', coloring:'colouring', colorings:'colourings', colorful:'colourful', colorless:'colourless',
+  flavor:'flavour', flavors:'flavours', flavored:'flavoured', flavoring:'flavouring', flavorings:'flavourings', flavorful:'flavourful', flavorless:'flavourless', flavorsome:'flavoursome',
+  favorite:'favourite', favorites:'favourites', favor:'favour', favors:'favours', savory:'savoury', savor:'savour', savors:'savours',
+  odor:'odour', odors:'odours', labor:'labour', fiber:'fibre', fibers:'fibres', center:'centre', centers:'centres', centered:'centred',
+  liter:'litre', liters:'litres', milliliter:'millilitre', milliliters:'millilitres', centiliter:'centilitre', centiliters:'centilitres',
+  gray:'grey', aluminum:'aluminium', sulfur:'sulphur', sulfite:'sulphite', sulfites:'sulphites', yogurt:'yoghurt', yogurts:'yoghurts',
+  chili:'chilli', chilies:'chillies', donut:'doughnut', donuts:'doughnuts', catalog:'catalogue', fulfill:'fulfil', cozy:'cosy', mold:'mould', molded:'moulded',
+  labeled:'labelled', labeling:'labelling', traveling:'travelling', defense:'defence', analyze:'analyse', analyzed:'analysed',
+  organize:'organise', organized:'organised', recognize:'recognise', recognized:'recognised', specialize:'specialise', specialized:'specialised',
+  customize:'customise', customized:'customised', minimize:'minimise', maximize:'maximise', optimize:'optimise', emphasize:'emphasise', realize:'realise',
+  pasteurize:'pasteurise', pasteurized:'pasteurised', homogenized:'homogenised', sterilized:'sterilised', caramelized:'caramelised', crystallized:'crystallised',
+  eggplant:'aubergine', eggplants:'aubergines', zucchini:'courgette', zucchinis:'courgettes', cilantro:'coriander', arugula:'rocket',
+  scallion:'spring onion', scallions:'spring onions', takeout:'takeaway'
+};
+const SH_UK_SPELL_RE = new RegExp('\\b(' + Object.keys(SH_UK_SPELL).join('|') + ')\\b', 'gi');
+function shMatchCase(from, to) {
+  if (from === from.toUpperCase() && from.length > 1) return to.toUpperCase();
+  if (from[0] === from[0].toUpperCase()) return to[0].toUpperCase() + to.slice(1);
+  return to;
+}
+// Plain text: US -> UK spelling, and the shop name is always "Hallans"
+function shFixCopy(text) {
+  if (!text) return text;
+  return String(text)
+    .replace(SH_UK_SPELL_RE, m => shMatchCase(m, SH_UK_SPELL[m.toLowerCase()]))
+    .replace(/\bHal{1,2}[ae]ns?['’]s?(?![A-Za-z])/gi, m => shMatchCase(m, 'hallans'))   // Hallan's / Hallans' -> Hallans (no apostrophe)
+    .replace(/\bHal{1,2}[ae]ns?\b/gi, m => shMatchCase(m, 'hallans'));
+}
+// HTML: only the text between the tags is changed
+function shFixHtml(html) {
+  if (!html) return html;
+  return String(html).replace(/(<[^>]*>)|([^<]+)/g, (m, tag, txt) => (tag ? tag : shFixCopy(txt)));
 }
 
 async function shGenText(p, r, photos) {
@@ -6187,16 +6225,16 @@ async function shGenText(p, r, photos) {
   }
   const j = shParseJsonLoose(text);
   const out = {
-    short_description: shStr(j.short_description, 400),
-    description_html: shCleanHtml(j.description_html),
+    short_description: shStr(shFixCopy(j.short_description), 400),
+    description_html: shFixHtml(shCleanHtml(j.description_html)),
     ingredients: shStr(j.ingredients, 4000),
     allergens: shStr(j.allergens, 900),
     nutrition: shNormNutrition(j.nutrition),
-    storage: shStr(j.storage, 600),
-    seo_title: shStr(j.seo_title, 70),
-    seo_description: shStr(j.seo_description, 170),
+    storage: shStr(shFixCopy(j.storage), 600),
+    seo_title: shStr(shFixCopy(j.seo_title), 70),
+    seo_description: shStr(shFixCopy(j.seo_description), 170),
     tags: (Array.isArray(j.tags) ? j.tags : String(j.tags || '').split(','))
-      .map(t => shStr(t, 40).toLowerCase()).filter(Boolean).filter((t, i, a) => a.indexOf(t) === i).slice(0, 8),
+      .map(t => shStr(shFixCopy(t), 40).toLowerCase()).filter(Boolean).filter((t, i, a) => a.indexOf(t) === i).slice(0, 8),
     pack_description: shStr(j.pack_description, 400),
     brand: shStr(j.brand, 80)
   };
@@ -6323,61 +6361,78 @@ const SH_IMG_HOLD_FAILED = shEnvOn(process.env.SH_IMAGE_HOLD_FAILED, true);
 const SH_IMG_CALL_MS = Math.max(40, Number(process.env.SH_IMAGE_CALL_SEC) || 110) * 1000;
 
 // ---- The three picture instructions (the model is told what to KEEP first, then what to REMOVE, then the output) ----
+// ---- The picture instructions. Every one starts with the same BRIEF (brand first, packaging quality, small print NOT required). ----
+const SH_PIC_BRIEF = `CRITICAL: BRAND PRESERVATION AND PRODUCT APPEARANCE
+Our aim is an attractive, professional e-commerce product photograph. It is NOT a pixel-perfect reproduction of every printed character.
+
+HIGHEST PRIORITY - THE MANUFACTURER'S BRAND
+The manufacturer's main brand logo and brand name MUST stay clearly recognisable, correctly positioned and visually accurate. This is the single most important packaging detail. Do not remove, distort, replace or unnecessarily redesign the manufacturer's main brand logo.
+
+PACKAGING QUALITY
+The product must look physically clean, complete and professionally presented, like a new, unopened retail product photographed in a studio. Pay particular attention to: all four corners of the packaging; straight, clean packaging edges; no crushed or folded corners; no unnatural bends or deformations; nothing stretched or distorted; no missing sections of the product; no damaged-looking edges; natural, realistic product proportions.
+
+TEXT AND MINOR DETAILS
+Exact reproduction of small printed text is NOT required. Small wording, ingredients, nutritional information, batch numbers, dates and other minor printed details may be slightly modified or regenerated if necessary. However: keep the main manufacturer brand name accurate; keep the main manufacturer logo accurate; keep the overall packaging design recognisable; avoid unnecessary changes to prominent product titles; never replace the product with a completely different-looking package.
+
+VISUAL QUALITY
+The finished product must look clean, sharp, straight, undamaged, well lit, properly aligned and professionally photographed, suitable for a commercial food wholesale website.`;
 const SH_PIC_OUTPUT_SPEC = `OUTPUT: one sharp, evenly lit SQUARE (1:1) image. The WHOLE pack upright and facing the camera, centred on a pure white background (#FFFFFF), its longest side about 85% of the frame, with NO shadow, reflection, border or frame. Do not add any logo, text, badge or decoration of your own.`;
-// Photo copied from the website: already a studio shot, so ONLY the shop's watermark is removed (fewer changes = the pack stays exactly as it is).
+// Photo copied from the website: already a studio shot, so the job is to remove the shop's watermark and keep the pack looking perfect.
 function shEditPromptWebsite(p) {
-  return `Edit the attached product photo of "${p.title}" (a packaged food product).
+  return `${SH_PIC_BRIEF}
 
-REMOVE ONLY this: the semi-transparent watermark / ghost logo / shop or website mark laid over the picture. It is usually in the MIDDLE over the flat colour areas, but can sit in a corner or along an edge. It is NOT part of the pack. Erase it completely and rebuild the artwork and colours underneath so the area looks like clean, untouched printing.
-Also remove, if present: a price label or sticker, and any shadow or reflection.
-
-KEEP EXACTLY AS IT IS (do not redraw, restyle, recolour, translate or reword): the pack shape and proportions, all artwork and colours, the manufacturer's own brand logo, and every printed word, number, symbol and certification mark.
-
-TEXT RULE: if any word or line cannot be reproduced exactly and sharply, remove that whole line cleanly instead of drawing approximate letters. Never invent text.
+YOUR TASK
+Edit the attached product photo of "${p.title}" (a packaged food product).
+REMOVE: the semi-transparent watermark / ghost logo / shop or website logo laid over the picture (usually in the MIDDLE over the flat colour areas, but it can sit in a corner or along an edge; it is NOT part of the pack and NOT the manufacturer's logo). Erase it completely and rebuild the artwork underneath so the area looks like clean, untouched printing.
+Also remove, if present: any price label or sticker, and any shadow or reflection.
+Do not change anything else about the pack.
 
 ${SH_PIC_OUTPUT_SPEC}`;
 }
-// Photo taken in the warehouse: price stickers, dates, hands and a messy background have to go as well.
+// Photo taken in the warehouse, single prompt (used by the manual Generate button).
 function shEditPromptCamera(p) {
-  return `Edit the attached product photo of "${p.title}" (a packaged food product) into a clean e-commerce image of the SAME pack, front view only.
+  return `${SH_PIC_BRIEF}
 
-KEEP EXACTLY AS IT IS (do not redraw, restyle, recolour, translate or reword): the pack shape and proportions, all artwork and colours, the manufacturer's own brand logo, and every printed word, number, symbol and certification mark.
-
-REMOVE COMPLETELY and rebuild the area underneath so it looks like clean, untouched printing:
+YOUR TASK
+Edit the attached product photo of "${p.title}" (a packaged food product) into a clean e-commerce image of the SAME pack, front view only.
+REMOVE and rebuild the area underneath so it looks like clean, untouched printing:
 1. Any price label, price sticker, "£" amount or shop offer / promotion label.
-2. Any best-before / use-by / expiry date, production date or batch / lot code.
-3. Any semi-transparent watermark, ghost logo or shop / website mark laid over the picture (often in the middle over flat colour; NOT the manufacturer's logo).
+2. Any semi-transparent watermark, ghost logo or shop / website logo laid over the picture (often in the middle; it is NOT the manufacturer's logo).
+3. Any date or batch-code sticker stuck on the pack, if it can be removed cleanly.
 4. Hands, fingers, other objects, the background, every shadow and every reflection.
 
-TEXT RULE: if any word or line cannot be reproduced exactly and sharply, remove that whole line cleanly instead of drawing approximate letters. Never invent text.
-
 ${SH_PIC_OUTPUT_SPEC}`;
 }
-// Camera photo, done as TWO short prompts one after the other (each step takes the picture the step before made).
+// Camera photo, done as TWO shorter tasks one after the other (each step takes the picture the step before made).
 function shEditPromptCamera1(p) {
-  return `Edit the attached product photo of "${p.title}" (a packaged food product). This is STEP 1 of a clean-up: do ONLY this.
+  return `${SH_PIC_BRIEF}
 
+YOUR TASK (STEP 1 OF 2 - do ONLY this)
+Edit the attached product photo of "${p.title}" (a packaged food product).
 REMOVE, and rebuild the printing underneath so it looks clean and untouched:
 1. Any price label, price sticker, "£" amount or shop offer / promotion label.
-2. Any best-before / use-by / expiry date, production date or batch / lot code.
-3. Any semi-transparent watermark, ghost logo or shop / website mark laid over the picture (often in the middle; it is NOT the manufacturer's own logo).
-
-Change NOTHING else: keep the framing, the pack shape and proportions, all artwork and colours, the manufacturer's own logo and every printed word, number and symbol exactly as they are. Never invent or alter any text. Do not add anything. Return the same picture with the same framing.`;
+2. Any semi-transparent watermark, ghost logo or shop / website logo laid over the picture (often in the middle; it is NOT the manufacturer's logo).
+3. Any date or batch-code sticker stuck on the pack, if it can be removed cleanly.
+Change nothing else: keep the same framing and the whole pack exactly as it is. Do not add anything.`;
 }
 function shEditPromptCamera2(p) {
-  return `Edit the attached product photo of "${p.title}" (a packaged food product). This is STEP 2 of a clean-up: the printing on the pack is already clean, so do NOT change anything printed on it.
+  return `${SH_PIC_BRIEF}
 
-Remove hands, fingers, other objects, the background, every shadow and every reflection. Show the WHOLE pack upright and facing the camera. Keep every colour, all artwork, the manufacturer's own logo and every printed word exactly as they are; never invent or alter any text.
+YOUR TASK (STEP 2 OF 2 - the printing on the pack is already clean, do not change it)
+Edit the attached product photo of "${p.title}" (a packaged food product).
+Remove hands, fingers, other objects, the background, every shadow and every reflection. Show the WHOLE pack upright and facing the camera, with all four corners and all edges clean and straight.
 
 ${SH_PIC_OUTPUT_SPEC}`;
 }
 // The ONE correction: works on the picture that was just made (not on the original again) and fixes only what the check found.
 function shEditPromptFix(p, fixes) {
-  return `IMAGE 1 is the ORIGINAL photo of "${p.title}" (reference only: the true artwork, colours and wording). IMAGE 2 is a cleaned-up version of it that still has problems.
+  return `${SH_PIC_BRIEF}
+
+YOUR TASK
+IMAGE 1 is the ORIGINAL photo of "${p.title}" (reference only: the true brand logo, artwork, colours and shape). IMAGE 2 is a cleaned-up version of it that still has visual problems.
 Return a corrected version of IMAGE 2. Fix ONLY these problems:
 ${(fixes || []).map((f, i) => (i + 1) + '. ' + f).join('\n')}
-
-Change NOTHING else in IMAGE 2: keep the pack shape, artwork, colours, the manufacturer's logo and every correct word exactly as they are. Never invent text.
+Change nothing else in IMAGE 2.
 
 ${SH_PIC_OUTPUT_SPEC}`;
 }
@@ -6479,65 +6534,63 @@ async function shQaTiles(buffer) {
   }
 }
 
-// Second Gemini call: READ the tidied picture and report what is still wrong. Anything not positively OK counts as a problem.
+// Second Gemini call: LOOK at the tidied picture and report significant visual defects only (brand first). Small printed text is ignored.
 async function shCheckPicture(original, edited, title) {
   const tiles = await shQaTiles(edited.buffer);
-  const prompt = `You are a strict quality inspector for e-commerce product pictures. Product: "${title}".
-IMAGE 1 is the ORIGINAL photo. IMAGE 2 is the EDITED picture that will be published.${tiles.length ? ' After them come ' + tiles.length + ' ZOOMED CROPS of IMAGE 2 (labelled) so you can read the tiny print. Use them: read every line in them.' : ''} Inspect IMAGE 2 very closely.
+  const prompt = `You are a quality inspector for e-commerce product pictures for a commercial food wholesale website. Product: "${title}".
+IMAGE 1 is the ORIGINAL photo (reference). IMAGE 2 is the EDITED picture that will be published.${tiles.length ? ' After them come ' + tiles.length + ' ZOOMED CROPS of IMAGE 2 (labelled) so you can see the corners, edges and any faint overlay.' : ''}
 
-First transcribe ALL the text you can see in IMAGE 2, line by line, exactly as it appears (including mistakes). Then judge it.
+The goal is a beautiful, clean, professional product image with the CORRECT MANUFACTURER'S BRAND IDENTITY. It is NOT a pixel-perfect copy of every printed character.
+Small printed text (small wording, ingredients, nutrition tables, dates, batch codes, barcodes) may differ from the original: IGNORE it completely. Never report garbled, blurry, misspelt or changed small text. Never reject an otherwise excellent picture because small printed text differs.
 
-Rules the edited picture must meet:
-- NO price of any kind (price stickers, "£" amounts, PMP, offer or promo labels added by a shop).
-- NO date or batch code of any kind (best before, use by, expiry, EXP, MFD, lot / batch numbers, printed codes).
-- NO semi-transparent logo, watermark or symbol laid over the picture (for example a hands-together icon, a palm-tree or lamp symbol, a Somaya's mark, a "Hallan" mark). These can be very FAINT and ghost-like: look specifically at the MIDDLE of the pack and at the big flat colour areas in IMAGE 2 and in every zoomed crop, and compare with IMAGE 1. The manufacturer's own printed brand logo is fine.
-- NO shadow or reflection of any kind: no grey shadow under, behind or beside the pack, no floating-above-a-shadow look, no grey smudge on the white background.
-- EVERY word must be a real, correctly spelled word that is also on the original pack AND must be sharp enough to read with certainty. Any word or line that is gibberish, misspelled, smeared, soft, blurry, too small to read with certainty, or invented (like "kjjs" or "ndds", or a barcode whose digits are not crisp) is a fault. For each fault give the bad word and the COMPLETE printed line or sentence it sits in (for a barcode give the digits line).
-- The pack artwork, colours and shape must match the original (apart from the removed items above). Text or artwork that exists only in IMAGE 2 is invented.
-- The whole pack must be visible (nothing cropped), upright and square to the camera (no tilt or perspective), alone (no hands or objects), centred on a plain white background.
+Judge IMAGE 2 against these priorities. Answer true ONLY for a clear, significant, easily visible defect. If you are in doubt, answer false.
+1. brand_logo_not_recognisable: the manufacturer's MAIN logo or brand name is missing, replaced, distorted, misspelt or no longer clearly recognisable compared with IMAGE 1.
+2. product_incomplete: part of the product is missing, cut off or hidden.
+3. corners_or_edges_damaged: any of the four corners or the edges look crushed, folded, torn, wavy, ragged or damaged.
+4. proportions_unnatural: the product looks stretched, squashed or unrealistic compared with IMAGE 1.
+5. distorted_or_deformed: obvious distortion, unnatural bends or warping of the pack, or the pack now looks like a completely different package.
+6. background_not_pure_white: the background is not plain pure white, or has a frame, border or smudge.
+7. watermark_or_shop_branding_visible: a semi-transparent logo, watermark or shop / website logo is still laid over the picture (these can be very faint: look at the MIDDLE of the pack and the big flat colour areas), or an added shop price label / offer sticker is still visible (price_or_offer_visible).
+8. shadow_or_reflection_visible: a distracting shadow or reflection remains.
+9. not_centred_or_not_front_facing: the pack is clearly off-centre, tilted or not facing the camera.
+10. unprofessional_overall: hands, fingers, other objects or more than one pack are visible, or the picture otherwise looks unprofessional.
 
 Reply with ONE JSON object only, no markdown fences, exactly these keys:
-{"all_text": ["line 1", "line 2"],
+{"brand_logo_not_recognisable": false, "brand_details": "",
+ "product_incomplete": false, "incomplete_details": "",
+ "corners_or_edges_damaged": false, "corner_details": "",
+ "proportions_unnatural": false,
+ "distorted_or_deformed": false, "distortion_details": "",
+ "background_not_pure_white": false,
+ "watermark_or_shop_branding_visible": false, "watermark_details": "",
  "price_or_offer_visible": false, "price_details": "",
- "date_or_batch_code_visible": false, "date_details": "",
- "overlay_logo_or_watermark_visible": false, "overlay_details": "",
  "shadow_or_reflection_visible": false, "shadow_details": "",
- "garbled_text": [{"text": "bad word", "line": "the complete line or sentence containing it"}],
- "invented_or_changed_text": [{"text": "word", "line": "the complete line or sentence"}],
- "pack_artwork_changed": false, "pack_cropped_or_cut_off": false, "pack_tilted_or_distorted": false,
- "hands_or_other_objects_visible": false, "more_than_one_pack": false, "background_not_plain_white": false,
+ "not_centred_or_not_front_facing": false,
+ "unprofessional_overall": false, "unprofessional_details": "",
  "summary": "one short sentence"}`;
   const inline = im => ({ inlineData: { mimeType: im.mime || 'image/jpeg', data: Buffer.from(im.buffer).toString('base64') } });
   const parts = [{ text: prompt }, { text: 'IMAGE 1 (ORIGINAL):' }, inline(original), { text: 'IMAGE 2 (EDITED, to be checked):' }, inline(edited)];
   tiles.forEach(t => { parts.push({ text: 'ZOOMED CROP of IMAGE 2, ' + t.label + ' part of the pack:' }); parts.push(inline(t)); });
-  const body = { contents: [{ role: 'user', parts }], generationConfig: { temperature: 0, maxOutputTokens: 8192, responseMimeType: 'application/json' } };
+  const body = { contents: [{ role: 'user', parts }], generationConfig: { temperature: 0, maxOutputTokens: 4096, responseMimeType: 'application/json' } };
   const data = await shGeminiCall(GEMINI_TEXT_MODEL, body, 'Checking the picture', 90000, 2);
   const text = shGeminiText(data);
   if (!text) throw new Error('the checker returned nothing');
   const j = shParseJsonLoose(text);
   const yes = v => v === true || String(v).toLowerCase() === 'true';
-  const list = v => (Array.isArray(v) ? v : []).map(x => (typeof x === 'string' ? { text: x, line: x } : { text: shStr(x && x.text, 80), line: shStr(x && (x.line || x.sentence), 220) })).filter(x => x.text || x.line);
+  const d = (v, n) => (v ? ' (' + shStr(v, n || 120) + ')' : '');
   const issues = [], fixes = [];
-  if (yes(j.price_or_offer_visible)) { issues.push('a price / offer is still visible' + (j.price_details ? ' (' + shStr(j.price_details, 120) + ')' : '')); fixes.push('Remove EVERY price, price sticker, price marker and shop offer label' + (j.price_details ? ' (seen: ' + shStr(j.price_details, 120) + ')' : '') + ' and restore the pack artwork underneath.'); }
-  if (yes(j.date_or_batch_code_visible)) { issues.push('a date / batch code is still visible' + (j.date_details ? ' (' + shStr(j.date_details, 120) + ')' : '')); fixes.push('Remove EVERY best-before / expiry / production date and batch or lot code' + (j.date_details ? ' (seen: ' + shStr(j.date_details, 120) + ')' : '') + ' including the stamped patch, and restore the pack surface underneath.'); }
-  if (yes(j.overlay_logo_or_watermark_visible)) { issues.push('a transparent logo / watermark is still visible' + (j.overlay_details ? ' (' + shStr(j.overlay_details, 120) + ')' : '')); fixes.push('Remove the semi-transparent logo / watermark / symbol laid over the picture' + (j.overlay_details ? ' (seen: ' + shStr(j.overlay_details, 120) + ')' : '') + ' completely and rebuild the pack artwork beneath it. Keep only the manufacturer\'s own printed brand logo.'); }
-  if (yes(j.shadow_or_reflection_visible)) { issues.push('a shadow / reflection is visible' + (j.shadow_details ? ' (' + shStr(j.shadow_details, 120) + ')' : '')); fixes.push('Remove every shadow and reflection' + (j.shadow_details ? ' (seen: ' + shStr(j.shadow_details, 120) + ')' : '') + ': the pack is a flat-on cut-out on perfectly flat pure white with NO shadow under, behind or beside it.'); }
-  const garbled = list(j.garbled_text), changed = list(j.invented_or_changed_text);
-  garbled.forEach(g => {
-    issues.push('unreadable text "' + (g.text || g.line) + '"');
-    fixes.push('Delete the garbled / blurry word "' + (g.text || g.line) + '"' + (g.line && g.line !== g.text ? ' AND delete the WHOLE line / sentence it belongs to: "' + g.line + '"' : '') + ', and fill the space naturally with the pack artwork or background colour.');
-  });
-  changed.forEach(g => {
-    issues.push('text that is not on the original pack "' + (g.text || g.line) + '"');
-    fixes.push('The text "' + (g.line || g.text) + '" does not match the original pack: delete that whole line / sentence (do not rewrite it) and fill the space naturally.');
-  });
-  if (yes(j.pack_artwork_changed)) { issues.push('the pack artwork / colours differ from the original'); fixes.push('Keep the pack artwork, colours and shape exactly as in IMAGE 1; do not redraw or restyle anything.'); }
-  if (yes(j.pack_cropped_or_cut_off)) { issues.push('the pack is cropped or cut off'); fixes.push('Show the whole pack inside the frame with equal white margins; nothing may be cut off.'); }
-  if (yes(j.pack_tilted_or_distorted)) { issues.push('the pack is tilted or distorted'); fixes.push('Straighten the pack completely: no tilt, no perspective, no rotation, edges perfectly vertical and horizontal.'); }
-  if (yes(j.hands_or_other_objects_visible)) { issues.push('a hand or another object is visible'); fixes.push('Remove every hand, finger and other object; show the single pack only.'); }
-  if (yes(j.more_than_one_pack)) { issues.push('more than one pack is shown'); fixes.push('Show exactly ONE pack.'); }
-  if (yes(j.background_not_plain_white)) { issues.push('the background is not plain white'); fixes.push('Make the whole background pure white (#FFFFFF), seamless, with no frame or border.'); }
-  return { ok: issues.length === 0, issues, fixes, textFault: garbled.length + changed.length > 0, summary: shStr(j.summary, 200) };
+  if (yes(j.brand_logo_not_recognisable)) { issues.push('the manufacturer\'s main logo / brand name is not clearly recognisable' + d(j.brand_details)); fixes.push('Restore the manufacturer\'s main brand logo and brand name exactly as in IMAGE 1: same position, shape, colours and spelling, clear and sharp.'); }
+  if (yes(j.product_incomplete)) { issues.push('part of the product is missing or cut off' + d(j.incomplete_details)); fixes.push('Show the COMPLETE pack inside the frame with equal white margins; nothing may be missing or cut off.'); }
+  if (yes(j.corners_or_edges_damaged)) { issues.push('packaging corners / edges look damaged' + d(j.corner_details)); fixes.push('Make all four corners and all edges of the pack clean, straight and undamaged, like a new unopened retail pack (no crushed, folded, torn or wavy edges).'); }
+  if (yes(j.proportions_unnatural)) { issues.push('the product proportions look unnatural'); fixes.push('Restore natural, realistic proportions exactly like the pack in IMAGE 1 (not stretched or squashed).'); }
+  if (yes(j.distorted_or_deformed)) { issues.push('the pack looks distorted or deformed' + d(j.distortion_details)); fixes.push('Remove the distortion: the pack must be straight and undeformed, and must still look like the pack in IMAGE 1.'); }
+  if (yes(j.background_not_pure_white)) { issues.push('the background is not pure white'); fixes.push('Make the whole background pure white (#FFFFFF), seamless, with no frame, border or smudge.'); }
+  if (yes(j.watermark_or_shop_branding_visible)) { issues.push('a watermark / shop logo is still visible' + d(j.watermark_details)); fixes.push('Remove the semi-transparent logo / watermark / shop branding laid over the picture' + d(j.watermark_details) + ' and rebuild the pack artwork underneath cleanly.'); }
+  if (yes(j.price_or_offer_visible)) { issues.push('a price / offer label is still visible' + d(j.price_details)); fixes.push('Remove every price, price sticker and shop offer label' + d(j.price_details) + ' and rebuild the pack underneath cleanly.'); }
+  if (yes(j.shadow_or_reflection_visible)) { issues.push('a shadow / reflection is visible' + d(j.shadow_details)); fixes.push('Remove every shadow and reflection: the pack is a flat-on cut-out on pure white.'); }
+  if (yes(j.not_centred_or_not_front_facing)) { issues.push('the pack is not centred / front-facing'); fixes.push('Centre the pack and make it face the camera straight on, upright, with no tilt or perspective.'); }
+  if (yes(j.unprofessional_overall)) { issues.push('the picture does not look professional' + d(j.unprofessional_details)); fixes.push('Remove hands, fingers and other objects, show exactly ONE pack, and make the picture look like a clean professional studio product photo' + d(j.unprofessional_details) + '.'); }
+  return { ok: issues.length === 0, issues, fixes, textFault: false, summary: shStr(j.summary, 200) };
 }
 
 // Measures the final picture itself (needs sharp): exact size, white corners, pack size and centring.
@@ -7084,7 +7137,9 @@ const SH_AUTO_KEEP_PHOTOS = ['1', 'true', 'yes'].includes(String(process.env.SH_
 const SH_AUTO_POLL_MS = 15000;
 const SH_AUTO_PREFETCH = 8;      // how many products ahead get their website pictures requested (the pull takes about a minute)
 const SH_AUTO_MAX_BATCH = 500;
-const shAuto = { busy: false, fails: 0, prefetched: new Set(), thumbs: new Map() };
+const SH_AUTO_SYNC_MS = Math.max(2, Number(process.env.SH_AUTO_SYNC_MIN) || 10) * 60000;   // how often the batches are compared with the website
+const SH_AUTO_ADD_NEW = shEnvOn(process.env.SH_AUTO_ADD_NEW, true);                          // products newly enabled on the website are added as a NEW batch at the end
+const shAuto = { busy: false, syncing: false, fails: 0, prefetched: new Set(), thumbs: new Map() };
 
 async function ensureShopifyAutoTables() {
   const ddls = [
@@ -7114,6 +7169,7 @@ async function ensureShopifyAutoTables() {
        UPDATED_AT TIMESTAMP DEFAULT SYSTIMESTAMP
      )`,
     `ALTER TABLE SHOPIFY_AUTO_ITEM ADD (REDO NUMBER(1) DEFAULT 0 NOT NULL)`,
+    `ALTER TABLE SHOPIFY_AUTO_ITEM ADD (GRP NUMBER(3) DEFAULT 0 NOT NULL)`,
     `CREATE INDEX SHOPIFY_AUTO_ITEM_IX ON SHOPIFY_AUTO_ITEM (RUN_ID, BATCH_NO)`,
     `CREATE INDEX SHOPIFY_AUTO_ITEM_SX ON SHOPIFY_AUTO_ITEM (STOCKID)`
   ];
@@ -7326,6 +7382,8 @@ function startShopifyAutomation() {
     .finally(() => {
       setInterval(() => { shAutoTick().catch(() => {}); }, SH_AUTO_POLL_MS);
       shAutoTick().catch(() => {});
+      setTimeout(() => { shAutoMaintainAll().catch(() => {}); }, 45000);          // right after a restart: clean up the batches
+      setInterval(() => { shAutoMaintainAll().catch(() => {}); }, SH_AUTO_SYNC_MS);
       console.log('[shopify][auto] automation worker started');
     });
 }
@@ -7359,6 +7417,118 @@ async function shAutoThumbs(ids) {
     out.set(sid, hit.url);
   }
   return out;
+}
+
+// ---------- ONLY products that are on the website ----------
+// "On the website" = the same rule the Shopify list badge uses (wooResolve): linked in WOO_SYNC, or website SKU = stock id, or website barcode (GTIN).
+// Any website status counts (published, draft, private ...) except trash. If the website list cannot be read, NOTHING is changed.
+async function shAutoOnWebsite(ids) {
+  const web = await wcGetProducts(false);
+  if (!web.configured) return { ok: false, error: 'The website (WooCommerce) is not connected, so the products on the website cannot be listed.' };
+  if (!web.map || !web.map.size) return { ok: false, error: 'Could not read the product list from the website' + (web.error ? ' (' + web.error + ')' : '') + '. Try again in a minute.' };
+  const links = await wooLinkMap();
+  const set = new Set();
+  for (let i = 0; i < ids.length; i += 500) {
+    const chunk = ids.slice(i, i + 500), binds = {};
+    const inList = chunk.map((id, k) => { binds['w' + k] = id; return ':w' + k; }).join(',');
+    const rows = lower((await withConnection(conn => conn.execute(`${SH_STOCK_SELECT} WHERE s.STOCKID IN (${inList})`, binds))).rows);
+    rows.forEach(r => {
+      const sid = Number(r.stockid);
+      const lk = links.get(sid);
+      if (lk) { if (String(lk.status).toLowerCase() !== 'trash') set.add(sid); return; }
+      const wb = wooResolve(sid, String(r.barcodes || '').split(',').map(b => b.trim()).filter(Boolean), links, web.map);
+      if (wb.web_status !== 'not_found' && wb.web_status !== 'unknown' && wb.web_status !== 'trash') set.add(sid);
+    });
+  }
+  return { ok: true, set };
+}
+// Products of a supplier list that could go into a batch (not Completed, not already in this / another running automation, not already done)
+async function shAutoCandidateIds(suppId, list, runId) {
+  const clause = list === 'yes' ? 'AND ss.PREFERRED = 1' : list === 'no' ? 'AND NVL(ss.PREFERRED, 0) != 1' : '';
+  const rows = lower((await withConnection(conn => conn.execute(
+    `SELECT s.STOCKID FROM VESTOCK s
+       LEFT JOIN SHOPIFY_CONTENT ct ON ct.STOCKID = s.STOCKID
+      WHERE s.STOCKID IN (SELECT ss.STOCKID FROM SUPPLIER_STOCK ss WHERE ss.SUPPID = :suppId ${clause})
+        AND NVL(ct.COMPLETED, 0) <> 1
+        AND NOT EXISTS (SELECT 1 FROM SHOPIFY_AUTO_ITEM i JOIN SHOPIFY_AUTO_RUN r ON r.ID = i.RUN_ID
+                         WHERE i.STOCKID = s.STOCKID AND (i.RUN_ID = :runId OR i.STATE IN ('done', 'held') OR r.STATUS IN ('running', 'paused')))
+      ORDER BY (SELECT MAX(NVL(s2.PREFERRED, 0)) FROM SUPPLIER_STOCK s2 WHERE s2.STOCKID = s.STOCKID AND s2.SUPPID = :suppId2) DESC, s.NAME`,
+    { suppId, suppId2: suppId, runId }))).rows);
+  return rows.map(r => Number(r.stockid));
+}
+// Pure functions (no database): which products leave, which come in, and the new batch numbers.
+//   - waiting / failed products that are NOT on the website leave (done, held and in-progress ones are never removed)
+//   - original products (GRP 0) are packed again into full batches of `size`, in their old order
+//   - products added later (GRP 1) follow as their own NEW batches at the end, in the order they arrived
+function shAutoPlanChanges(items, onSite, candIds, addNew) {
+  const removeIds = items.filter(x => (x.state === 'waiting' || x.state === 'failed') && !onSite.has(Number(x.stockid))).map(x => Number(x.id));
+  const rm = new Set(removeIds);
+  const have = new Set(items.filter(x => !rm.has(Number(x.id))).map(x => Number(x.stockid)));
+  const addIds = addNew ? candIds.filter(id => onSite.has(id) && !have.has(id)) : [];
+  return { removeIds, addIds };
+}
+function shAutoRenumber(items, size) {
+  const byOld = (a, b) => (Number(a.batch_no) - Number(b.batch_no)) || (Number(a.pos) - Number(b.pos));
+  const base = items.filter(x => !(Number(x.grp) > 0)).sort(byOld);
+  const fresh = items.filter(x => Number(x.grp) > 0).sort((a, b) => Number(a.pos) - Number(b.pos));
+  const out = [];
+  base.forEach((x, i) => out.push({ id: Number(x.id), batch: Math.floor(i / size) + 1, pos: i + 1 }));
+  const k = Math.ceil(base.length / size);
+  fresh.forEach((x, j) => out.push({ id: Number(x.id), batch: k + Math.floor(j / size) + 1, pos: base.length + j + 1 }));
+  return out;
+}
+// Compare ONE automation with the website: remove what is not on it, add what newly is, re-pack the batches.
+async function shAutoMaintainOne(runId) {
+  if (shAuto.syncing) return { busy: true, removed: 0, added: 0, moved: 0 };
+  shAuto.syncing = true;
+  try {
+    const run = lower((await withConnection(conn => conn.execute(`SELECT ID, SUPPID, LIST_KIND, BATCH_SIZE, STATUS FROM SHOPIFY_AUTO_RUN WHERE ID = :id`, { id: runId }))).rows)[0];
+    if (!run || run.status === 'stopped') return { removed: 0, added: 0, moved: 0 };
+    const size = Math.max(1, Number(run.batch_size));
+    const loadItems = async () => lower((await withConnection(conn => conn.execute(
+      `SELECT ID, STOCKID, BATCH_NO, POS, STATE, GRP FROM SHOPIFY_AUTO_ITEM WHERE RUN_ID = :r`, { r: runId }, { maxRows: 0 }))).rows);
+    let items = await loadItems();
+    const candIds = SH_AUTO_ADD_NEW ? await shAutoCandidateIds(Number(run.suppid), run.list_kind, runId) : [];
+    const checkIds = [...new Set(items.filter(x => x.state === 'waiting' || x.state === 'failed').map(x => Number(x.stockid)).concat(candIds))];
+    const web = await shAutoOnWebsite(checkIds);
+    if (!web.ok) return { error: web.error };
+    const plan = shAutoPlanChanges(items, web.set, candIds, SH_AUTO_ADD_NEW);
+    let removed = 0;
+    if (plan.removeIds.length) {
+      const r = await withConnection(conn => conn.executeMany(`DELETE FROM SHOPIFY_AUTO_ITEM WHERE ID = :id AND STATE IN ('waiting', 'failed')`, plan.removeIds.map(id => ({ id })), { autoCommit: true }));
+      removed = r.rowsAffected || 0;
+    }
+    if (plan.addIds.length) {
+      const maxPos = items.reduce((m, x) => Math.max(m, Number(x.pos)), 0);
+      await withConnection(conn => conn.executeMany(
+        `INSERT INTO SHOPIFY_AUTO_ITEM (RUN_ID, BATCH_NO, POS, STOCKID, GRP) VALUES (:run, 0, :pos, :sid, 1)`,
+        plan.addIds.map((sid, i) => ({ run: runId, pos: maxPos + i + 1, sid })), { autoCommit: true }));
+    }
+    items = await loadItems();
+    const cur = new Map(items.map(x => [Number(x.id), x]));
+    const changes = shAutoRenumber(items, size).filter(c => { const o = cur.get(c.id); return Number(o.batch_no) !== c.batch || Number(o.pos) !== c.pos; });
+    if (changes.length) {
+      await withConnection(conn => conn.executeMany(`UPDATE SHOPIFY_AUTO_ITEM SET BATCH_NO = :b, POS = :p WHERE ID = :id`,
+        changes.map(c => ({ b: c.batch, p: c.pos, id: c.id })), { autoCommit: true }));
+    }
+    const waiting = items.filter(x => x.state === 'waiting').length;
+    if (run.status === 'finished' && waiting > 0) {
+      await withConnection(conn => conn.execute(`UPDATE SHOPIFY_AUTO_RUN SET STATUS = 'running', NOTE = NULL, FINISHED_AT = NULL WHERE ID = :id AND STATUS = 'finished'`, { id: runId }, { autoCommit: true }));
+    }
+    return { removed, added: plan.addIds.length, moved: changes.length };
+  } finally { shAuto.syncing = false; }
+}
+async function shAutoMaintainAll() {
+  try {
+    const runs = lower((await withConnection(conn => conn.execute(
+      `SELECT r.ID FROM SHOPIFY_AUTO_RUN r WHERE r.STATUS IN ('running', 'paused', 'finished')
+          AND r.ID = (SELECT MAX(r2.ID) FROM SHOPIFY_AUTO_RUN r2 WHERE r2.SUPPID = r.SUPPID)`))).rows);
+    for (const r of runs) {
+      const out = await shAutoMaintainOne(Number(r.id));
+      if (out.error) { console.error('[shopify][auto] website check skipped:', out.error); break; }
+      if (out.removed || out.added) { console.log('[shopify][auto] run ' + r.id + ': removed ' + out.removed + ' not on the website, added ' + out.added + ' new, re-packed ' + out.moved); shAutoKick(); }
+    }
+  } catch (e) { console.error('[shopify][auto] website check failed:', e.message); }
 }
 
 // ---------- routes ----------
@@ -7411,11 +7581,12 @@ app.get('/api/stock/shopify/auto/latest', async (req, res) => {
                 SUM(CASE WHEN i.STATE = 'failed' THEN 1 ELSE 0 END) AS FAILED,
                 SUM(CASE WHEN i.STATE = 'working' THEN 1 ELSE 0 END) AS WORKING,
                 SUM(CASE WHEN i.STATE = 'waiting' THEN 1 ELSE 0 END) AS WAITING,
-                SUM(CASE WHEN NVL(ct.COMPLETED, 0) = 1 THEN 1 ELSE 0 END) AS COMPLETED
+                SUM(CASE WHEN NVL(ct.COMPLETED, 0) = 1 THEN 1 ELSE 0 END) AS COMPLETED,
+                SUM(CASE WHEN i.GRP > 0 THEN 1 ELSE 0 END) AS NEWN
            FROM SHOPIFY_AUTO_ITEM i LEFT JOIN SHOPIFY_CONTENT ct ON ct.STOCKID = i.STOCKID
           WHERE i.RUN_ID = :r GROUP BY i.BATCH_NO ORDER BY i.BATCH_NO`, { r: run.id })).rows);
       const batches = b.map(x => ({ batch_no: Number(x.batch_no), total: Number(x.total) || 0, done: Number(x.done) || 0, held: Number(x.held) || 0,
-                                   failed: Number(x.failed) || 0, working: Number(x.working) || 0, waiting: Number(x.waiting) || 0, completed: Number(x.completed) || 0 }));
+                                   failed: Number(x.failed) || 0, working: Number(x.working) || 0, waiting: Number(x.waiting) || 0, completed: Number(x.completed) || 0, is_new: (Number(x.newn) || 0) > 0 }));
       const sum = k => batches.reduce((a, x) => a + x[k], 0);
       return {
         run: { id: Number(run.id), supp_name: run.supp_name, list: run.list_kind, batch_size: Number(run.batch_size), send_shopify: Number(run.send_shopify) === 1,
@@ -7468,6 +7639,7 @@ app.get('/api/stock/shopify/auto/batch', async (req, res) => {
 });
 
 // Start an automation. Body: { suppid, list:'yes'|'no'|'both', batch_size, send }
+// Only products that are ON THE WEBSITE go into the batches (the others are left out).
 app.post('/api/stock/shopify/auto/start', async (req, res) => {
   const b = req.body || {};
   const suppId = Number(b.suppid);
@@ -7480,31 +7652,26 @@ app.post('/api/stock/shopify/auto/start', async (req, res) => {
   if (send && !shConfigured()) return res.status(400).json({ error: 'Shopify is not set up yet — add the SHOPIFY_ variables on Render (or untick "Send to Shopify").' });
   const by = (req.portalUser && req.portalUser.name) || null;
   try {
+    const act = lower((await withConnection(conn => conn.execute(`SELECT COUNT(*) AS N FROM SHOPIFY_AUTO_RUN WHERE SUPPID = :s AND STATUS IN ('running', 'paused')`, { s: suppId }))).rows)[0];
+    if (Number(act.n) > 0) return res.status(400).json({ error: 'This supplier already has an automation running or paused. Stop it first, or let it finish.' });
+    const all = await shAutoCandidateIds(suppId, list, 0);
+    if (!all.length) return res.status(400).json({ error: 'Nothing to do — every product on this list is already Completed or already done by an earlier automation.' });
+    const web = await shAutoOnWebsite(all);
+    if (!web.ok) return res.status(400).json({ error: web.error });
+    const ids = all.filter(id => web.set.has(id));
+    const skipped = all.length - ids.length;
+    if (!ids.length) return res.status(400).json({ error: 'None of the ' + all.length + ' products on this list are on the website yet, so there is nothing to do.' });
     const out = await withConnection(async conn => {
-      const act = lower((await conn.execute(`SELECT COUNT(*) AS N FROM SHOPIFY_AUTO_RUN WHERE SUPPID = :s AND STATUS IN ('running', 'paused')`, { s: suppId })).rows)[0];
-      if (Number(act.n) > 0) return { error: 'This supplier already has an automation running or paused. Stop it first, or let it finish.' };
       const sup = lower((await conn.execute(`SELECT NAME FROM SUPPLIERS WHERE SUPPID = :s`, { s: suppId })).rows)[0];
-      const clause = list === 'yes' ? 'AND ss.PREFERRED = 1' : list === 'no' ? 'AND NVL(ss.PREFERRED, 0) != 1' : '';
-      const rows = lower((await conn.execute(
-        `SELECT s.STOCKID FROM VESTOCK s
-           LEFT JOIN SHOPIFY_CONTENT ct ON ct.STOCKID = s.STOCKID
-          WHERE s.STOCKID IN (SELECT ss.STOCKID FROM SUPPLIER_STOCK ss WHERE ss.SUPPID = :suppId ${clause})
-            AND NVL(ct.COMPLETED, 0) <> 1
-            AND NOT EXISTS (SELECT 1 FROM SHOPIFY_AUTO_ITEM i JOIN SHOPIFY_AUTO_RUN r ON r.ID = i.RUN_ID
-                             WHERE i.STOCKID = s.STOCKID AND (i.STATE IN ('done', 'held') OR r.STATUS IN ('running', 'paused')))
-          ORDER BY (SELECT MAX(NVL(s2.PREFERRED, 0)) FROM SUPPLIER_STOCK s2 WHERE s2.STOCKID = s.STOCKID AND s2.SUPPID = :suppId2) DESC, s.NAME`,
-        { suppId, suppId2: suppId })).rows);
-      if (!rows.length) return { error: 'Nothing to do — every product on this list is already Completed or already done by an earlier automation.' };
       const ins = await conn.execute(
         `INSERT INTO SHOPIFY_AUTO_RUN (SUPPID, SUPP_NAME, LIST_KIND, BATCH_SIZE, SEND_SHOPIFY, CREATED_BY)
          VALUES (:s, :n, :l, :b, :snd, :byu) RETURNING ID INTO :oid`,
         { s: suppId, n: sup ? sup.name : null, l: list, b: size, snd: send, byu: by, oid: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT } }, { autoCommit: true });
       const runId = Number(ins.outBinds.oid[0]);
-      const binds = rows.map((r, i) => ({ run: runId, b: Math.floor(i / size) + 1, pos: i + 1, sid: Number(r.stockid) }));
+      const binds = ids.map((sid, i) => ({ run: runId, b: Math.floor(i / size) + 1, pos: i + 1, sid }));
       await conn.executeMany(`INSERT INTO SHOPIFY_AUTO_ITEM (RUN_ID, BATCH_NO, POS, STOCKID) VALUES (:run, :b, :pos, :sid)`, binds, { autoCommit: true });
-      return { ok: true, run_id: runId, total: rows.length, batches: Math.ceil(rows.length / size) };
+      return { ok: true, run_id: runId, total: ids.length, batches: Math.ceil(ids.length / size), skipped_not_on_website: skipped };
     });
-    if (out.error) return res.status(400).json({ error: out.error });
     shAuto.fails = 0;
     shAutoKick();
     res.json(out);
@@ -7514,7 +7681,16 @@ app.post('/api/stock/shopify/auto/start', async (req, res) => {
 // Pause / resume / stop.  POST /api/stock/shopify/auto/run/:id/pause | resume | stop
 app.post('/api/stock/shopify/auto/run/:id/:action', async (req, res) => {
   const id = Number(req.params.id), action = req.params.action;
-  if (!Number.isFinite(id) || !['pause', 'resume', 'stop'].includes(action)) return res.status(400).json({ error: 'Bad request' });
+  if (!Number.isFinite(id) || !['pause', 'resume', 'stop', 'sync'].includes(action)) return res.status(400).json({ error: 'Bad request' });
+  if (action === 'sync') {      // compare with the website now: remove what is not on it, add new products as a NEW batch, re-pack
+    try {
+      const out = await shAutoMaintainOne(id);
+      if (out.error) return res.status(400).json({ error: out.error });
+      if (out.busy) return res.status(400).json({ error: 'A website check is already running — try again in a moment.' });
+      if (out.added) shAutoKick();
+      return res.json(Object.assign({ ok: true }, out));
+    } catch (e) { console.error(e); return res.status(500).json({ error: e.message }); }
+  }
   try {
     await withConnection(async conn => {
       if (action === 'pause') await conn.execute(`UPDATE SHOPIFY_AUTO_RUN SET STATUS = 'paused', NOTE = 'Paused by you. The product being worked on finishes first.' WHERE ID = :id AND STATUS = 'running'`, { id }, { autoCommit: true });
