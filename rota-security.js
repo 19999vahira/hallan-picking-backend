@@ -32,6 +32,8 @@ function withoutPin(emp) {
 
 // HR receives the whole document except every PIN. Everyone else receives
 // only the departments on their access grant, and not the grants themselves.
+// Extra keys (e.g. _shiftDateFixApplied) stay on the document — dropping
+// them made a one-time date correction run again on every login.
 function scopeRotaForRead(state, role, employeeId) {
   const src = state && typeof state === 'object' ? state : {};
   const ids = employeeIdsInScope(src, role, employeeId);
@@ -44,12 +46,14 @@ function scopeRotaForRead(state, role, employeeId) {
   }
   const timeOff = (src.timeOff || []).filter(t => ids === null || visible.has(t.employeeId));
   const out = {
+    ...src,
     shiftTypes: src.shiftTypes || [],
     employees,
     shifts,
     timeOff
   };
   if (ids === null) out.accessGrants = src.accessGrants || { editors: [], managers: [] };
+  else delete out.accessGrants;
   return out;
 }
 
@@ -63,8 +67,9 @@ function nextPin(previous, typed) {
 
 function applyHrDocument(stored, incoming) {
   const base = stored && typeof stored === 'object' ? stored : {};
+  const src = incoming && typeof incoming === 'object' ? incoming : {};
   const previous = new Map(((base.employees) || []).map(e => [e.id, e]));
-  const employees = ((incoming && incoming.employees) || []).map(e => {
+  const employees = (src.employees || []).map(e => {
     const prev = previous.get(e.id);
     const next = { ...e };
     const pin = nextPin(prev && prev.pin, e.pin);
@@ -73,11 +78,13 @@ function applyHrDocument(stored, incoming) {
     return next;
   });
   return {
-    shiftTypes: (incoming && incoming.shiftTypes) || base.shiftTypes || [],
+    ...base,
+    ...src,
     employees,
-    shifts: (incoming && incoming.shifts) || {},
-    timeOff: (incoming && incoming.timeOff) || [],
-    accessGrants: (incoming && incoming.accessGrants) || base.accessGrants || { editors: [], managers: [] }
+    shiftTypes: src.shiftTypes || base.shiftTypes || [],
+    shifts: src.shifts != null ? src.shifts : (base.shifts || {}),
+    timeOff: Array.isArray(src.timeOff) ? src.timeOff : (base.timeOff || []),
+    accessGrants: src.accessGrants || base.accessGrants || { editors: [], managers: [] }
   };
 }
 
@@ -97,14 +104,13 @@ function mergeRotaWrite(stored, incoming, role, employeeId) {
   }
   const keptOff = (base.timeOff || []).filter(t => !ids.has(t.employeeId));
   const newOff = ((incoming && incoming.timeOff) || []).filter(t => ids.has(t.employeeId));
-  return {
-    ok: true,
-    data: {
-      ...base,
-      shifts,
-      timeOff: keptOff.concat(newOff)
-    }
+  const data = {
+    ...base,
+    shifts,
+    timeOff: keptOff.concat(newOff)
   };
+  if (incoming && incoming._shiftDateFixApplied) data._shiftDateFixApplied = true;
+  return { ok: true, data };
 }
 
 function filterTimesheetDays(days, allowedIds) {
