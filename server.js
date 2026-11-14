@@ -5394,6 +5394,7 @@ const SH_STOCK_SELECT = `
          NVL(ct.COMPLETED, 0) AS SH_COMPLETED,
          CASE WHEN NVL(DBMS_LOB.GETLENGTH(ct.DESCRIPTION), 0) > 0 AND NVL(DBMS_LOB.GETLENGTH(ct.IMAGE_DATA), 0) > 0 AND ct.IMAGE_SOURCE IS NOT NULL THEN 1 ELSE 0 END AS CONTENT_READY,
          NVL(ct.NEEDS_REVIEW, 0) AS CONTENT_REVIEW,
+         ct.IMAGE_SOURCE,
          (SELECT COUNT(*) FROM SHOPIFY_PHOTOS ph WHERE ph.STOCKID = s.STOCKID) AS PHOTO_COUNT,
          l.SHOPIFY_PRODUCT_ID, l.SHOPIFY_VARIANT_ID, l.SHOPIFY_INVENTORY_ITEM_ID, l.LAST_PUSHED_AT
   FROM VESTOCK s
@@ -5829,6 +5830,7 @@ app.get('/api/stock/shopify/items', async (req, res) => {
         online_complete: Number(r.online_complete) === 1,
         content_ready: Number(r.content_ready) === 1,
         content_review: Number(r.content_review) === 1,
+        image_source: String(r.image_source || '').toLowerCase(),   // edited | original | ''
         photo_count: Number(r.photo_count) || 0,
         sh_completed: Number(r.sh_completed) === 1,
         linked: !!r.shopify_variant_id,
@@ -5854,6 +5856,20 @@ app.get('/api/stock/shopify/items', async (req, res) => {
         total: web.total, fetched_at: web.fetchedAt ? new Date(web.fetchedAt).toISOString() : null
       }
     });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ---- Tiny product pictures for the Shopify list (same as automation batches; cached server-side) ----
+app.get('/api/stock/shopify/thumbs', async (req, res) => {
+  const raw = String(req.query.ids || '').trim();
+  const ids = [...new Set(raw.split(/[,\s]+/).map(Number).filter(Number.isFinite))];
+  if (!ids.length) return res.status(400).json({ error: 'ids is required (comma-separated stock ids)' });
+  if (ids.length > 120) return res.status(400).json({ error: 'At most 120 ids per request' });
+  try {
+    const thumbs = await shAutoThumbs(ids);
+    const out = {};
+    ids.forEach(id => { if (thumbs.has(id)) out[id] = thumbs.get(id); });
+    res.json({ thumbs: out });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
@@ -6421,7 +6437,7 @@ async function shNormalizePack(buffer, canvasPx) {
 }
 
 // ---- Picture clean-up with an automatic check --------------------------------------------------------
-// 1) Nano Banana Pro tidies the REAL front photo: no price, no expiry date, no website watermark, no shadow, every word perfect.
+// 1) Nano Banana Pro tidies the REAL front photo: no price, no MFD / expiry date, no website watermark, no shadow, every word perfect.
 // 2) The tidied picture is re-placed at the standard size (shNormalizePack).
 // 3) A second, cheap text-model call READS the result and lists anything still wrong.
 // 4) If something is wrong the picture is edited ONE more time with exact instructions. Whatever is best after that is the FINAL
@@ -6459,7 +6475,7 @@ PACKAGING QUALITY
 The product must look physically clean, complete and professionally presented, like a new, unopened retail product photographed in a studio. Pay particular attention to: all four corners of the packaging; straight, clean packaging edges; no crushed or folded corners; no unnatural bends or deformations; nothing stretched or distorted; no missing sections of the product; no damaged-looking edges; natural, realistic product proportions.
 
 TEXT AND MINOR DETAILS
-Exact reproduction of small printed text is NOT required. Small wording, ingredients, nutritional information, batch numbers, dates and other minor printed details may be slightly modified or regenerated if necessary. However: keep the main manufacturer brand name accurate; keep the main manufacturer logo accurate; keep the overall packaging design recognisable; avoid unnecessary changes to prominent product titles; never replace the product with a completely different-looking package.
+Exact reproduction of small printed text is NOT required. Small wording, ingredients, nutritional information, batch numbers and other minor printed details may be slightly modified or regenerated if necessary. Manufacturing dates and expiry dates are the exception: they MUST be removed completely (see the task). Do not keep them, do not redraw them, and do not invent a replacement date. However: keep the main manufacturer brand name accurate; keep the main manufacturer logo accurate; keep the overall packaging design recognisable; avoid unnecessary changes to prominent product titles; never replace the product with a completely different-looking package.
 
 VISUAL QUALITY
 The finished product must look clean, sharp, straight, undamaged, well lit, properly aligned and professionally photographed, suitable for a commercial food wholesale website.`;
@@ -6471,7 +6487,10 @@ function shEditPromptWebsite(p) {
 YOUR TASK
 Edit the attached product photo of "${p.title}" (a packaged food product).
 REMOVE: the semi-transparent watermark / ghost logo / shop or website logo laid over the picture (usually in the MIDDLE over the flat colour areas, but it can sit in a corner or along an edge; it is NOT part of the pack and NOT the manufacturer's logo). Erase it completely and rebuild the artwork underneath so the area looks like clean, untouched printing.
-Also remove, if present: any price label or sticker, and any shadow or reflection.
+Also remove, if present: any price label or sticker; any shadow or reflection; and every manufacturing date and expiry date (see DATE REMOVAL below). Erase the date wording and the date itself, then rebuild the printing underneath so that spot looks like clean, untouched packaging. Do not leave a blank patch and do not write a new date.
+DATE REMOVAL — remove all of these wherever they appear (printed, stamped, inkjet or on a sticker), including the label words and the numbers next to them:
+- Manufacturing date: MFD, MFG, Mfg, Mfg Date, PKD, Packed on, Pack date, Manufactured on, Date of manufacture, DOM.
+- Expiry date: EXP, Expiry, Exp Date, Best Before, Best Before End, BBE, Use By, Use-by, BB.
 Do not change anything else about the pack.
 
 ${SH_PIC_OUTPUT_SPEC}`;
@@ -6485,7 +6504,7 @@ Edit the attached product photo of "${p.title}" (a packaged food product) into a
 REMOVE and rebuild the area underneath so it looks like clean, untouched printing:
 1. Any price label, price sticker, "£" amount or shop offer / promotion label.
 2. Any semi-transparent watermark, ghost logo or shop / website logo laid over the picture (often in the middle; it is NOT the manufacturer's logo).
-3. Any date or batch-code sticker stuck on the pack, if it can be removed cleanly.
+3. Every manufacturing date and every expiry date, wherever it is (printed, stamped, inkjet or on a sticker). Remove the label words and the date numbers, then rebuild that spot as clean untouched packaging. Do not leave a blank patch and do not write a new date. This includes: MFD, MFG, Mfg, Mfg Date, PKD, Packed on, Pack date, Manufactured on, Date of manufacture, DOM; and EXP, Expiry, Exp Date, Best Before, Best Before End, BBE, Use By, Use-by, BB. Also remove any date or batch-code sticker stuck on the pack.
 4. Hands, fingers, other objects, the background, every shadow and every reflection.
 
 ${SH_PIC_OUTPUT_SPEC}`;
@@ -6499,7 +6518,7 @@ Edit the attached product photo of "${p.title}" (a packaged food product).
 REMOVE, and rebuild the printing underneath so it looks clean and untouched:
 1. Any price label, price sticker, "£" amount or shop offer / promotion label.
 2. Any semi-transparent watermark, ghost logo or shop / website logo laid over the picture (often in the middle; it is NOT the manufacturer's logo).
-3. Any date or batch-code sticker stuck on the pack, if it can be removed cleanly.
+3. Every manufacturing date and every expiry date, wherever it is (printed, stamped, inkjet or on a sticker). Remove the label words and the date numbers, then rebuild that spot as clean untouched packaging. Do not leave a blank patch and do not write a new date. This includes: MFD, MFG, Mfg, Mfg Date, PKD, Packed on, Pack date, Manufactured on, Date of manufacture, DOM; and EXP, Expiry, Exp Date, Best Before, Best Before End, BBE, Use By, Use-by, BB. Also remove any date or batch-code sticker stuck on the pack.
 Change nothing else: keep the same framing and the whole pack exactly as it is. Do not add anything.`;
 }
 function shEditPromptCamera2(p) {
@@ -6529,7 +6548,7 @@ function shEditPromptLite(p, fixes) {
   const extra = (fixes && fixes.length) ? '\nAlso fix these problems found in an earlier attempt:\n' + fixes.map((f, i) => (i + 1) + '. ' + f).join('\n') : '';
   return `Edit this product photo of "${p.title}" into a clean e-commerce image of the same pack, front view only.
 - Keep the pack exactly as it is: same artwork, colours, shape, brand logo and ALL the text and lines printed on it. Do not remove or shorten any text, barcode or artwork that you can draw correctly; change only what is listed here.
-- Remove: any price label or sticker; any date or batch code; any shadow or reflection; hands, objects and the background.
+- Remove: any price label or sticker; every manufacturing date (MFD, MFG, PKD, packed on, manufactured on) and every expiry date (EXP, best before, use by), including the words and the numbers, printed or on a sticker; any other date or batch-code sticker; any shadow or reflection; hands, objects and the background. Rebuild each removed spot as clean packaging. Do not write a new date.
 - If a word would come out garbled or unreadable, delete that word, and the whole line it belongs to; never invent words.
 - ALSO REMOVE EVERY WATERMARK: a faint, ghost-like, semi-transparent logo, icon or symbol drawn over the picture (for example a palm-tree, lamp or hands icon, or a shop / website mark). It is often in the MIDDLE of the pack over the flat colour areas, but may be in a corner or along an edge. It is not part of the pack: erase it completely and rebuild the colours and artwork underneath so the area looks clean and solid. Keep only the manufacturer's own brand logo that is part of the pack design.
 - Show the whole pack upright and facing the camera, centred in a square frame on a pure white background (#FFFFFF), longest side about 85% of the frame, with no shadow at all.${extra}
@@ -6628,7 +6647,8 @@ async function shCheckPicture(original, edited, title) {
 IMAGE 1 is the ORIGINAL photo (reference). IMAGE 2 is the EDITED picture that will be published.${tiles.length ? ' After them come ' + tiles.length + ' ZOOMED CROPS of IMAGE 2 (labelled) so you can see the corners, edges and any faint overlay.' : ''}
 
 The goal is a beautiful, clean, professional product image with the CORRECT MANUFACTURER'S BRAND IDENTITY. It is NOT a pixel-perfect copy of every printed character.
-Small printed text (small wording, ingredients, nutrition tables, dates, batch codes, barcodes) may differ from the original: IGNORE it completely. Never report garbled, blurry, misspelt or changed small text. Never reject an otherwise excellent picture because small printed text differs.
+Small printed text (small wording, ingredients, nutrition tables, batch codes, barcodes) may differ from the original: IGNORE it completely. Never report garbled, blurry, misspelt or changed small text. Never reject an otherwise excellent picture because small printed text differs.
+Manufacturing dates and expiry dates are NOT ignored. If a manufacturing date (MFD, MFG, PKD, packed on, manufactured on, DOM) or an expiry date (EXP, best before, use by, BBE) is still readable on IMAGE 2 — printed, stamped, inkjet or on a sticker — report it.
 
 Judge IMAGE 2 against these priorities. Answer true ONLY for a clear, significant, easily visible defect. If you are in doubt, answer false.
 1. brand_logo_not_recognisable: the manufacturer's MAIN logo or brand name is missing, replaced, distorted, misspelt or no longer clearly recognisable compared with IMAGE 1.
@@ -6641,6 +6661,7 @@ Judge IMAGE 2 against these priorities. Answer true ONLY for a clear, significan
 8. shadow_or_reflection_visible: a distracting shadow or reflection remains.
 9. not_centred_or_not_front_facing: the pack is clearly off-centre, tilted or not facing the camera.
 10. unprofessional_overall: hands, fingers, other objects or more than one pack are visible, or the picture otherwise looks unprofessional.
+11. mfd_or_expiry_date_visible: a manufacturing date or an expiry date is still readable (the words, the date, or both), printed on the pack or on a sticker. Examples: MFD, MFG, PKD, packed on, manufactured on, DOM, EXP, best before, use by, BBE.
 
 Reply with ONE JSON object only, no markdown fences, exactly these keys:
 {"brand_logo_not_recognisable": false, "brand_details": "",
@@ -6654,6 +6675,7 @@ Reply with ONE JSON object only, no markdown fences, exactly these keys:
  "shadow_or_reflection_visible": false, "shadow_details": "",
  "not_centred_or_not_front_facing": false,
  "unprofessional_overall": false, "unprofessional_details": "",
+ "mfd_or_expiry_date_visible": false, "date_details": "",
  "summary": "one short sentence"}`;
   const inline = im => ({ inlineData: { mimeType: im.mime || 'image/jpeg', data: Buffer.from(im.buffer).toString('base64') } });
   const parts = [{ text: prompt }, { text: 'IMAGE 1 (ORIGINAL):' }, inline(original), { text: 'IMAGE 2 (EDITED, to be checked):' }, inline(edited)];
@@ -6677,6 +6699,7 @@ Reply with ONE JSON object only, no markdown fences, exactly these keys:
   if (yes(j.shadow_or_reflection_visible)) { issues.push('a shadow / reflection is visible' + d(j.shadow_details)); fixes.push('Remove every shadow and reflection: the pack is a flat-on cut-out on pure white.'); }
   if (yes(j.not_centred_or_not_front_facing)) { issues.push('the pack is not centred / front-facing'); fixes.push('Centre the pack and make it face the camera straight on, upright, with no tilt or perspective.'); }
   if (yes(j.unprofessional_overall)) { issues.push('the picture does not look professional' + d(j.unprofessional_details)); fixes.push('Remove hands, fingers and other objects, show exactly ONE pack, and make the picture look like a clean professional studio product photo' + d(j.unprofessional_details) + '.'); }
+  if (yes(j.mfd_or_expiry_date_visible)) { issues.push('a manufacturing or expiry date is still visible' + d(j.date_details)); fixes.push('Remove every manufacturing date (MFD, MFG, PKD, packed on, manufactured on) and every expiry date (EXP, best before, use by)' + d(j.date_details) + ', including the words and the numbers, and rebuild that spot as clean untouched packaging. Do not write a new date.'); }
   return { ok: issues.length === 0, issues, fixes, textFault: false, summary: shStr(j.summary, 200) };
 }
 
