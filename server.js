@@ -14,6 +14,7 @@ const crypto = require('crypto');
 const AdmZip = require('adm-zip');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
+const rotaSecurity = require('./rota-security');
 
 
 const PORTAL_PUBLIC_BASE_URL = (process.env.WHATSAPP_PUBLIC_BASE_URL || process.env.RENDER_EXTERNAL_URL || 'https://hallan-picking-backend.onrender.com').replace(/\/$/, '');
@@ -136,31 +137,42 @@ if (!process.env.JWT_SECRET) {
   process.exit(1);
 }
 const JWT_SECRET = process.env.JWT_SECRET;
-// Staff Portal (Holiday Portal) logins are meant to stay signed in on a
-// device until someone actually taps Sign Out — same reasoning as
-// PORTAL_TOKEN_TTL below. The JWT itself is what would otherwise force a
-// re-login every 12h no matter what the browser had stored, so it's now
-// long-lived; signing out still clears the token client-side, which is the
-// real logout path.
-const TOKEN_TTL = '3650d'; // ~10 years — "until they log out"
-// Portal (picking app) logins are meant to stay signed in on a device until
-// someone actually taps Log Out — closing the tab, rebooting, or coming back
-// days later shouldn't put a sign-in screen in the way of the shop floor.
-// The token itself is what expires, so a 12h TTL was forcing a fresh email
-// code twice a day no matter what the browser had stored. Portal tokens now
-// last effectively forever; signing out still clears the token on the device,
-// which is the real logout path.
-const PORTAL_TOKEN_TTL = '3650d'; // ~10 years — "until they log out"
-// The Time Clock kiosk (clockin.html) runs on a shared Android device that
-// is never meant to be signed out of except deliberately — asking whoever
-// is clocking in that moment to re-enter a 6-digit email code every 12h
-// isn't workable on a device nobody "owns". Employee IDs listed here get a
-// far longer-lived token instead of the normal 12h one; every other
-// account (including HR/manager logins used on the same device) is
-// unaffected. Add more IDs here (comma-separated) if a second kiosk device
-// is set up later.
-const KIOSK_EMPLOYEE_IDS = new Set(['2']);
-const KIOSK_TOKEN_TTL = '3650d'; // ~10 years — effectively "until manually logged out"
+// Staff and portal sessions expire on the server. Closing the browser is
+// not the expiry. Tokens already issued for ten years fail the age check
+// below, so JWT_SECRET does not need to be rotated.
+const TOKEN_TTL = '12h';
+const PORTAL_TOKEN_TTL = '12h';
+const SESSION_MAX_AGE_SEC = 12 * 60 * 60;
+// The shop-floor clock is a device credential ({ type: 'kiosk' }), not a
+// person's staff login. It can only check a PIN and write that person's
+// punch. HR withdraws it by bumping KIOSK_TOKEN_VERSION, without rotating
+// JWT_SECRET. It must not be a personal rota_token left on the till.
+const KIOSK_TOKEN_TTL = '3650d';
+
+function tokenIsFresh(payload, maxAgeSec = SESSION_MAX_AGE_SEC) {
+  if (!payload || typeof payload.iat !== 'number') return false;
+  return (Math.floor(Date.now() / 1000) - payload.iat) <= maxAgeSec;
+}
+
+function splitModules(value) {
+  return String(value || '').split(',').map(s => s.trim()).filter(Boolean);
+}
+
+async function ensureTokenVersionColumns() {
+  const statements = [
+    `ALTER TABLE PORTAL_USERS ADD (TOKEN_VERSION NUMBER DEFAULT 0 NOT NULL)`,
+    `ALTER TABLE STAFF_AUTH ADD (TOKEN_VERSION NUMBER DEFAULT 0 NOT NULL)`,
+    `ALTER TABLE MANAGEMENT_USERS ADD (TOKEN_VERSION NUMBER DEFAULT 0 NOT NULL)`,
+    `ALTER TABLE RESTAURANT_CUSTOMERS ADD (TOKEN_VERSION NUMBER DEFAULT 0 NOT NULL)`
+  ];
+  for (const sql of statements) {
+    try {
+      await withConnection(conn => conn.execute(sql, {}, { autoCommit: true }));
+    } catch (e) {
+      if (e.errorNum !== 1430) console.error('[token-version] column migration error:', e.message);
+    }
+  }
+}
  
 /* ---------------------------------------------------------
    STEP 1: Unpack the wallet (sent as base64 env var) to disk
@@ -439,15 +451,16 @@ const PORTAL_MODULES = [
 // to the admin is the plain IPv4 form they'd expect from "what's my IP".
 //
 // req.ip alone isn't reliable here: Express's "trust proxy" setting only
-// trusts a fixed number of hops, and Render's actual proxy chain can have
-// more hops than that — in which case req.ip resolves to an internal
-// Render address (e.g. 10.x.x.x) instead of the real visitor. Reading
-// X-Forwarded-For directly and taking the leftmost entry (the original
-// client, by convention — each proxy appends its own address to the
-// right as the request passes through) sidesteps that entirely.
+// trusts a fixed number of hops, and Render's proxy chain can be longer
+// than that. X-Forwarded-For is read directly, and the rightmost entry is
+// the one the last proxy appended. The leftmost entry is client-supplied.
 function getClientIp(req) {
   const forwarded = req.headers['x-forwarded-for'];
-  const raw = forwarded ? forwarded.split(',')[0].trim() : (req.ip || '');
+  // Each proxy appends. The leftmost value is whatever the caller sent, so
+  // it can be an allowed address they do not have. The rightmost entry is
+  // the address the last proxy (Render) actually saw.
+  const parts = forwarded ? String(forwarded).split(',').map(s => s.trim()).filter(Boolean) : [];
+  const raw = parts.length ? parts[parts.length - 1] : (req.ip || '');
   return String(raw).replace(/^::ffff:/, '');
 }
 
@@ -524,17 +537,45 @@ function isPortalSelfServiceRoute(req) {
   return req.path.startsWith('/api/portal/') && req.path !== '/api/portal/login';
 }
 
-function portalAuthMiddleware(req, res, next) {
+async function portalAuthMiddleware(req, res, next) {
   const header = req.headers.authorization || '';
   const token = header.startsWith('Bearer ') ? header.slice(7) : null;
   if (!token) return res.status(401).json({ error: 'Not signed in', portalAuthRequired: true });
+  let payload;
   try {
-    const payload = jwt.verify(token, JWT_SECRET);
+    payload = jwt.verify(token, JWT_SECRET);
     if (payload.type !== 'portal') throw new Error('wrong token type');
-    req.portalUser = payload;
-    next();
   } catch (e) {
     return res.status(401).json({ error: 'Session expired — please sign in again', portalAuthRequired: true });
+  }
+  if (!tokenIsFresh(payload)) {
+    return res.status(401).json({ error: 'Session expired — please sign in again', portalAuthRequired: true });
+  }
+  try {
+    const userResult = await withConnection(conn => conn.execute(
+      `SELECT USER_ID, NAME, ROLE, MODULES, ACTIVE, NVL(TOKEN_VERSION, 0) AS TOKEN_VERSION
+         FROM PORTAL_USERS WHERE USER_ID = :userId`,
+      { userId: payload.userId }
+    ));
+    const user = lower(userResult.rows)[0];
+    if (!user || Number(user.active) !== 1) {
+      return res.status(401).json({ error: 'Session expired — please sign in again', portalAuthRequired: true });
+    }
+    if (Number(user.token_version) !== Number(payload.tv || 0)) {
+      return res.status(401).json({ error: 'Session expired — please sign in again', portalAuthRequired: true });
+    }
+    req.portalUser = {
+      type: 'portal',
+      userId: user.user_id,
+      name: user.name,
+      role: user.role,
+      modules: splitModules(user.modules),
+      tv: Number(user.token_version)
+    };
+    next();
+  } catch (e) {
+    console.error('portalAuthMiddleware error', e);
+    return res.status(500).json({ error: 'Could not check this session' });
   }
 }
 
@@ -617,6 +658,46 @@ app.use((req, res, next) => {
 app.use((req, res, next) => {
   if (!req.path.startsWith('/api/') || isPortalFullyExempt(req) || isPortalSelfServiceRoute(req)) return next();
   return portalModuleGate(req, res, next);
+});
+
+// A shared wholesale or Manage-Customers password is not a session. Verify
+// mints a 15-minute grant for that portal user, and every price or customer
+// record request has to present it again.
+const SENSITIVE_GRANT_TTL = '15m';
+const SHARED_PASSWORD_MIN_LENGTH = 8;
+
+function signSensitiveGrant(kind, userId) {
+  return jwt.sign({ type: kind, userId }, JWT_SECRET, { expiresIn: SENSITIVE_GRANT_TTL });
+}
+
+function sensitiveGrantKind(req) {
+  const p = req.path;
+  if (p.startsWith('/api/wholesale/auth/')) return null;
+  if (p === '/api/wholesale/pricing' || p.startsWith('/api/wholesale/price-lock') || p.startsWith('/api/wholesale/price-changes')) {
+    return 'wholesale-grant';
+  }
+  if (p.startsWith('/api/restaurant/admin/auth/')) return null;
+  if (p.startsWith('/api/restaurant/admin/customers')) return 'restaurant-admin-grant';
+  return null;
+}
+
+function requireSensitiveGrant(req, res, next) {
+  const kind = sensitiveGrantKind(req);
+  if (!kind) return next();
+  const headerName = kind === 'wholesale-grant' ? 'x-wholesale-grant' : 'x-restaurant-admin-grant';
+  try {
+    const payload = jwt.verify(String(req.headers[headerName] || ''), JWT_SECRET);
+    if (payload.type !== kind) throw new Error('wrong grant');
+    if (!req.portalUser || String(payload.userId) !== String(req.portalUser.userId)) throw new Error('wrong user');
+    next();
+  } catch (e) {
+    return res.status(403).json({ error: 'Enter the password again.', grantRequired: true });
+  }
+}
+
+app.use((req, res, next) => {
+  if (!req.path.startsWith('/api/') || isPortalFullyExempt(req)) return next();
+  return requireSensitiveGrant(req, res, next);
 });
 
 // ---- Login, step 1: { name, passcode } -> emails a 6-digit code.
@@ -733,16 +814,17 @@ app.post('/api/portal/login/verify', async (req, res) => {
     }
 
     const userResult = await withConnection(conn => conn.execute(
-      `SELECT USER_ID, NAME, ROLE, MODULES FROM PORTAL_USERS WHERE USER_ID = :userId AND ACTIVE = 1`, { userId }
+      `SELECT USER_ID, NAME, ROLE, MODULES, NVL(TOKEN_VERSION, 0) AS TOKEN_VERSION
+         FROM PORTAL_USERS WHERE USER_ID = :userId AND ACTIVE = 1`, { userId }
     ));
     const matched = lower(userResult.rows)[0];
     if (!matched) return res.status(401).json({ error: 'Account no longer active' });
 
     await withConnection(conn => conn.execute(`DELETE FROM PORTAL_LOGIN_OTP WHERE OTP_ID = :id`, { id: otp.otp_id }, { autoCommit: true }));
 
-    const modules = (matched.modules || '').split(',').map(s => s.trim()).filter(Boolean);
+    const modules = splitModules(matched.modules);
     const token = jwt.sign(
-      { type: 'portal', userId: matched.user_id, name: matched.name, role: matched.role, modules },
+      { type: 'portal', userId: matched.user_id, name: matched.name, role: matched.role, modules, tv: Number(matched.token_version) },
       JWT_SECRET,
       { expiresIn: PORTAL_TOKEN_TTL }
     );
@@ -854,6 +936,9 @@ app.patch('/api/portal/users/:id', requirePortalAdmin, async (req, res) => {
     if (String(passcode).trim().length < 4) return res.status(400).json({ error: 'Passcode should be at least 4 characters' });
     binds.hash = await bcrypt.hash(String(passcode).trim(), 10);
     sets.push('PASSCODE_HASH = :hash');
+  }
+  if ((passcode && String(passcode).trim()) || active === false) {
+    sets.push('TOKEN_VERSION = NVL(TOKEN_VERSION, 0) + 1');
   }
   if (sets.length === 0) return res.status(400).json({ error: 'Nothing to update' });
   try {
@@ -2809,7 +2894,9 @@ app.post('/api/wholesale/auth/verify', async (req, res) => {
   const { password } = req.body || {};
   try {
     const stored = await withConnection(conn => getStoredWholesalePassword(conn));
-    res.json({ ok: verifyPasswordAgainstStored(password, stored) });
+    const ok = verifyPasswordAgainstStored(password, stored);
+    if (!ok) return res.json({ ok: false });
+    res.json({ ok: true, grant: signSensitiveGrant('wholesale-grant', req.portalUser.userId) });
   } catch (e) {
     console.error(e);
     res.status(500).json({ error: e.message });
@@ -2817,8 +2904,8 @@ app.post('/api/wholesale/auth/verify', async (req, res) => {
 });
 app.post('/api/wholesale/auth/change', async (req, res) => {
   const { old_password, new_password } = req.body || {};
-  if (!new_password || !new_password.trim()) {
-    return res.status(400).json({ error: 'new_password is required' });
+  if (!new_password || String(new_password).trim().length < SHARED_PASSWORD_MIN_LENGTH) {
+    return res.status(400).json({ error: 'New password must be at least 8 characters' });
   }
   try {
     await withConnection(async conn => {
@@ -3117,7 +3204,9 @@ app.post('/api/restaurant/admin/auth/verify', async (req, res) => {
   const { password } = req.body || {};
   try {
     const stored = await withConnection(conn => getStoredSetting(conn, 'RESTAURANT_ADMIN_PASSWORD'));
-    res.json({ ok: verifyPasswordAgainstStored(password, stored, DEFAULT_RESTAURANT_ADMIN_PASSWORD) });
+    const ok = verifyPasswordAgainstStored(password, stored, DEFAULT_RESTAURANT_ADMIN_PASSWORD);
+    if (!ok) return res.json({ ok: false });
+    res.json({ ok: true, grant: signSensitiveGrant('restaurant-admin-grant', req.portalUser.userId) });
   } catch (e) {
     console.error(e);
     res.status(500).json({ error: e.message });
@@ -3125,8 +3214,8 @@ app.post('/api/restaurant/admin/auth/verify', async (req, res) => {
 });
 app.post('/api/restaurant/admin/auth/change', async (req, res) => {
   const { old_password, new_password } = req.body || {};
-  if (!new_password || !new_password.trim()) {
-    return res.status(400).json({ error: 'new_password is required' });
+  if (!new_password || String(new_password).trim().length < SHARED_PASSWORD_MIN_LENGTH) {
+    return res.status(400).json({ error: 'New password must be at least 8 characters' });
   }
   try {
     await withConnection(async conn => {
@@ -9779,15 +9868,49 @@ function deriveRoleFromDepartment(department) {
 // typed (name, department) against what HR has on file.
 const normalizeText = s => String(s || '').trim().toLowerCase().replace(/\s+/g, ' ');
 
-function staffAuthMiddleware(req, res, next) {
+async function staffAuthMiddleware(req, res, next) {
   const header = req.headers.authorization || '';
   const token = header.startsWith('Bearer ') ? header.slice(7) : null;
   if (!token) return res.status(401).json({ ok: false, error: 'Not signed in' });
+  let payload;
   try {
-    req.staffUser = jwt.verify(token, JWT_SECRET);
-    next();
+    payload = jwt.verify(token, JWT_SECRET);
+    if (payload.type !== 'staff') throw new Error('wrong token type');
   } catch (e) {
     return res.status(401).json({ ok: false, error: 'Session expired, please sign in again' });
+  }
+  if (!tokenIsFresh(payload)) {
+    return res.status(401).json({ ok: false, error: 'Session expired, please sign in again' });
+  }
+  try {
+    const row = await withConnection(async (conn) => {
+      const rs = await conn.execute(
+        `SELECT e.employee_id, e.full_name, e.department, e.active,
+                NVL(a.token_version, 0) AS token_version
+           FROM staff_employees e
+           JOIN staff_auth a ON a.employee_id = e.employee_id
+          WHERE e.employee_id = :id`,
+        { id: payload.employeeId }
+      );
+      return lower(rs.rows)[0] || null;
+    });
+    if (!row || Number(row.active) !== 1) {
+      return res.status(401).json({ ok: false, error: 'Session expired, please sign in again' });
+    }
+    if (Number(row.token_version) !== Number(payload.tv || 0)) {
+      return res.status(401).json({ ok: false, error: 'Session expired, please sign in again' });
+    }
+    req.staffUser = {
+      type: 'staff',
+      employeeId: row.employee_id,
+      role: deriveRoleFromDepartment(row.department),
+      name: row.full_name,
+      tv: Number(row.token_version)
+    };
+    next();
+  } catch (e) {
+    console.error('staffAuthMiddleware error', e);
+    return res.status(500).json({ ok: false, error: 'Could not check this session' });
   }
 }
 
@@ -9914,13 +10037,12 @@ async function beginStaffOtp(conn, emp, pendingPasswordHash) {
 
 // Shared by login/signup/forgot-password/verify — the token + emp payload
 // shape the front end has always expected.
-function issueStaffToken(emp) {
+function issueStaffToken(emp, tokenVersion) {
   const role = deriveRoleFromDepartment(emp.department);
-  const isKiosk = KIOSK_EMPLOYEE_IDS.has(String(emp.employee_id));
   const token = jwt.sign(
-    { employeeId: emp.employee_id, role, name: emp.full_name },
+    { type: 'staff', employeeId: emp.employee_id, role, name: emp.full_name, tv: Number(tokenVersion) || 0 },
     JWT_SECRET,
-    { expiresIn: isKiosk ? KIOSK_TOKEN_TTL : TOKEN_TTL }
+    { expiresIn: TOKEN_TTL }
   );
   return {
     ok: true,
@@ -10062,7 +10184,8 @@ app.post('/api/staff/login/verify', async (req, res) => {
           );
         } else {
           await conn.execute(
-            `UPDATE staff_auth SET password_hash = :hash, legacy_salt = NULL, legacy_hash = NULL, updated_at = SYSTIMESTAMP
+            `UPDATE staff_auth SET password_hash = :hash, legacy_salt = NULL, legacy_hash = NULL,
+                    token_version = NVL(token_version, 0) + 1, updated_at = SYSTIMESTAMP
              WHERE employee_id = :id`,
             { hash: otp.pending_password_hash, id: employeeId },
             { autoCommit: true }
@@ -10072,7 +10195,12 @@ app.post('/api/staff/login/verify', async (req, res) => {
 
       await conn.execute(`DELETE FROM STAFF_LOGIN_OTP WHERE OTP_ID = :id`, { id: otp.otp_id }, { autoCommit: true });
 
-      return issueStaffToken(emp);
+      const tvRs = await conn.execute(
+        `SELECT NVL(token_version, 0) AS token_version FROM staff_auth WHERE employee_id = :id`,
+        { id: employeeId }
+      );
+      const tv = tvRs.rows.length ? Number(lower(tvRs.rows)[0].token_version) : 0;
+      return issueStaffToken(emp, tv);
     });
 
     if (!result.ok) return res.status(401).json(result);
@@ -10100,7 +10228,15 @@ app.post('/api/staff/login/resend-code', async (req, res) => {
       );
       if (empRs.rows.length === 0) return { ok: false, error: 'Employee not found' };
       const emp = lower(empRs.rows)[0];
-      return beginStaffOtp(conn, emp);
+      // A resend replaces the OTP row. Copy any unconfirmed password
+      // (signup or forgot-password) onto the new row so the reset is not
+      // dropped before the code is accepted.
+      const pendingRs = await conn.execute(
+        `SELECT PENDING_PASSWORD_HASH FROM STAFF_LOGIN_OTP WHERE EMPLOYEE_ID = :id ORDER BY OTP_ID DESC FETCH FIRST 1 ROW ONLY`,
+        { id: employeeId }
+      );
+      const pendingHash = pendingRs.rows.length ? lower(pendingRs.rows)[0].pending_password_hash : null;
+      return beginStaffOtp(conn, emp, pendingHash);
     });
     if (!result.ok) return res.status(400).json(result);
     res.json(result);
@@ -10111,12 +10247,13 @@ app.post('/api/staff/login/resend-code', async (req, res) => {
 });
 
 // ---- Sign up: { employeeId, department, password } ----
-// This only ever creates the staff_auth row (the password) for an employee
-// HR has ALREADY added to staff_employees. There's no password yet at this
-// point to prove who someone is, so we require the typed department to
-// match what HR has on file for that Employee ID before a password can be
-// set. Role is derived from the real department on file, never from
-// anything the client sends.
+// This only ever sets a password for an employee HR has ALREADY added to
+// staff_employees. The password is held as PENDING_PASSWORD_HASH until the
+// emailed code is accepted; staff_auth is inserted in the verify route.
+// There's no password yet at this point to prove who someone is, so we
+// require the typed department to match what HR has on file for that
+// Employee ID. Role is derived from the real department on file, never
+// from anything the client sends.
 // If staff_auth already has a row for that ID — including one created by
 // /api/staff/seed-default-passwords, whose default password is just the
 // employee's own ID — signup is refused rather than silently overwritten.
@@ -10155,17 +10292,12 @@ app.post('/api/staff/signup', async (req, res) => {
         return { ok: false, error: 'An account already exists for this Employee ID. Log in instead, or ask HR to reset your password.' };
       }
 
+      // The password is NOT written yet. It travels as PENDING_PASSWORD_HASH
+      // and staff_auth is inserted only after the emailed code is accepted
+      // at /api/staff/login/verify. Knowing the employee ID and department
+      // is not enough to create a password.
       const hash = await bcrypt.hash(password, 10);
-      await conn.execute(
-        `INSERT INTO staff_auth (employee_id, password_hash) VALUES (:id, :hash)`,
-        { id: employeeId, hash },
-        { autoCommit: true }
-      );
-
-      // Account created — same 2FA step as a normal login rather than an
-      // immediate token, so a brand-new account is protected by the email
-      // code from the very first sign-in.
-      return beginStaffOtp(conn, emp);
+      return beginStaffOtp(conn, emp, hash);
     });
 
     if (!result.ok) return res.status(400).json(result);
@@ -10259,7 +10391,8 @@ app.post('/api/staff/change-password', staffAuthMiddleware, async (req, res) => 
 
       const newHash = await bcrypt.hash(new_password, 10);
       await conn.execute(
-        `UPDATE staff_auth SET password_hash = :h, legacy_salt = NULL, legacy_hash = NULL, updated_at = SYSTIMESTAMP
+        `UPDATE staff_auth SET password_hash = :h, legacy_salt = NULL, legacy_hash = NULL,
+                token_version = NVL(token_version, 0) + 1, updated_at = SYSTIMESTAMP
          WHERE employee_id = :id`,
         { h: newHash, id: req.staffUser.employeeId },
         { autoCommit: true }
@@ -10300,16 +10433,41 @@ app.post('/api/staff/change-password', staffAuthMiddleware, async (req, res) => 
 // right now; splitting it into proper relational tables (EMPLOYEES,
 // SHIFTS, TIME_OFF, ACCESS_GRANTS) would be the sturdier long-term
 // shape if this keeps growing.
+async function readRotaRow(conn) {
+  const rs = await conn.execute(`SELECT DATA, UPDATED_AT FROM ROTA_STATE WHERE ID = 1`);
+  if (rs.rows.length === 0) return { data: null, updatedAt: null, exists: false };
+  const row = lower(rs.rows)[0];
+  const dataText = typeof row.data === 'string' ? row.data : await row.data.getData();
+  return { data: JSON.parse(dataText), updatedAt: row.updated_at, exists: true };
+}
+
+async function writeRotaRow(conn, data, updatedBy, exists) {
+  const dataText = JSON.stringify(data);
+  const binds = { data: { val: dataText, type: oracledb.CLOB }, updatedBy };
+  if (!exists) {
+    await conn.execute(
+      `INSERT INTO ROTA_STATE (ID, DATA, UPDATED_AT, UPDATED_BY) VALUES (1, :data, SYSTIMESTAMP, :updatedBy)`,
+      binds,
+      { autoCommit: true }
+    );
+  } else {
+    await conn.execute(
+      `UPDATE ROTA_STATE SET DATA = :data, UPDATED_AT = SYSTIMESTAMP, UPDATED_BY = :updatedBy WHERE ID = 1`,
+      binds,
+      { autoCommit: true }
+    );
+  }
+  const after = await conn.execute(`SELECT UPDATED_AT FROM ROTA_STATE WHERE ID = 1`);
+  return lower(after.rows)[0].updated_at;
+}
+
 app.get('/api/staff/rota-state', staffAuthMiddleware, async (req, res) => {
   try {
-    const result = await withConnection(async (conn) => {
-      const rs = await conn.execute(`SELECT DATA, UPDATED_AT FROM ROTA_STATE WHERE ID = 1`);
-      if (rs.rows.length === 0) return { data: null, updatedAt: null };
-      const row = lower(rs.rows)[0];
-      const dataText = typeof row.data === 'string' ? row.data : await row.data.getData();
-      return { data: JSON.parse(dataText), updatedAt: row.updated_at };
-    });
-    res.json({ ok: true, data: result.data, updatedAt: result.updatedAt });
+    const result = await withConnection(readRotaRow);
+    const data = result.data
+      ? rotaSecurity.scopeRotaForRead(result.data, req.staffUser.role, req.staffUser.employeeId)
+      : null;
+    res.json({ ok: true, data, updatedAt: result.updatedAt });
   } catch (err) {
     console.error('rota-state get error', err);
     res.status(500).json({ ok: false, error: 'Could not load the rota' });
@@ -10318,12 +10476,11 @@ app.get('/api/staff/rota-state', staffAuthMiddleware, async (req, res) => {
 
 app.put('/api/staff/rota-state', staffAuthMiddleware, async (req, res) => {
   const { data, expectedUpdatedAt } = req.body || {};
-  if (!data) return res.status(400).json({ ok: false, error: 'data is required' });
+  if (!data || typeof data !== 'object') return res.status(400).json({ ok: false, error: 'data is required' });
   try {
     const result = await withConnection(async (conn) => {
-      const rs = await conn.execute(`SELECT UPDATED_AT FROM ROTA_STATE WHERE ID = 1`);
-      const current = rs.rows.length ? lower(rs.rows)[0].updated_at : null;
-      const currentTime = current ? new Date(current).getTime() : null;
+      const current = await readRotaRow(conn);
+      const currentTime = current.updatedAt ? new Date(current.updatedAt).getTime() : null;
       const expectedTime = expectedUpdatedAt ? new Date(expectedUpdatedAt).getTime() : null;
 
       if (currentTime !== expectedTime) {
@@ -10332,27 +10489,17 @@ app.put('/api/staff/rota-state', staffAuthMiddleware, async (req, res) => {
         return { conflict: true };
       }
 
-      const dataText = JSON.stringify(data);
-      if (rs.rows.length === 0) {
-        await conn.execute(
-          `INSERT INTO ROTA_STATE (ID, DATA, UPDATED_AT, UPDATED_BY) VALUES (1, :data, SYSTIMESTAMP, :updatedBy)`,
-          { data: { val: dataText, type: oracledb.CLOB }, updatedBy: req.staffUser.employeeId },
-          { autoCommit: true }
-        );
-      } else {
-        await conn.execute(
-          `UPDATE ROTA_STATE SET DATA = :data, UPDATED_AT = SYSTIMESTAMP, UPDATED_BY = :updatedBy WHERE ID = 1`,
-          { data: { val: dataText, type: oracledb.CLOB }, updatedBy: req.staffUser.employeeId },
-          { autoCommit: true }
-        );
-      }
-      const after = await conn.execute(`SELECT UPDATED_AT FROM ROTA_STATE WHERE ID = 1`);
-      return { conflict: false, updatedAt: lower(after.rows)[0].updated_at };
+      const merged = rotaSecurity.mergeRotaWrite(current.data || {}, data, req.staffUser.role, req.staffUser.employeeId);
+      if (!merged.ok) return { forbidden: merged.error };
+
+      const updatedAt = await writeRotaRow(conn, merged.data, req.staffUser.employeeId, current.exists);
+      return { conflict: false, updatedAt };
     });
 
     if (result.conflict) {
       return res.status(409).json({ ok: false, error: 'Someone else saved changes to the rota since you last loaded it. Reload to get the latest version, then re-apply your change.' });
     }
+    if (result.forbidden) return res.status(403).json({ ok: false, error: result.forbidden });
     res.json({ ok: true, updatedAt: result.updatedAt });
   } catch (err) {
     console.error('rota-state put error', err);
@@ -10387,10 +10534,12 @@ app.put('/api/staff/rota-state', staffAuthMiddleware, async (req, res) => {
 //   );
 //
 // Returns the same { days: { employeeId: { dateStr: {...} } } } shape the
-// front end already used for its localStorage copy, so schedule.html only
-// needed its load/save plumbing changed, not every call site.
+// front end already used. The clock does not call this route; it uses the
+// kiosk verify/punch routes, which cannot read the rest of the timesheet.
 app.get('/api/staff/timesheet-state', staffAuthMiddleware, async (req, res) => {
   try {
+    const rota = await withConnection(readRotaRow);
+    const allowed = rotaSecurity.employeeIdsInScope(rota.data || {}, req.staffUser.role, req.staffUser.employeeId);
     const days = await withConnection(async (conn) => {
       const rs = await conn.execute(
         `SELECT EMPLOYEE_ID, ENTRY_DATE, CLOCK_IN, BREAK_START, BREAK_END, CLOCK_OUT, REMARKS
@@ -10409,7 +10558,7 @@ app.get('/api/staff/timesheet-state', staffAuthMiddleware, async (req, res) => {
       });
       return out;
     });
-    res.json({ ok: true, days });
+    res.json({ ok: true, days: rotaSecurity.filterTimesheetDays(days, allowed) });
   } catch (err) {
     console.error('timesheet-state get error', err);
     res.status(500).json({ ok: false, error: 'Could not load the timesheet' });
@@ -10417,8 +10566,10 @@ app.get('/api/staff/timesheet-state', staffAuthMiddleware, async (req, res) => {
 });
 
 // ---- Upsert one employee's one day: { employeeId, date, in, breakStart, breakEnd, out, comment } ----
-// Used both by the Timesheet tab's per-row Save button and by the Time
-// Clock kiosk on each clock-in/break/clock-out button press.
+// Used by the Timesheet tab. The clock uses PUT /api/staff/kiosk/punch
+// instead, so a personal staff token is never left on the shared till.
+// employeeId is a rota employee id. It is accepted only when that person
+// is in a department this caller is granted.
 app.put('/api/staff/timesheet-entry', staffAuthMiddleware, async (req, res) => {
   const { employeeId, date, in: clockIn, breakStart, breakEnd, out: clockOut, comment } = req.body || {};
   if (!employeeId || !date) {
@@ -10428,6 +10579,11 @@ app.put('/api/staff/timesheet-entry', staffAuthMiddleware, async (req, res) => {
     return res.status(400).json({ ok: false, error: 'date must be YYYY-MM-DD' });
   }
   try {
+    const rota = await withConnection(readRotaRow);
+    const allowed = rotaSecurity.employeeIdsInScope(rota.data || {}, req.staffUser.role, req.staffUser.employeeId);
+    if (allowed !== null && !allowed.has(String(employeeId))) {
+      return res.status(403).json({ ok: false, error: 'Not permitted for this employee' });
+    }
     await withConnection(async (conn) => {
       await conn.execute(
         `MERGE INTO TIMESHEET_ENTRIES t
@@ -10452,6 +10608,177 @@ app.put('/api/staff/timesheet-entry', staffAuthMiddleware, async (req, res) => {
   } catch (err) {
     console.error('timesheet-entry put error', err);
     res.status(500).json({ ok: false, error: 'Could not save the timesheet entry' });
+  }
+});
+
+// ---- Shop-floor clock. A kiosk token is not a staff token: staffAuthMiddleware
+// rejects it, and these routes reject a staff token. Pairing is HR-only.
+// Revoke bumps KIOSK_TOKEN_VERSION so every till token fails closed. ----
+async function currentKioskVersion(conn) {
+  return Number(await getStoredSetting(conn, 'KIOSK_TOKEN_VERSION')) || 0;
+}
+
+async function kioskAuthMiddleware(req, res, next) {
+  const header = req.headers.authorization || '';
+  const token = header.startsWith('Bearer ') ? header.slice(7) : null;
+  if (!token) return res.status(401).json({ ok: false, error: 'This till is not paired' });
+  let payload;
+  try {
+    payload = jwt.verify(token, JWT_SECRET);
+    if (payload.type !== 'kiosk') throw new Error('wrong token type');
+  } catch (e) {
+    return res.status(401).json({ ok: false, error: 'This till is not paired' });
+  }
+  try {
+    const version = await withConnection(currentKioskVersion);
+    if (Number(payload.kioskVersion || 0) !== version) {
+      return res.status(401).json({ ok: false, error: 'This till has been unpaired. Ask HR to pair it again.' });
+    }
+    req.kiosk = payload;
+    next();
+  } catch (e) {
+    console.error('kiosk auth error', e);
+    return res.status(500).json({ ok: false, error: 'Could not check the till' });
+  }
+}
+
+app.post('/api/staff/kiosk/pair', staffAuthMiddleware, requireStaffRole('hr'), async (req, res) => {
+  try {
+    const version = await withConnection(currentKioskVersion);
+    const token = jwt.sign(
+      { type: 'kiosk', kioskVersion: version },
+      JWT_SECRET,
+      { expiresIn: KIOSK_TOKEN_TTL }
+    );
+    res.json({ ok: true, token });
+  } catch (err) {
+    console.error('kiosk pair error', err);
+    res.status(500).json({ ok: false, error: 'Could not pair this till' });
+  }
+});
+
+app.post('/api/staff/kiosk/revoke', staffAuthMiddleware, requireStaffRole('hr'), async (req, res) => {
+  try {
+    const version = await withConnection(async (conn) => {
+      const next = (await currentKioskVersion(conn)) + 1;
+      await conn.execute(
+        `MERGE INTO APP_SETTINGS s
+         USING (SELECT 'KIOSK_TOKEN_VERSION' AS k, :v AS v FROM dual) d
+         ON (s.SETTING_KEY = d.k)
+         WHEN MATCHED THEN UPDATE SET s.SETTING_VALUE = d.v
+         WHEN NOT MATCHED THEN INSERT (SETTING_KEY, SETTING_VALUE) VALUES (d.k, d.v)`,
+        { v: String(next) },
+        { autoCommit: true }
+      );
+      return next;
+    });
+    res.json({ ok: true, kioskVersion: version });
+  } catch (err) {
+    console.error('kiosk revoke error', err);
+    res.status(500).json({ ok: false, error: 'Could not unpair the tills' });
+  }
+});
+
+app.post('/api/staff/kiosk/verify', kioskAuthMiddleware, async (req, res) => {
+  const { loginId, pin } = req.body || {};
+  if (!loginId || !pin) return res.status(400).json({ ok: false, error: 'Enter both your Login ID and PIN.' });
+  try {
+    const row = await withConnection(readRotaRow);
+    const employee = rotaSecurity.findEmployeeByLogin(row.data, loginId);
+    const matched = employee ? rotaSecurity.pinMatches(employee.pin, pin) : { ok: false };
+    if (!employee || !matched.ok) {
+      return res.status(401).json({ ok: false, error: 'Login ID or PIN not recognised.' });
+    }
+    if (matched.upgrade && row.data) {
+      try {
+        await withConnection(async (conn) => {
+          const fresh = await readRotaRow(conn);
+          if (!fresh.data) return;
+          const emp = (fresh.data.employees || []).find(e => e.id === employee.id);
+          if (!emp || String(emp.pin || '').startsWith('$2')) return;
+          if (!rotaSecurity.pinMatches(emp.pin, pin).ok) return;
+          emp.pin = bcrypt.hashSync(String(pin).trim(), 10);
+          await writeRotaRow(conn, fresh.data, 'kiosk', true);
+        });
+      } catch (upgradeErr) {
+        console.error('kiosk pin upgrade failed', upgradeErr);
+      }
+    }
+    const today = rotaSecurity.londonDate();
+    const punches = await withConnection(async (conn) => {
+      const rs = await conn.execute(
+        `SELECT CLOCK_IN, BREAK_START, BREAK_END, CLOCK_OUT, REMARKS
+           FROM TIMESHEET_ENTRIES WHERE EMPLOYEE_ID = :id AND ENTRY_DATE = :d`,
+        { id: employee.id, d: today }
+      );
+      if (!rs.rows.length) return { in: null, breakStart: null, breakEnd: null, out: null, comment: '' };
+      const r = lower(rs.rows)[0];
+      return {
+        in: r.clock_in || null,
+        breakStart: r.break_start || null,
+        breakEnd: r.break_end || null,
+        out: r.clock_out || null,
+        comment: r.remarks || ''
+      };
+    });
+    const punchToken = jwt.sign(
+      { type: 'punch', employeeId: employee.id, date: today, kioskVersion: Number(req.kiosk.kioskVersion || 0) },
+      JWT_SECRET,
+      { expiresIn: '5m' }
+    );
+    res.json({
+      ok: true,
+      employee: { id: employee.id, name: employee.name, department: employee.department || '' },
+      today: punches,
+      punchToken
+    });
+  } catch (err) {
+    console.error('kiosk verify error', err);
+    res.status(500).json({ ok: false, error: 'Could not check that PIN' });
+  }
+});
+
+app.put('/api/staff/kiosk/punch', kioskAuthMiddleware, async (req, res) => {
+  const body = req.body || {};
+  let claim;
+  try {
+    claim = jwt.verify(String(body.punchToken || ''), JWT_SECRET);
+  } catch (e) {
+    return res.status(401).json({ ok: false, error: 'Verify the PIN again' });
+  }
+  if (Number(claim.kioskVersion || 0) !== Number(req.kiosk.kioskVersion || 0)) {
+    return res.status(401).json({ ok: false, error: 'Verify the PIN again' });
+  }
+  const check = rotaSecurity.assertPunchClaim(claim, body, rotaSecurity.londonDate());
+  if (!check.ok) return res.status(403).json({ ok: false, error: check.error });
+  try {
+    await withConnection(async (conn) => {
+      await conn.execute(
+        `MERGE INTO TIMESHEET_ENTRIES t
+         USING (SELECT :employeeId AS employee_id, :entryDate AS entry_date FROM dual) src
+         ON (t.EMPLOYEE_ID = src.employee_id AND t.ENTRY_DATE = src.entry_date)
+         WHEN MATCHED THEN UPDATE SET
+           CLOCK_IN = :clockIn, BREAK_START = :breakStart, BREAK_END = :breakEnd,
+           CLOCK_OUT = :clockOut, REMARKS = :remarks,
+           UPDATED_AT = SYSTIMESTAMP, UPDATED_BY = 'kiosk'
+         WHEN NOT MATCHED THEN INSERT (EMPLOYEE_ID, ENTRY_DATE, CLOCK_IN, BREAK_START, BREAK_END, CLOCK_OUT, REMARKS, UPDATED_AT, UPDATED_BY)
+           VALUES (:employeeId, :entryDate, :clockIn, :breakStart, :breakEnd, :clockOut, :remarks, SYSTIMESTAMP, 'kiosk')`,
+        {
+          employeeId: check.employeeId,
+          entryDate: check.date,
+          clockIn: body.in || null,
+          breakStart: body.breakStart || null,
+          breakEnd: body.breakEnd || null,
+          clockOut: body.out || null,
+          remarks: body.comment || null
+        },
+        { autoCommit: true }
+      );
+    });
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('kiosk punch error', err);
+    res.status(500).json({ ok: false, error: 'Could not save the punch' });
   }
 });
 
@@ -11023,18 +11350,54 @@ app.post('/api/staff/seed-default-passwords', async (req, res) => {
 
 // ---- Restaurant customer auth: passcode -> short-lived JWT (separate
 //      token "type" from staff tokens, so one can't be used as the other) ----
-function restaurantAuthMiddleware(req, res, next) {
+async function restaurantAuthMiddleware(req, res, next) {
   const header = req.headers.authorization || '';
   const token = header.startsWith('Bearer ') ? header.slice(7) : null;
   if (!token) return res.status(401).json({ error: 'Not signed in' });
+  let payload;
   try {
-    const payload = jwt.verify(token, JWT_SECRET);
+    payload = jwt.verify(token, JWT_SECRET);
     if (payload.type !== 'restaurant') throw new Error('wrong token type');
-    req.restaurantUser = payload;
-    next();
   } catch (e) {
     return res.status(401).json({ error: 'Session expired — please enter your passcode again' });
   }
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT CUSTOMER_ID, CUSTOMER_NAME, ACTIVE, NVL(TOKEN_VERSION, 0) AS TOKEN_VERSION
+         FROM RESTAURANT_CUSTOMERS WHERE CUSTOMER_ID = :id`,
+      { id: payload.customerId }
+    ));
+    const customer = lower(result.rows)[0];
+    if (!customer || Number(customer.active) !== 1) {
+      return res.status(401).json({ error: 'Session expired — please enter your passcode again' });
+    }
+    if (Number(customer.token_version) !== Number(payload.tv || 0)) {
+      return res.status(401).json({ error: 'Session expired — please enter your passcode again' });
+    }
+    req.restaurantUser = {
+      type: 'restaurant',
+      customerId: customer.customer_id,
+      customerName: customer.customer_name,
+      tv: Number(customer.token_version)
+    };
+    next();
+  } catch (e) {
+    console.error('restaurantAuthMiddleware error', e);
+    return res.status(500).json({ error: 'Could not check this session' });
+  }
+}
+
+async function customerPasscodeMatches(stored, typed) {
+  const value = String(typed || '').trim();
+  const hash = String(stored || '');
+  if (!value || !hash) return false;
+  if (hash.startsWith('$2')) {
+    try { return await bcrypt.compare(value, hash); } catch (e) { return false; }
+  }
+  const ab = Buffer.from(hash);
+  const bb = Buffer.from(value);
+  if (ab.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ab, bb);
 }
 
 app.post('/api/restaurant/login', async (req, res) => {
@@ -11043,16 +11406,29 @@ app.post('/api/restaurant/login', async (req, res) => {
   try {
     const customer = await withConnection(async conn => {
       const result = await conn.execute(
-        `SELECT CUSTOMER_ID, CUSTOMER_NAME FROM RESTAURANT_CUSTOMERS
-         WHERE PASSCODE = :passcode AND ACTIVE = 1`,
-        { passcode: passcode.trim() }
+        `SELECT CUSTOMER_ID, CUSTOMER_NAME, PASSCODE, NVL(TOKEN_VERSION, 0) AS TOKEN_VERSION
+           FROM RESTAURANT_CUSTOMERS WHERE ACTIVE = 1`
       );
-      const rows = lower(result.rows);
-      return rows.length ? rows[0] : null;
+      for (const row of lower(result.rows)) {
+        if (await customerPasscodeMatches(row.passcode, passcode)) return row;
+      }
+      return null;
     });
     if (!customer) return res.status(401).json({ error: 'Passcode not recognised — check with Hallan if you think this is wrong' });
+    let tv = Number(customer.token_version) || 0;
+    if (!String(customer.passcode).startsWith('$2')) {
+      tv += 1;
+      const hash = await bcrypt.hash(String(passcode).trim(), 10);
+      await withConnection(conn => conn.execute(
+        `UPDATE RESTAURANT_CUSTOMERS
+            SET PASSCODE = :hash, TOKEN_VERSION = :tv, UPDATED_AT = SYSTIMESTAMP
+          WHERE CUSTOMER_ID = :id`,
+        { hash, tv, id: customer.customer_id },
+        { autoCommit: true }
+      ));
+    }
     const token = jwt.sign(
-      { type: 'restaurant', customerId: customer.customer_id, customerName: customer.customer_name },
+      { type: 'restaurant', customerId: customer.customer_id, customerName: customer.customer_name, tv },
       JWT_SECRET,
       { expiresIn: '8h' }
     );
@@ -11067,30 +11443,61 @@ app.post('/api/restaurant/login', async (req, res) => {
 app.get('/api/restaurant/admin/customers', async (req, res) => {
   try {
     const result = await withConnection(conn => conn.execute(
-      `SELECT CUSTOMER_ID, CUSTOMER_NAME, PASSCODE, ACTIVE FROM RESTAURANT_CUSTOMERS ORDER BY CUSTOMER_NAME`
+      `SELECT CUSTOMER_ID, CUSTOMER_NAME, ACTIVE FROM RESTAURANT_CUSTOMERS ORDER BY CUSTOMER_NAME`
     ));
-    res.json({ items: lower(result.rows) });
+    res.json({ items: lower(result.rows).map(c => ({ ...c, has_passcode: true })) });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 app.post('/api/restaurant/admin/customers', async (req, res) => {
-  // Upsert by customer_id — same screen adds a new customer and edits an existing one's
-  // name/passcode. customer_id should match VACUSTOMERS.CUSTID so order history joins up.
+  // Upsert by customer_id. A new customer needs a passcode. An edit may
+  // leave it blank, which keeps the stored hash and does not echo it back.
+  // Setting a passcode replaces the hash and ends that customer's sessions.
   const { customer_id, customer_name, passcode, active } = req.body || {};
-  if (!customer_id || !customer_name || !customer_name.trim() || !passcode || !passcode.trim()) {
-    return res.status(400).json({ error: 'customer_id, customer_name and passcode are required' });
+  const name = String(customer_name || '').trim();
+  const nextPasscode = String(passcode || '').trim();
+  if (!customer_id || !name) {
+    return res.status(400).json({ error: 'customer_id and customer_name are required' });
   }
   try {
-    await withConnection(conn => conn.execute(
-      `MERGE INTO RESTAURANT_CUSTOMERS r
-       USING (SELECT :id AS k FROM dual) d
-       ON (r.CUSTOMER_ID = d.k)
-       WHEN MATCHED THEN UPDATE SET r.CUSTOMER_NAME = :name, r.PASSCODE = :passcode,
-                                     r.ACTIVE = :active, r.UPDATED_AT = SYSTIMESTAMP
-       WHEN NOT MATCHED THEN INSERT (CUSTOMER_ID, CUSTOMER_NAME, PASSCODE, ACTIVE)
-                              VALUES (:id, :name, :passcode, :active)`,
-      { id: customer_id, name: customer_name.trim(), passcode: passcode.trim(), active: active === false ? 0 : 1 },
-      { autoCommit: true }
+    const existing = await withConnection(conn => conn.execute(
+      `SELECT CUSTOMER_ID FROM RESTAURANT_CUSTOMERS WHERE CUSTOMER_ID = :id`,
+      { id: customer_id }
     ));
+    const isNew = existing.rows.length === 0;
+    if (isNew && !nextPasscode) {
+      return res.status(400).json({ error: 'A passcode is required for a new customer' });
+    }
+    const activeFlag = active === false ? 0 : 1;
+    if (!nextPasscode) {
+      await withConnection(conn => conn.execute(
+        `UPDATE RESTAURANT_CUSTOMERS
+            SET CUSTOMER_NAME = :name, ACTIVE = :active, UPDATED_AT = SYSTIMESTAMP
+          WHERE CUSTOMER_ID = :id`,
+        { id: customer_id, name, active: activeFlag },
+        { autoCommit: true }
+      ));
+    } else {
+      const hash = await bcrypt.hash(nextPasscode, 10);
+      await withConnection(conn => conn.execute(
+        `MERGE INTO RESTAURANT_CUSTOMERS r
+         USING (SELECT :id AS k FROM dual) d
+         ON (r.CUSTOMER_ID = d.k)
+         WHEN MATCHED THEN UPDATE SET r.CUSTOMER_NAME = :name, r.PASSCODE = :passcode,
+                                       r.ACTIVE = :active, r.TOKEN_VERSION = NVL(r.TOKEN_VERSION, 0) + 1,
+                                       r.UPDATED_AT = SYSTIMESTAMP
+         WHEN NOT MATCHED THEN INSERT (CUSTOMER_ID, CUSTOMER_NAME, PASSCODE, ACTIVE, TOKEN_VERSION)
+                                VALUES (:id, :name, :passcode, :active, 0)`,
+        { id: customer_id, name, passcode: hash, active: activeFlag },
+        { autoCommit: true }
+      ));
+    }
+    if (active === false && !nextPasscode) {
+      await withConnection(conn => conn.execute(
+        `UPDATE RESTAURANT_CUSTOMERS SET TOKEN_VERSION = NVL(TOKEN_VERSION, 0) + 1 WHERE CUSTOMER_ID = :id`,
+        { id: customer_id },
+        { autoCommit: true }
+      ));
+    }
     res.json({ ok: true });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
@@ -11316,14 +11723,46 @@ app.get('/api/restaurant/order/search', restaurantAuthMiddleware, async (req, re
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
-// ---- Submit the finished order: one header row + one line per item ----
+// The price of record is the wholesale catalogue, never a number the
+// browser sent. A line we cannot price is refused, not stored as null
+// for the XML export to treat as the price.
 app.post('/api/restaurant/order/submit', restaurantAuthMiddleware, async (req, res) => {
   const { items } = req.body || {};
   if (!Array.isArray(items) || items.length === 0) {
     return res.status(400).json({ error: 'Add at least one item before submitting' });
   }
+  if (items.some(it => !it || !it.stockid)) {
+    return res.status(400).json({ error: 'Every line needs a catalogue item. Remove anything added by name only.' });
+  }
   try {
-    const orderId = await withConnection(async conn => {
+    const saved = await withConnection(async conn => {
+      const enriched = await enrichWithWholesaleMeta(conn, items.map(it => ({
+        stockid: it.stockid,
+        item_name: it.item_name,
+        qty: it.qty
+      })));
+      const priced = [];
+      for (let i = 0; i < items.length; i++) {
+        const src = items[i];
+        const meta = enriched[i] || {};
+        const price = meta.trade_price;
+        if (price === null || price === undefined || Number.isNaN(Number(price))) {
+          const err = new Error(`No catalogue price for ${src.item_name || src.stockid}`);
+          err.statusCode = 400;
+          throw err;
+        }
+        priced.push({
+          stockid: src.stockid,
+          item_name: meta.item_name || src.item_name,
+          qty: src.qty,
+          trade_price: Number(price),
+          is_vat: !!meta.is_vat,
+          department_name: meta.department_name || '',
+          source: src.source || 'OTHER',
+          note: src.note || null,
+          unit: src.unit || null
+        });
+      }
       const headerResult = await conn.execute(
         `INSERT INTO RESTAURANT_ORDERS (CUSTOMER_ID, CUSTOMER_NAME)
          VALUES (:customerId, :customerName)
@@ -11335,29 +11774,30 @@ app.post('/api/restaurant/order/submit', restaurantAuthMiddleware, async (req, r
         }
       );
       const newOrderId = headerResult.outBinds.new_id[0];
-      for (const it of items) {
+      for (const it of priced) {
         await conn.execute(
           `INSERT INTO RESTAURANT_ORDER_ITEMS (ORDER_ID, STOCKID, ITEM_NAME, QTY, TRADE_PRICE, SOURCE, NOTES)
            VALUES (:orderId, :stockid, :itemName, :qty, :tradePrice, :source, :notes)`,
           {
             orderId: newOrderId,
-            stockid: it.stockid || null,
+            stockid: it.stockid,
             itemName: it.item_name,
             qty: it.qty,
-            tradePrice: (it.trade_price === undefined || it.trade_price === null) ? null : it.trade_price,
-            source: it.source || 'OTHER',
-            notes: it.note || null
+            tradePrice: it.trade_price,
+            source: it.source,
+            notes: it.note
           }
         );
       }
       await conn.commit();
-      return newOrderId;
+      return { orderId: newOrderId, items: priced };
     });
-    // No FTP push here anymore — the order sits in Oracle with
-    // XML_EXPORTED = 0 (its default) until the shop PC's puller script
-    // picks it up via GET /api/restaurant/orders/pending-xml below.
-    res.json({ ok: true, order_id: orderId });
-  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+    res.json({ ok: true, order_id: saved.orderId, items: saved.items });
+  } catch (e) {
+    if (e.statusCode === 400) return res.status(400).json({ error: e.message });
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
 });
 
 // ---- Pull-based XML export, called by order-xml-puller.js running on the
@@ -11425,17 +11865,34 @@ app.post('/api/restaurant/orders/:id/mark-exported', requireLocalSyncSecret, asy
    CHECKLIST_CHECKS — see management_schema.sql, which also seeds the
    first login (name "Hallan", password "hallan2026").
    =========================================================== */
-function managementAuthMiddleware(req, res, next) {
+async function managementAuthMiddleware(req, res, next) {
   const header = req.headers.authorization || '';
   const token = header.startsWith('Bearer ') ? header.slice(7) : null;
   if (!token) return res.status(401).json({ error: 'Not signed in' });
+  let payload;
   try {
-    const payload = jwt.verify(token, JWT_SECRET);
+    payload = jwt.verify(token, JWT_SECRET);
     if (payload.type !== 'management') throw new Error('wrong token type');
-    req.managementUser = payload;
-    next();
   } catch (e) {
     return res.status(401).json({ error: 'Session expired — please sign in again' });
+  }
+  if (!tokenIsFresh(payload)) {
+    return res.status(401).json({ error: 'Session expired — please sign in again' });
+  }
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT USER_ID, NAME, NVL(TOKEN_VERSION, 0) AS TOKEN_VERSION FROM MANAGEMENT_USERS WHERE USER_ID = :id`,
+      { id: payload.userId }
+    ));
+    const user = lower(result.rows)[0];
+    if (!user || Number(user.token_version) !== Number(payload.tv || 0)) {
+      return res.status(401).json({ error: 'Session expired — please sign in again' });
+    }
+    req.managementUser = { type: 'management', userId: user.user_id, name: user.name, tv: Number(user.token_version) };
+    next();
+  } catch (e) {
+    console.error('managementAuthMiddleware error', e);
+    return res.status(500).json({ error: 'Could not check this session' });
   }
 }
 
@@ -11445,7 +11902,8 @@ app.post('/api/management/login', async (req, res) => {
   try {
     const user = await withConnection(async conn => {
       const result = await conn.execute(
-        `SELECT USER_ID, NAME, PASSWORD_HASH FROM MANAGEMENT_USERS WHERE UPPER(NAME) = UPPER(:name)`,
+        `SELECT USER_ID, NAME, PASSWORD_HASH, NVL(TOKEN_VERSION, 0) AS TOKEN_VERSION
+           FROM MANAGEMENT_USERS WHERE UPPER(NAME) = UPPER(:name)`,
         { name: name.trim() }
       );
       const rows = lower(result.rows);
@@ -11463,7 +11921,11 @@ app.post('/api/management/login', async (req, res) => {
         { autoCommit: true }
       ));
     }
-    const token = jwt.sign({ type: 'management', userId: user.user_id, name: user.name }, JWT_SECRET, { expiresIn: '12h' });
+    const token = jwt.sign(
+      { type: 'management', userId: user.user_id, name: user.name, tv: Number(user.token_version) || 0 },
+      JWT_SECRET,
+      { expiresIn: '12h' }
+    );
     res.json({ ok: true, token, name: user.name });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
@@ -14676,6 +15138,7 @@ initPool()
     await ensureWarehouseDamageWriteoffColumns();
     await ensureWhatsappInboundChannelColumn();
     await ensureStaffHolidayTables();
+    await ensureTokenVersionColumns();
     await ensureWholesaleWhatsappScheduleTable();
     await ensureWholesaleFlyerWebpageScheduleTable();
     // Closes off any WhatsApp schedule left mid-send by a restart/redeploy —
