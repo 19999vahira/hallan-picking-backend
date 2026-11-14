@@ -452,15 +452,13 @@ const PORTAL_MODULES = [
 //
 // req.ip alone isn't reliable here: Express's "trust proxy" setting only
 // trusts a fixed number of hops, and Render's proxy chain can be longer
-// than that. X-Forwarded-For is read directly, and the rightmost entry is
-// the one the last proxy appended. The leftmost entry is client-supplied.
+// than that. X-Forwarded-For is read directly. The first (leftmost) entry
+// is the visitor address this allow-list was built with. A later change
+// took the last entry instead, which is Render's own 10.x hop — those
+// random addresses are not the shop network.
 function getClientIp(req) {
   const forwarded = req.headers['x-forwarded-for'];
-  // Each proxy appends. The leftmost value is whatever the caller sent, so
-  // it can be an allowed address they do not have. The rightmost entry is
-  // the address the last proxy (Render) actually saw.
-  const parts = forwarded ? String(forwarded).split(',').map(s => s.trim()).filter(Boolean) : [];
-  const raw = parts.length ? parts[parts.length - 1] : (req.ip || '');
+  const raw = forwarded ? forwarded.split(',')[0].trim() : (req.ip || '');
   return String(raw).replace(/^::ffff:/, '');
 }
 
