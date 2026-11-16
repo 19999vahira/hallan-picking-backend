@@ -5393,6 +5393,7 @@ const SH_STOCK_SELECT = `
          NVL(c.IS_COMPLETE, 0) AS ONLINE_COMPLETE,
          NVL(ct.COMPLETED, 0) AS SH_COMPLETED,
          NVL(ct.DO_LATER, 0) AS SH_LATER,
+         NVL(ct.FINISHED, 0) AS SH_FINISHED,
          CASE WHEN NVL(DBMS_LOB.GETLENGTH(ct.DESCRIPTION), 0) > 0 AND NVL(DBMS_LOB.GETLENGTH(ct.IMAGE_DATA), 0) > 0 AND ct.IMAGE_SOURCE IS NOT NULL THEN 1 ELSE 0 END AS CONTENT_READY,
          NVL(ct.NEEDS_REVIEW, 0) AS CONTENT_REVIEW,
          ct.IMAGE_SOURCE,
@@ -5835,6 +5836,7 @@ app.get('/api/stock/shopify/items', async (req, res) => {
         photo_count: Number(r.photo_count) || 0,
         sh_completed: Number(r.sh_completed) === 1,
         sh_later: Number(r.sh_later) === 1,
+        sh_finished: Number(r.sh_finished) === 1,
         linked: !!r.shopify_variant_id,
         last_pushed_at: r.last_pushed_at,
         shopify_status: st.shopify_status, shopify_url: st.shopify_url,
@@ -5958,7 +5960,8 @@ async function ensureShopifyContentTable() {
        COMPLETED     NUMBER(1) DEFAULT 0 NOT NULL,
        COMPLETED_AT  TIMESTAMP,
        COMPLETED_BY  VARCHAR2(200),
-       DO_LATER      NUMBER(1) DEFAULT 0 NOT NULL
+       DO_LATER      NUMBER(1) DEFAULT 0 NOT NULL,
+       FINISHED      NUMBER(1) DEFAULT 0 NOT NULL
      )`;
   try {
     await withConnection(conn => conn.execute(ddl, [], { autoCommit: true }));
@@ -5972,7 +5975,8 @@ async function ensureShopifyContentTable() {
     `ALTER TABLE SHOPIFY_CONTENT ADD (IMAGE_EDITED BLOB)`,
     `ALTER TABLE SHOPIFY_CONTENT ADD (IMAGE_EDITED_MIME VARCHAR2(60))`,
     `ALTER TABLE SHOPIFY_CONTENT ADD (ALLERGENS VARCHAR2(1000))`,
-    `ALTER TABLE SHOPIFY_CONTENT ADD (DO_LATER NUMBER(1) DEFAULT 0 NOT NULL)`
+    `ALTER TABLE SHOPIFY_CONTENT ADD (DO_LATER NUMBER(1) DEFAULT 0 NOT NULL)`,
+    `ALTER TABLE SHOPIFY_CONTENT ADD (FINISHED NUMBER(1) DEFAULT 0 NOT NULL)`
   ]) {
     try { await withConnection(conn => conn.execute(sql, [], { autoCommit: true })); }
     catch (e) { if (e.errorNum !== 1430) console.error('[shopify] SHOPIFY_CONTENT alter error:', e.message); }
@@ -7220,8 +7224,9 @@ app.post('/api/stock/shopify/completed', async (req, res) => {
       const up = await conn.execute(
         `UPDATE SHOPIFY_CONTENT SET COMPLETED = :c, COMPLETED_AT = CASE WHEN :c2 = 1 THEN SYSTIMESTAMP ELSE NULL END,
                 COMPLETED_BY = CASE WHEN :c3 = 1 THEN :byu ELSE NULL END,
-                DO_LATER = CASE WHEN :c4 = 1 THEN 0 ELSE DO_LATER END WHERE STOCKID = :id`,
-        { c: done, c2: done, c3: done, c4: done, byu: by, id }, { autoCommit: true });
+                DO_LATER = CASE WHEN :c4 = 1 THEN 0 ELSE DO_LATER END,
+                FINISHED = CASE WHEN :c5 = 0 THEN 0 ELSE FINISHED END WHERE STOCKID = :id`,
+        { c: done, c2: done, c3: done, c4: done, c5: done, byu: by, id }, { autoCommit: true });
       if (!up.rowsAffected) {
         await conn.execute(
           `INSERT INTO SHOPIFY_CONTENT (STOCKID, COMPLETED, COMPLETED_AT, COMPLETED_BY)
@@ -7245,9 +7250,10 @@ app.post('/api/stock/shopify/later', async (req, res) => {
         `UPDATE SHOPIFY_CONTENT SET DO_LATER = :l,
                 COMPLETED = CASE WHEN :l2 = 1 THEN 0 ELSE COMPLETED END,
                 COMPLETED_AT = CASE WHEN :l3 = 1 THEN NULL ELSE COMPLETED_AT END,
-                COMPLETED_BY = CASE WHEN :l4 = 1 THEN NULL ELSE COMPLETED_BY END
+                COMPLETED_BY = CASE WHEN :l4 = 1 THEN NULL ELSE COMPLETED_BY END,
+                FINISHED = CASE WHEN :l5 = 1 THEN 0 ELSE FINISHED END
           WHERE STOCKID = :id`,
-        { l: later, l2: later, l3: later, l4: later, id }, { autoCommit: true });
+        { l: later, l2: later, l3: later, l4: later, l5: later, id }, { autoCommit: true });
       if (!up.rowsAffected) {
         await conn.execute(
           `INSERT INTO SHOPIFY_CONTENT (STOCKID, DO_LATER, COMPLETED, COMPLETED_BY)
@@ -7256,6 +7262,31 @@ app.post('/api/stock/shopify/later', async (req, res) => {
       }
     });
     res.json({ ok: true, later: later === 1 });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// Tick / untick "Finished" (only used from the Completed list; Completed stays ticked)
+app.post('/api/stock/shopify/finished', async (req, res) => {
+  const id = Number(req.body && req.body.stockid);
+  if (!Number.isFinite(id)) return res.status(400).json({ error: 'stockid is required' });
+  const finished = (req.body && req.body.finished) ? 1 : 0;
+  const by = (req.portalUser && req.portalUser.name) || null;
+  try {
+    await withConnection(async conn => {
+      const up = await conn.execute(
+        `UPDATE SHOPIFY_CONTENT SET FINISHED = :f,
+                COMPLETED = CASE WHEN :f2 = 1 THEN 1 ELSE COMPLETED END,
+                DO_LATER = CASE WHEN :f3 = 1 THEN 0 ELSE DO_LATER END
+          WHERE STOCKID = :id`,
+        { f: finished, f2: finished, f3: finished, id }, { autoCommit: true });
+      if (!up.rowsAffected) {
+        await conn.execute(
+          `INSERT INTO SHOPIFY_CONTENT (STOCKID, FINISHED, COMPLETED, COMPLETED_AT, COMPLETED_BY)
+           VALUES (:id, :f, :c, CASE WHEN :c2 = 1 THEN SYSTIMESTAMP ELSE NULL END, CASE WHEN :c3 = 1 THEN :byu ELSE NULL END)`,
+          { id, f: finished, c: finished, c2: finished, c3: finished, byu: by }, { autoCommit: true });
+      }
+    });
+    res.json({ ok: true, finished: finished === 1 });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
