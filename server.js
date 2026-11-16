@@ -137,12 +137,15 @@ if (!process.env.JWT_SECRET) {
   process.exit(1);
 }
 const JWT_SECRET = process.env.JWT_SECRET;
-// Staff and portal sessions expire on the server. Closing the browser is
-// not the expiry. Tokens already issued for ten years fail the age check
-// below, so JWT_SECRET does not need to be rotated.
+// Sessions expire on the server. Closing the browser is not the expiry.
+// Staff, management, and restaurant tokens stay at 12 hours. A picking-sheets
+// portal token lasts 10 years so a signed-in browser opens straight back in.
+// Passcode change and deactivation still revoke it via TOKEN_VERSION.
+// A token already issued with a 12-hour exp keeps that exp until the next sign-in.
 const TOKEN_TTL = '12h';
-const PORTAL_TOKEN_TTL = '12h';
+const PORTAL_TOKEN_TTL = '3650d';
 const SESSION_MAX_AGE_SEC = 12 * 60 * 60;
+const PORTAL_SESSION_MAX_AGE_SEC = 3650 * 24 * 60 * 60;
 // The shop-floor clock is a device credential ({ type: 'kiosk' }), not a
 // person's staff login. It can only check a PIN and write that person's
 // punch. HR withdraws it by bumping KIOSK_TOKEN_VERSION, without rotating
@@ -170,6 +173,28 @@ async function ensureTokenVersionColumns() {
       await withConnection(conn => conn.execute(sql, {}, { autoCommit: true }));
     } catch (e) {
       if (e.errorNum !== 1430) console.error('[token-version] column migration error:', e.message);
+    }
+  }
+}
+
+// Remembered picking-sheets browsers. The secret itself is never stored.
+// Created on boot; ORA-00955 means an earlier boot already made the table.
+async function ensurePortalTrustedDevices() {
+  const statements = [
+    `CREATE TABLE PORTAL_TRUSTED_DEVICES (
+       DEVICE_ID      NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+       USER_ID        NUMBER NOT NULL,
+       SECRET_HASH    VARCHAR2(64) NOT NULL,
+       TOKEN_VERSION  NUMBER DEFAULT 0 NOT NULL,
+       CREATED_AT     TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+       LAST_USED_AT   TIMESTAMP
+     )`
+  ];
+  for (const sql of statements) {
+    try {
+      await withConnection(conn => conn.execute(sql, {}, { autoCommit: true }));
+    } catch (e) {
+      if (e.errorNum !== 955) console.error('[portal-trusted-devices] schema error:', e.message);
     }
   }
 }
@@ -546,7 +571,7 @@ async function portalAuthMiddleware(req, res, next) {
   } catch (e) {
     return res.status(401).json({ error: 'Session expired — please sign in again', portalAuthRequired: true });
   }
-  if (!tokenIsFresh(payload)) {
+  if (!tokenIsFresh(payload, PORTAL_SESSION_MAX_AGE_SEC)) {
     return res.status(401).json({ error: 'Session expired — please sign in again', portalAuthRequired: true });
   }
   try {
@@ -699,15 +724,72 @@ app.use((req, res, next) => {
 });
 
 // ---- Login, step 1: { name, passcode } -> emails a 6-digit code.
-// Two-factor: knowing the passcode alone is no longer enough to get a
-// token — every login (not just new devices) also requires the code
-// just sent to that user's registered email. ----
+// The passcode alone is not a token. A browser that is not remembered
+// still needs the emailed code. A browser that already chose "remember
+// this device" may also send that device secret; when it matches, this
+// step returns the portal JWT and does not send a new email. ----
 const OTP_TTL_MINUTES = 10;
 const OTP_MAX_ATTEMPTS = 5;
 
 function generateOtpCode() {
   // 6 digits, zero-padded (e.g. "042613"), via crypto for unpredictability.
   return String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+}
+
+function presentedPortalDevice(body) {
+  const deviceId = Number(body && body.deviceId);
+  const deviceSecret = String((body && body.deviceSecret) || '');
+  if (!Number.isInteger(deviceId) || deviceId <= 0 || !deviceSecret) return null;
+  return { deviceId, deviceSecret };
+}
+
+function hashDeviceSecret(secret) {
+  return crypto.createHash('sha256').update(String(secret)).digest('hex');
+}
+
+function deviceSecretMatches(storedHash, presented) {
+  const a = Buffer.from(String(storedHash || ''), 'hex');
+  const b = Buffer.from(hashDeviceSecret(presented), 'hex');
+  if (a.length === 0 || a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+async function portalSessionPayload(matched, req) {
+  const modules = splitModules(matched.modules);
+  const token = jwt.sign(
+    { type: 'portal', userId: matched.user_id, name: matched.name, role: matched.role, modules, tv: Number(matched.token_version || 0) },
+    JWT_SECRET,
+    { expiresIn: PORTAL_TOKEN_TTL }
+  );
+  const yourIp = getClientIp(req);
+  const ipAllowed = await isIpAllowed(yourIp);
+  return { token, name: matched.name, role: matched.role, modules, ipAllowed, yourIp };
+}
+
+// True only when this secret was issued for this user and the passcode
+// has not changed since. A miss falls through to the email code.
+async function consumeTrustedPortalDevice(matched, device) {
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT DEVICE_ID, SECRET_HASH, NVL(TOKEN_VERSION, 0) AS TOKEN_VERSION
+         FROM PORTAL_TRUSTED_DEVICES
+        WHERE DEVICE_ID = :deviceId AND USER_ID = :userId`,
+      { deviceId: device.deviceId, userId: matched.user_id }
+    ));
+    const row = lower(result.rows)[0];
+    if (!row) return false;
+    if (Number(row.token_version) !== Number(matched.token_version || 0)) return false;
+    if (!deviceSecretMatches(row.secret_hash, device.deviceSecret)) return false;
+    await withConnection(conn => conn.execute(
+      `UPDATE PORTAL_TRUSTED_DEVICES SET LAST_USED_AT = CURRENT_TIMESTAMP WHERE DEVICE_ID = :deviceId`,
+      { deviceId: row.device_id },
+      { autoCommit: true }
+    ));
+    return true;
+  } catch (e) {
+    console.error('trusted device check failed', e);
+    return false;
+  }
 }
 
 app.post('/api/portal/login', async (req, res) => {
@@ -717,7 +799,8 @@ app.post('/api/portal/login', async (req, res) => {
   if (!enteredName || !enteredPasscode) return res.status(400).json({ error: 'Enter your username and passcode' });
   try {
     const result = await withConnection(conn => conn.execute(
-      `SELECT USER_ID, NAME, EMAIL, PASSCODE_HASH, ROLE, MODULES FROM PORTAL_USERS
+      `SELECT USER_ID, NAME, EMAIL, PASSCODE_HASH, ROLE, MODULES, NVL(TOKEN_VERSION, 0) AS TOKEN_VERSION
+         FROM PORTAL_USERS
        WHERE ACTIVE = 1 AND UPPER(NAME) = UPPER(:name)`,
       { name: enteredName }
     ));
@@ -729,6 +812,11 @@ app.post('/api/portal/login', async (req, res) => {
     const passcodeOk = matched ? await bcrypt.compare(enteredPasscode, matched.passcode_hash) : false;
     if (!matched || !passcodeOk) return res.status(401).json({ error: 'Username or passcode not recognised' });
     if (!matched.email) return res.status(500).json({ error: 'No email on file for this account — ask an admin to add one before you can sign in' });
+
+    const device = presentedPortalDevice(req.body);
+    if (device && await consumeTrustedPortalDevice(matched, device)) {
+      return res.json(await portalSessionPayload(matched, req));
+    }
 
     const code = generateOtpCode();
     const codeHash = await bcrypt.hash(code, 10);
@@ -820,18 +908,35 @@ app.post('/api/portal/login/verify', async (req, res) => {
 
     await withConnection(conn => conn.execute(`DELETE FROM PORTAL_LOGIN_OTP WHERE OTP_ID = :id`, { id: otp.otp_id }, { autoCommit: true }));
 
-    const modules = splitModules(matched.modules);
-    const token = jwt.sign(
-      { type: 'portal', userId: matched.user_id, name: matched.name, role: matched.role, modules, tv: Number(matched.token_version) },
-      JWT_SECRET,
-      { expiresIn: PORTAL_TOKEN_TTL }
-    );
-    const yourIp = getClientIp(req);
-    const ipAllowed = await isIpAllowed(yourIp);
-    res.json({ token, name: matched.name, role: matched.role, modules, ipAllowed, yourIp });
+    res.json(await portalSessionPayload(matched, req));
   } catch (e) {
     console.error('portal login verify error', e);
     res.status(500).json({ error: 'Verification failed, please try again' });
+  }
+});
+
+// Issued only after a portal session exists, which itself exists only after
+// an emailed code (or a device secret that was issued after one). The raw
+// secret is returned once. The table keeps the SHA-256 hash.
+app.post('/api/portal/devices/remember', async (req, res) => {
+  const secret = crypto.randomBytes(32).toString('hex');
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `INSERT INTO PORTAL_TRUSTED_DEVICES (USER_ID, SECRET_HASH, TOKEN_VERSION)
+       VALUES (:userId, :secretHash, :tv)
+       RETURNING DEVICE_ID INTO :deviceId`,
+      {
+        userId: req.portalUser.userId,
+        secretHash: hashDeviceSecret(secret),
+        tv: Number(req.portalUser.tv || 0),
+        deviceId: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT }
+      },
+      { autoCommit: true }
+    ));
+    res.json({ deviceId: result.outBinds.deviceId[0], deviceSecret: secret });
+  } catch (e) {
+    console.error('portal remember device error', e);
+    res.status(500).json({ error: 'Could not remember this device' });
   }
 });
 
@@ -15223,6 +15328,7 @@ initPool()
     await ensureWhatsappInboundChannelColumn();
     await ensureStaffHolidayTables();
     await ensureTokenVersionColumns();
+    await ensurePortalTrustedDevices();
     await ensureWholesaleWhatsappScheduleTable();
     await ensureWholesaleFlyerWebpageScheduleTable();
     // Closes off any WhatsApp schedule left mid-send by a restart/redeploy —
