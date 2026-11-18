@@ -1,18 +1,18 @@
-// Product pictures live in a folder on disk, not in Oracle and not in Google Drive.
-// The shop PC keeps the real files in its OneDrive folder (camera, pulled, edited).
-// PHOTO_DIR on the API is only a short-term copy: thumbs stay, full files move to the PC.
+// Product pictures live in the shop PC OneDrive folder (camera, pulled, edited).
+// On the API, PHOTO_DIR is only a short-term handoff. When it is unset, the
+// operating-system temporary directory is used, so a free Render service needs no disk.
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 
 const FOLDERS = new Set(['camera', 'pulled', 'edited']);
 
 function configured() {
-  return !!String(process.env.PHOTO_DIR || '').trim();
+  return true;
 }
 
 function rootDir() {
-  const dir = String(process.env.PHOTO_DIR || '').trim();
-  if (!dir) throw new Error('PHOTO_DIR is not set, so the picture was not saved');
+  const dir = String(process.env.PHOTO_DIR || '').trim() || path.join(os.tmpdir(), 'hallan-photos');
   return path.resolve(dir);
 }
 

@@ -6261,12 +6261,14 @@ function shSyncKeyOk(req, res) {
 }
 async function shThumbDataUrl(row) {
   try {
+    if (row.thumb_data && Buffer.from(row.thumb_data).length) {
+      return 'data:image/jpeg;base64,' + Buffer.from(row.thumb_data).toString('base64');
+    }
     if (row.thumb_drive_file_id) {
       const dl = await drivePhotos.download(row.thumb_drive_file_id);
       if (!dl) return null;
       return 'data:' + (dl.mime || 'image/jpeg') + ';base64,' + dl.buffer.toString('base64');
     }
-    if (row.thumb_data) return 'data:image/jpeg;base64,' + Buffer.from(row.thumb_data).toString('base64');
   } catch (e) { console.error('[photos] thumb ' + (row.id || '') + ': ' + e.message); }
   return null;
 }
@@ -6275,6 +6277,7 @@ function shPhotoRel(value) {
   if (!/^(camera|pulled|edited)\/[^/]+$/.test(clean) || clean.includes('..')) return '';
   return clean.slice(0, 400);
 }
+const SH_PC_COPY_MISS = 'The shop PC has not collected this picture yet. Leave the Hallan Woo Push task running, then try again.';
 async function shNotePcCopy(relPath) {
   const rel = shPhotoRel(relPath);
   if (!rel || rel.includes(' - thumb')) return;
@@ -6283,6 +6286,26 @@ async function shNotePcCopy(relPath) {
      WHEN MATCHED THEN UPDATE SET t.REQUESTED_AT = SYSTIMESTAMP
      WHEN NOT MATCHED THEN INSERT (REL_PATH, REQUESTED_AT) VALUES (s.REL_PATH, SYSTIMESTAMP)`,
     { p: rel }, { autoCommit: true }));
+}
+async function shWaitForPc(relPath) {
+  const rel = shPhotoRel(relPath);
+  if (!rel) return false;
+  const deadline = Date.now() + 40000;
+  while (Date.now() < deadline) {
+    const row = await withConnection(async conn => {
+      const res = await conn.execute(`SELECT REL_PATH FROM PHOTO_MIRROR WHERE REL_PATH = :p`, { p: rel });
+      return lower(res.rows)[0] || null;
+    });
+    if (!row) return true;
+    await new Promise(r => setTimeout(r, 1000));
+  }
+  return false;
+}
+async function shDropUncopied(relPath) {
+  const rel = shPhotoRel(relPath);
+  if (!rel) return;
+  await drivePhotos.trash(rel);
+  await withConnection(conn => conn.execute(`DELETE FROM PHOTO_MIRROR WHERE REL_PATH = :p`, { p: rel }, { autoCommit: true })).catch(() => {});
 }
 async function shReadPhotoFile(relPath) {
   if (!relPath) return null;
@@ -6416,6 +6439,7 @@ async function shRedirectPictureFields(stockid, fields) {
     if (old && !keep.has(old) && !trash.includes(old)) trash.push(old);
   }
   next._driveTrash = trash;
+  next._prev = prev;
   return next;
 }
 // Insert-or-update only the fields given. opts.stamp = also set GENERATED_AT.
@@ -6445,7 +6469,30 @@ async function shSaveContent(stockid, fields, opts) {
     }
   });
   for (const oldId of trash) await drivePhotos.trash(oldId);
-  if (pcCopy) await shNotePcCopy(pcCopy);
+  if (pcCopy) {
+    await shNotePcCopy(pcCopy);
+    const copied = await shWaitForPc(pcCopy);
+    if (!copied) {
+      await shDropUncopied(pcCopy);
+      const prev = prepared._prev || {};
+      const keepPrevImage = prev.image_drive_file_id && prev.image_drive_file_id !== pcCopy;
+      const keepPrevEdited = prev.edited_drive_file_id && prev.edited_drive_file_id !== pcCopy;
+      const imgBack = !keepPrevImage && fields.image_data && fields.image_data.length ? { val: fields.image_data, type: oracledb.BLOB } : null;
+      const edBack = !keepPrevEdited && fields.image_edited && fields.image_edited.length ? { val: fields.image_edited, type: oracledb.BLOB } : null;
+      await withConnection(conn => conn.execute(
+        `UPDATE SHOPIFY_CONTENT SET IMAGE_DATA = :img, IMAGE_EDITED = :ed,
+                IMAGE_DRIVE_FILE_ID = :iid, EDITED_DRIVE_FILE_ID = :eid
+          WHERE STOCKID = :id`,
+        {
+          img: imgBack, ed: edBack,
+          iid: keepPrevImage ? prev.image_drive_file_id : null,
+          eid: keepPrevEdited ? prev.edited_drive_file_id : null,
+          id: stockid
+        },
+        { autoCommit: true }));
+      throw new Error(SH_PC_COPY_MISS);
+    }
+  }
 }
 
 // ---------- Photos (camera) ----------
@@ -7465,36 +7512,27 @@ app.post('/api/stock/shopify/photos/:stockid', async (req, res) => {
     const product = await shStockName(id);
     const fullName = drivePhotos.fileName(id, product, role, shPhotoExt(mime));
     const full = await drivePhotos.uploadBuffer({ folder: 'camera', filename: fullName, mime, buffer: buf });
-    let thumbFile = null;
+    let photoId = null;
     try {
-      thumbFile = await drivePhotos.uploadBuffer({
-        folder: 'camera',
-        filename: drivePhotos.fileName(id, product, role + ' - thumb', '.jpg'),
-        mime: 'image/jpeg',
-        buffer: thumb
-      });
+      const ins = await withConnection(async conn => conn.execute(
+        `INSERT INTO SHOPIFY_PHOTOS (STOCKID, ROLE, MIME, CREATED_BY, DRIVE_FILE_ID, DRIVE_NAME, THUMB_DATA)
+         VALUES (:id, :role, :mime, :byu, :fid, :dname, :thumb) RETURNING ID INTO :oid`,
+        { id, role, mime, byu: by, fid: full.id, dname: fullName, thumb: { val: thumb, type: oracledb.BLOB },
+          oid: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT } },
+        { autoCommit: true }));
+      photoId = Number(ins.outBinds.oid[0]);
+      await shNotePcCopy(full.id);
+      if (!(await shWaitForPc(full.id))) {
+        await withConnection(conn => conn.execute(`DELETE FROM SHOPIFY_PHOTOS WHERE ID = :pid`, { pid: photoId }, { autoCommit: true }));
+        await shDropUncopied(full.id);
+        return res.status(503).json({ error: SH_PC_COPY_MISS });
+      }
+      res.json({ ok: true, id: photoId, role });
     } catch (e) {
-      await drivePhotos.trash(full.id);
+      if (photoId) await withConnection(conn => conn.execute(`DELETE FROM SHOPIFY_PHOTOS WHERE ID = :pid`, { pid: photoId }, { autoCommit: true })).catch(() => {});
+      await shDropUncopied(full.id);
       throw e;
     }
-    let out;
-    try {
-      out = await withConnection(async conn => {
-        const ins = await conn.execute(
-          `INSERT INTO SHOPIFY_PHOTOS (STOCKID, ROLE, MIME, CREATED_BY, DRIVE_FILE_ID, THUMB_DRIVE_FILE_ID, DRIVE_NAME)
-           VALUES (:id, :role, :mime, :byu, :fid, :tid, :dname) RETURNING ID INTO :oid`,
-          { id, role, mime, byu: by, fid: full.id, tid: thumbFile.id, dname: fullName,
-            oid: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT } },
-          { autoCommit: true });
-        return { id: Number(ins.outBinds.oid[0]), role };
-      });
-    } catch (e) {
-      await drivePhotos.trash(full.id);
-      await drivePhotos.trash(thumbFile.id);
-      throw e;
-    }
-    await shNotePcCopy(full.id);
-    res.json({ ok: true, ...out });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 // "Pull from website" button: adds this product to the pull list so its website (WordPress) pictures are copied in as FRONT (1st picture)
@@ -7575,35 +7613,22 @@ async function shMigrateOnePhoto(photoId) {
   const folder = row.source === 'website' ? 'pulled' : 'camera';
   const fullName = drivePhotos.fileName(row.stockid, row.name || '', row.role || 'photo', shPhotoExt(row.mime));
   const full = await drivePhotos.uploadBuffer({ folder, filename: fullName, mime: row.mime || 'image/jpeg', buffer: Buffer.from(row.image_data) });
-  let thumbId = null;
-  try {
-    let thumbBuf = row.thumb_data && row.thumb_data.length ? Buffer.from(row.thumb_data) : null;
-    if (!thumbBuf && sharpLib) {
-      try { thumbBuf = await sharpLib(Buffer.from(row.image_data)).resize(420, 420, { fit: 'inside' }).jpeg({ quality: 80 }).toBuffer(); }
-      catch (_) { thumbBuf = null; }
-    }
-    if (!thumbBuf) thumbBuf = Buffer.from(row.image_data);
-    const thumb = await drivePhotos.uploadBuffer({
-      folder,
-      filename: drivePhotos.fileName(row.stockid, row.name || '', (row.role || 'photo') + ' - thumb', '.jpg'),
-      mime: 'image/jpeg',
-      buffer: thumbBuf
-    });
-    thumbId = thumb.id;
-  } catch (e) {
-    await drivePhotos.trash(full.id);
-    throw e;
-  }
-  const updated = await withConnection(conn => conn.execute(
-    `UPDATE SHOPIFY_PHOTOS SET DRIVE_FILE_ID = :fid, THUMB_DRIVE_FILE_ID = :tid, DRIVE_NAME = :dname, IMAGE_DATA = NULL, THUMB_DATA = NULL
-      WHERE ID = :id AND DRIVE_FILE_ID IS NULL`,
-    { fid: full.id, tid: thumbId, dname: fullName, id: photoId }, { autoCommit: true }));
-  if (!updated.rowsAffected) {
-    await drivePhotos.trash(full.id);
-    await drivePhotos.trash(thumbId);
-    return false;
+  let thumbBuf = row.thumb_data && row.thumb_data.length ? Buffer.from(row.thumb_data) : null;
+  if (!thumbBuf && sharpLib) {
+    try { thumbBuf = await sharpLib(Buffer.from(row.image_data)).resize(420, 420, { fit: 'inside' }).jpeg({ quality: 80 }).toBuffer(); }
+    catch (_) { thumbBuf = null; }
   }
   await shNotePcCopy(full.id);
+  if (!(await shWaitForPc(full.id))) {
+    await shDropUncopied(full.id);
+    return false;
+  }
+  const updated = await withConnection(conn => conn.execute(
+    `UPDATE SHOPIFY_PHOTOS SET DRIVE_FILE_ID = :fid, DRIVE_NAME = :dname, IMAGE_DATA = NULL, THUMB_DATA = :thumb
+      WHERE ID = :id AND DRIVE_FILE_ID IS NULL`,
+    { fid: full.id, dname: fullName, thumb: thumbBuf ? { val: thumbBuf, type: oracledb.BLOB } : null, id: photoId },
+    { autoCommit: true }));
+  if (!updated.rowsAffected) return false;
   return true;
 }
 async function shMigrateOneContent(stockid) {
@@ -7633,7 +7658,6 @@ async function shMigrateOneContent(stockid) {
       editedId = up.id;
       uploaded.push(up.id);
       imageName = up.name;
-      await shNotePcCopy(up.id);
     }
     if (needImage) {
       if (editedId && editedBuf && shSameBytes(imageBuf, editedBuf)) imageId = editedId;
@@ -7649,13 +7673,19 @@ async function shMigrateOneContent(stockid) {
         imageId = up.id;
         uploaded.push(up.id);
         imageName = up.name;
-        await shNotePcCopy(up.id);
         if (!editedId && label === 'edited') editedId = up.id;
       }
     }
     if (!imageId && editedId && String(row.image_source || '') === 'edited') imageId = editedId;
+    for (const fid of uploaded) {
+      await shNotePcCopy(fid);
+      if (!(await shWaitForPc(fid))) {
+        for (const drop of uploaded) await shDropUncopied(drop);
+        return false;
+      }
+    }
   } catch (e) {
-    for (const fid of uploaded) await drivePhotos.trash(fid);
+    for (const fid of uploaded) await shDropUncopied(fid);
     throw e;
   }
   await withConnection(conn => conn.execute(
@@ -7676,15 +7706,12 @@ app.post('/api/internal/woo/website-photo', async (req, res) => {
   const role = SH_PHOTO_ROLES.includes(b.role) ? b.role : '';
   const mime = ['image/jpeg', 'image/png', 'image/webp'].includes(b.mime) ? b.mime : 'image/jpeg';
   if (!Number.isFinite(id) || !role) return res.status(400).json({ error: 'stockid and role are required' });
-  if (!drivePhotos.configured()) return res.status(503).json({ error: 'PHOTO_DIR is not set, so the picture was not saved' });
   const relGiven = shPhotoRel(b.relPath);
-  const thumbRel = shPhotoRel(b.thumbPath);
   const buf = b.imageBase64 ? Buffer.from(String(b.imageBase64), 'base64') : null;
   let thumb = b.thumbBase64 ? Buffer.from(String(b.thumbBase64), 'base64') : null;
-  let full = null, thumbFile = null, noteCopy = false;
+  let full = null, noteCopy = false, photoId = null;
   try {
-    if (relGiven && thumbRel && thumb && thumb.length >= 200) {
-      thumbFile = await drivePhotos.uploadBuffer({ folder: thumbRel.split('/')[0], filename: thumbRel.split('/')[1], buffer: thumb });
+    if (relGiven && thumb && thumb.length >= 200) {
       full = { id: relGiven, name: relGiven.split('/')[1] };
     } else {
       if (!buf || buf.length < 1000) return res.status(400).json({ error: 'That photo is empty or unreadable' });
@@ -7692,25 +7719,28 @@ app.post('/api/internal/woo/website-photo', async (req, res) => {
       const product = await shStockName(id);
       const fullName = drivePhotos.fileName(id, product, role, shPhotoExt(mime));
       full = await drivePhotos.uploadBuffer({ folder: 'pulled', filename: fullName, mime, buffer: buf });
-      thumbFile = await drivePhotos.uploadBuffer({
-        folder: 'pulled',
-        filename: drivePhotos.fileName(id, product, role + ' - thumb', '.jpg'),
-        mime: 'image/jpeg',
-        buffer: thumb
-      });
       noteCopy = true;
     }
     const ins = await withConnection(conn => conn.execute(
-      `INSERT INTO SHOPIFY_PHOTOS (STOCKID, ROLE, MIME, CREATED_BY, SOURCE, SRC_URL, DRIVE_FILE_ID, THUMB_DRIVE_FILE_ID, DRIVE_NAME)
-       VALUES (:id, :role, :mime, 'Website (WordPress)', 'website', :src, :fid, :tid, :dname) RETURNING ID INTO :oid`,
-      { id, role, mime, src: shStr(b.srcUrl || '', 1000) || null, fid: full.id, tid: thumbFile.id, dname: full.name,
+      `INSERT INTO SHOPIFY_PHOTOS (STOCKID, ROLE, MIME, CREATED_BY, SOURCE, SRC_URL, DRIVE_FILE_ID, DRIVE_NAME, THUMB_DATA)
+       VALUES (:id, :role, :mime, 'Website (WordPress)', 'website', :src, :fid, :dname, :thumb) RETURNING ID INTO :oid`,
+      { id, role, mime, src: shStr(b.srcUrl || '', 1000) || null, fid: full.id, dname: full.name,
+        thumb: { val: thumb, type: oracledb.BLOB },
         oid: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT } },
       { autoCommit: true }));
-    if (noteCopy) await shNotePcCopy(full.id);
-    res.json({ ok: true, id: Number(ins.outBinds.oid[0]), driveFileId: full.id });
+    photoId = Number(ins.outBinds.oid[0]);
+    if (noteCopy) {
+      await shNotePcCopy(full.id);
+      if (!(await shWaitForPc(full.id))) {
+        await withConnection(conn => conn.execute(`DELETE FROM SHOPIFY_PHOTOS WHERE ID = :pid`, { pid: photoId }, { autoCommit: true }));
+        await shDropUncopied(full.id);
+        return res.status(503).json({ error: SH_PC_COPY_MISS });
+      }
+    }
+    res.json({ ok: true, id: photoId, driveFileId: full.id });
   } catch (e) {
-    if (noteCopy && full) await drivePhotos.trash(full.id);
-    if (thumbFile) await drivePhotos.trash(thumbFile.id);
+    if (photoId) await withConnection(conn => conn.execute(`DELETE FROM SHOPIFY_PHOTOS WHERE ID = :pid`, { pid: photoId }, { autoCommit: true })).catch(() => {});
+    if (noteCopy && full) await shDropUncopied(full.id);
     console.error(e);
     res.status(500).json({ error: e.message });
   }
@@ -7759,7 +7789,6 @@ app.post('/api/internal/drive/migrate', async (req, res) => {
       movedPhotos, movedContent, ...counts,
       shrinkSql: [
         'ALTER TABLE shopify_photos MODIFY LOB (image_data) (SHRINK SPACE);',
-        'ALTER TABLE shopify_photos MODIFY LOB (thumb_data) (SHRINK SPACE);',
         'ALTER TABLE shopify_content MODIFY LOB (image_data) (SHRINK SPACE);',
         'ALTER TABLE shopify_content MODIFY LOB (image_edited) (SHRINK SPACE);'
       ]
