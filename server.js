@@ -2084,6 +2084,44 @@ async function recoverStaleWholesaleFlyerWebpageRuns() {
      --   ALTER TABLE WHOLESALE_SCHEDULES ADD (FLYER_MODE VARCHAR2(10) DEFAULT 'WHOLE' NOT NULL);
    --------------------------------------------------------- */
 
+// Created on boot, same as the WhatsApp schedule table. A portal that was
+// never given these tables otherwise answers the email list with an error,
+// and the page then looks as if nothing was ever saved.
+async function ensureWholesaleCsvScheduleTables() {
+  const statements = [
+    `CREATE TABLE WHOLESALE_NOTIFY_EMAILS (
+       EMAIL       VARCHAR2(255) PRIMARY KEY,
+       CREATED_AT  TIMESTAMP DEFAULT SYSTIMESTAMP
+     )`,
+    `CREATE TABLE WHOLESALE_SCHEDULES (
+       SCHEDULE_ID   NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+       RUN_AT        TIMESTAMP NOT NULL,
+       RECURRENCE    VARCHAR2(20) DEFAULT 'ONCE' NOT NULL,
+       TEST_ONLY     NUMBER(1) DEFAULT 0 NOT NULL,
+       FLYER_MODE    VARCHAR2(10) DEFAULT 'WHOLE' NOT NULL,
+       EMAILS        VARCHAR2(1000) NOT NULL,
+       STATUS        VARCHAR2(20) DEFAULT 'PENDING' NOT NULL,
+       LAST_RUN_AT   TIMESTAMP,
+       LAST_RESULT   VARCHAR2(4000),
+       CREATED_AT    TIMESTAMP DEFAULT SYSTIMESTAMP
+     )`,
+    `ALTER TABLE WHOLESALE_SCHEDULES ADD (FLYER_MODE VARCHAR2(10) DEFAULT 'WHOLE' NOT NULL)`
+  ];
+  await withConnection(async conn => {
+    for (const sql of statements) {
+      try {
+        await conn.execute(sql, {}, { autoCommit: true });
+        console.log('[wholesale-schedule] applied:', sql.trim().split(/\s+/).slice(0, 4).join(' '));
+      } catch (e) {
+        // 955 = object already exists. 1430 = column already exists.
+        if (e.errorNum !== 955 && e.errorNum !== 1430) {
+          console.error('[wholesale-schedule] schema error:', e.message);
+        }
+      }
+    }
+  });
+}
+
 // ---- Saved email list ----
 app.get('/api/wholesale/schedule/emails', async (req, res) => {
   try {
@@ -15862,6 +15900,7 @@ initPool()
     await ensureStaffHolidayTables();
     await ensureTokenVersionColumns();
     await ensurePortalTrustedDevices();
+    await ensureWholesaleCsvScheduleTables();
     await ensureWholesaleWhatsappScheduleTable();
     await ensureWholesaleFlyerWebpageScheduleTable();
     // Closes off any WhatsApp schedule left mid-send by a restart/redeploy —
