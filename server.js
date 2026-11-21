@@ -2564,6 +2564,22 @@ function parseWaScheduleListIds(str) {
   return String(str || '').split(',').map(s => Number(s.trim())).filter(n => Number.isInteger(n) && n > 0);
 }
 
+async function ensureWholesaleWaFlyerPrefs() {
+  const sql = `CREATE TABLE WHOLESALE_WA_FLYER_PREFS (
+       FLYER_KEY  VARCHAR2(20) PRIMARY KEY,
+       MESSAGE    VARCHAR2(4000),
+       UPDATED_AT TIMESTAMP DEFAULT SYSTIMESTAMP
+     )`;
+  await withConnection(async conn => {
+    try {
+      await conn.execute(sql, {}, { autoCommit: true });
+      console.log('[wholesale-wa-schedule] applied: CREATE TABLE WHOLESALE_WA_FLYER_PREFS');
+    } catch (e) {
+      if (e.errorNum !== 955) console.error('[wholesale-wa-schedule] prefs schema error:', e.message);
+    }
+  });
+}
+
 async function ensureWholesaleWhatsappScheduleTable() {
   const statements = [
     `CREATE TABLE WHOLESALE_WA_SCHEDULES (
@@ -2640,13 +2656,84 @@ app.get('/api/wholesale/whatsapp-schedule/options', async (req, res) => {
           ORDER BY L.NAME`
       );
       const imgResult = await conn.execute(`SELECT FLYER_KEY, IMAGE_DATA, FILENAME FROM WHATSAPP_FLYER_IMAGES`);
+      const msgResult = await conn.execute(`SELECT FLYER_KEY, MESSAGE FROM WHOLESALE_WA_FLYER_PREFS`);
       const flyers = {};
       for (const r of lower(imgResult.rows)) {
         flyers[r.flyer_key] = { data: await clobToString(r.image_data), filename: r.filename || null };
       }
-      return { lists: lower(listsResult.rows), flyers };
+      const messages = {};
+      for (const r of lower(msgResult.rows)) messages[r.flyer_key] = r.message || '';
+      return { lists: lower(listsResult.rows), flyers, messages };
     });
     res.json({ ...out, configured: whatsappConfigured() });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// The picture and message stay with the flyer until someone replaces them.
+// The picture is the same saved default the broadcast page uses, so a later
+// Replace is what a pending schedule sends. The message is scheduler-only.
+app.post('/api/wholesale/whatsapp-schedule/flyer', async (req, res) => {
+  const body = req.body || {};
+  const flyerKey = String(body.flyer || '').toLowerCase();
+  if (!WA_SCHEDULE_FLYERS[flyerKey]) {
+    return res.status(400).json({ error: 'Choose the Wholesale Colour Flyer or the Wholesale Veg Flyer' });
+  }
+  const hasImage = body.image && body.image.data;
+  const hasMessage = typeof body.message === 'string';
+  if (!hasImage && !hasMessage) {
+    return res.status(400).json({ error: 'Send a picture or a message to save' });
+  }
+  let imageData = null;
+  let imageFilename = null;
+  if (hasImage) {
+    const parsed = parseImageDataUrl(body.image.data);
+    if (!parsed) {
+      return res.status(400).json({ error: 'The chosen image must be a JPG or PNG — those are the only image types WhatsApp accepts' });
+    }
+    if (parsed.bytes > WA_SCHEDULE_MAX_IMAGE_BYTES) {
+      return res.status(400).json({ error: 'The chosen image is too large — WhatsApp allows up to 5MB for an image' });
+    }
+    imageData = body.image.data;
+    imageFilename = String(body.image.filename || '').slice(0, 300) || null;
+  }
+  const message = hasMessage ? String(body.message).slice(0, WA_SCHEDULE_MAX_MESSAGE_CHARS) : null;
+  try {
+    await withConnection(async conn => {
+      if (hasImage) {
+        const existing = await conn.execute(
+          `SELECT FLYER_KEY FROM WHATSAPP_FLYER_IMAGES WHERE FLYER_KEY = :flyerKey`,
+          { flyerKey }
+        );
+        if (existing.rows.length === 0) {
+          await conn.execute(
+            `INSERT INTO WHATSAPP_FLYER_IMAGES (FLYER_KEY, IMAGE_DATA, FILENAME, UPDATED_AT)
+             VALUES (:flyerKey, :imageData, :filename, SYSTIMESTAMP)`,
+            { flyerKey, imageData: { val: imageData, type: oracledb.CLOB }, filename: imageFilename },
+            { autoCommit: true }
+          );
+        } else {
+          await conn.execute(
+            `UPDATE WHATSAPP_FLYER_IMAGES
+                SET IMAGE_DATA = :imageData, FILENAME = :filename, UPDATED_AT = SYSTIMESTAMP
+              WHERE FLYER_KEY = :flyerKey`,
+            { flyerKey, imageData: { val: imageData, type: oracledb.CLOB }, filename: imageFilename },
+            { autoCommit: true }
+          );
+        }
+      }
+      if (hasMessage) {
+        await conn.execute(
+          `MERGE INTO WHOLESALE_WA_FLYER_PREFS t
+           USING (SELECT :flyerKey AS k FROM dual) d
+           ON (t.FLYER_KEY = d.k)
+           WHEN MATCHED THEN UPDATE SET t.MESSAGE = :message, t.UPDATED_AT = SYSTIMESTAMP
+           WHEN NOT MATCHED THEN INSERT (FLYER_KEY, MESSAGE) VALUES (:flyerKey, :message)`,
+          { flyerKey, message },
+          { autoCommit: true }
+        );
+      }
+    });
+    res.json({ ok: true });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
@@ -15902,6 +15989,7 @@ initPool()
     await ensurePortalTrustedDevices();
     await ensureWholesaleCsvScheduleTables();
     await ensureWholesaleWhatsappScheduleTable();
+    await ensureWholesaleWaFlyerPrefs();
     await ensureWholesaleFlyerWebpageScheduleTable();
     // Closes off any WhatsApp schedule left mid-send by a restart/redeploy —
     // see recoverStaleWholesaleWhatsappRuns. Best-effort: a hiccup here must
