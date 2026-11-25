@@ -3493,8 +3493,8 @@ app.get('/api/wholesale/flyer/special-offers', async (req, res) => {
     const offers = await withConnection(async conn => {
       const result = await conn.execute(
         `SELECT ANIMATION, INSERT_AT_PAGE, SORT_ORDER, PRODUCTS_JSON
-           FROM WHOLESALE_FLYER_OFFERS WHERE FLYER_MODE = :mode ORDER BY SORT_ORDER, OFFER_ID`,
-        { mode },
+           FROM WHOLESALE_FLYER_OFFERS WHERE FLYER_MODE = :flyerMode ORDER BY SORT_ORDER, OFFER_ID`,
+        { flyerMode: mode },
         { fetchInfo: { PRODUCTS_JSON: { type: oracledb.STRING } } }
       );
       const rows = lower(result.rows);
@@ -3536,17 +3536,17 @@ app.post('/api/wholesale/flyer/special-offers', async (req, res) => {
         if (!found.rows.length) absent.push(name);
       }
       if (absent.length) return absent;
-      await conn.execute(`DELETE FROM WHOLESALE_FLYER_OFFERS WHERE FLYER_MODE = :mode`, { mode: parsed.mode });
+      await conn.execute(`DELETE FROM WHOLESALE_FLYER_OFFERS WHERE FLYER_MODE = :flyerMode`, { flyerMode: parsed.mode });
       for (let i = 0; i < parsed.offers.length; i++) {
         const offer = parsed.offers[i];
         await conn.execute(
           `INSERT INTO WHOLESALE_FLYER_OFFERS (FLYER_MODE, ANIMATION, INSERT_AT_PAGE, SORT_ORDER, PRODUCTS_JSON)
-           VALUES (:mode, :animation, :page, :sort, :products)`,
+           VALUES (:flyerMode, :animKind, :insertAt, :sortOrder, :products)`,
           {
-            mode: parsed.mode,
-            animation: offer.animation,
-            page: offer.insert_at_page,
-            sort: i,
+            flyerMode: parsed.mode,
+            animKind: offer.animation,
+            insertAt: offer.insert_at_page,
+            sortOrder: i,
             products: JSON.stringify(offer.products)
           }
         );
