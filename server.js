@@ -15200,7 +15200,9 @@ app.get('/api/returns/stock-adjustments', async (req, res) => {
     const result = await withConnection(conn => conn.execute(
       `SELECT STOCKADJUSTID, STOCKID, STOCK_NAME, ADJUST_QTY,
               TO_CHAR(ADJUST_DATETIME, 'DD Mon YYYY HH24:MI') AS ADJUST_DATETIME_TXT,
-              REASON
+              REASON,
+              (SELECT LISTAGG(b.BARCODE, ' ') WITHIN GROUP (ORDER BY b.BARCODE)
+                 FROM VEBARCODES b WHERE b.STOCKID = STOCK_ADJUSTMENTS.STOCKID) AS BARCODE
        FROM STOCK_ADJUSTMENTS
        WHERE DISMISSED = 'N'
        ORDER BY ADJUST_DATETIME DESC
