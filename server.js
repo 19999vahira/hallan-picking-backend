@@ -3264,7 +3264,8 @@ app.post('/api/wholesale/flyer/images/delete', async (req, res) => {
 /* ---------------------------------------------------------
    WHOLESALE SPECIAL-OFFER PICTURES AND FLYER PAGES
    One picture per wholesale product name, stored as a file in the
-   OneDrive "offers" folder. Oracle keeps the relative path only.
+   OneDrive "edited" folder. Hallan Woo Push already copies that folder,
+   so an upload from any staff PC can be collected. Oracle keeps the path only.
    The Scheduler saves which animation (single or multiple) is inserted
    at which flyer page. Prices are not stored here.
    --------------------------------------------------------- */
@@ -3379,14 +3380,14 @@ app.post('/api/wholesale/offer-images', async (req, res) => {
     if (!drivePhotos.configured()) return res.status(503).json({ error: 'PHOTO_DIR is not set, so the picture was not saved' });
     const stockId = await offerStockId(name);
     const full = await drivePhotos.uploadBuffer({
-      folder: 'offers',
+      folder: 'edited',
       filename: drivePhotos.fileName(stockId, name, 'offer', shPhotoExt(mime)),
       buffer: buf
     });
     let thumb = null;
     if (thumbBuf.length >= 100 && thumbBuf.length <= 1024 * 1024) {
       thumb = await drivePhotos.uploadBuffer({
-        folder: 'offers',
+        folder: 'edited',
         filename: drivePhotos.fileName(stockId, name, 'offer thumb', shPhotoExt(thumbMime)),
         buffer: thumbBuf
       });
