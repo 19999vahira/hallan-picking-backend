@@ -3262,6 +3262,307 @@ app.post('/api/wholesale/flyer/images/delete', async (req, res) => {
 });
 
 /* ---------------------------------------------------------
+   WHOLESALE SPECIAL-OFFER PICTURES AND FLYER PAGES
+   One picture per wholesale product name, stored as a file in the
+   OneDrive "offers" folder. Oracle keeps the relative path only.
+   The Scheduler saves which animation (single or multiple) is inserted
+   at which flyer page. Prices are not stored here.
+   --------------------------------------------------------- */
+function offerStockName(raw) {
+  const name = String(raw || '').replace(/[\r\n]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!name || name.length > 500) return '';
+  return name;
+}
+function offerMime(raw) {
+  const m = String(raw || '').toLowerCase();
+  if (m === 'image/jpg' || m === 'image/jpeg') return 'image/jpeg';
+  if (m === 'image/png') return 'image/png';
+  if (m === 'image/webp') return 'image/webp';
+  return '';
+}
+function offerDecode(data) {
+  const strip = String(data || '').replace(/^data:[^;]+;base64,/, '');
+  if (!strip) return Buffer.alloc(0);
+  return Buffer.from(strip, 'base64');
+}
+async function ensureWholesaleOfferTables() {
+  const statements = [
+    `CREATE TABLE WHOLESALE_OFFER_IMAGES (
+       STOCK_NAME          VARCHAR2(500) PRIMARY KEY,
+       DRIVE_FILE_ID       VARCHAR2(400) NOT NULL,
+       THUMB_DRIVE_FILE_ID VARCHAR2(400),
+       MIME                VARCHAR2(40),
+       UPDATED_AT          TIMESTAMP DEFAULT SYSTIMESTAMP
+     )`,
+    `CREATE TABLE WHOLESALE_FLYER_OFFERS (
+       OFFER_ID        NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+       FLYER_MODE      VARCHAR2(10) NOT NULL,
+       ANIMATION       VARCHAR2(10) NOT NULL,
+       INSERT_AT_PAGE  NUMBER NOT NULL,
+       SORT_ORDER      NUMBER NOT NULL,
+       PRODUCTS_JSON   CLOB NOT NULL,
+       UPDATED_AT      TIMESTAMP DEFAULT SYSTIMESTAMP
+     )`
+  ];
+  await withConnection(async conn => {
+    for (const sql of statements) {
+      try {
+        await conn.execute(sql, {}, { autoCommit: true });
+        console.log('[wholesale-offers] applied:', sql.trim().split(/\s+/).slice(0, 3).join(' '));
+      } catch (e) {
+        if (e.errorNum !== 955) console.error('[wholesale-offers] setup error:', e.message);
+      }
+    }
+  });
+}
+async function offerStockId(name) {
+  const row = await withConnection(async conn => {
+    const result = await conn.execute(
+      `SELECT MIN(STOCKID) AS STOCKID FROM VESTOCK WHERE UPPER(TRIM(NAME)) = UPPER(TRIM(:name))`,
+      { name }
+    );
+    return lower(result.rows)[0] || null;
+  });
+  const id = row && row.stockid != null ? Number(row.stockid) : 0;
+  return Number.isFinite(id) ? id : 0;
+}
+
+app.get('/api/wholesale/offer-images', async (req, res) => {
+  try {
+    const images = await withConnection(async conn => {
+      const result = await conn.execute(
+        `SELECT STOCK_NAME, MIME FROM WHOLESALE_OFFER_IMAGES ORDER BY STOCK_NAME`
+      );
+      return lower(result.rows).map(r => ({ stock_name: r.stock_name, mime: r.mime || '' }));
+    });
+    res.json({ images });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+app.get('/api/wholesale/offer-images/file', async (req, res) => {
+  const name = offerStockName(req.query.name);
+  if (!name) return res.status(400).json({ error: 'A product name is required' });
+  const wantThumb = String(req.query.thumb || '') === '1';
+  try {
+    const row = await withConnection(async conn => {
+      const result = await conn.execute(
+        `SELECT STOCK_NAME, DRIVE_FILE_ID, THUMB_DRIVE_FILE_ID, MIME FROM WHOLESALE_OFFER_IMAGES WHERE STOCK_NAME = :name`,
+        { name }
+      );
+      return lower(result.rows)[0] || null;
+    });
+    if (!row) return res.status(404).json({ error: 'No picture for that product' });
+    const rel = wantThumb && row.thumb_drive_file_id ? row.thumb_drive_file_id : row.drive_file_id;
+    const got = await shReadPhotoFile(rel);
+    if (!got) return res.status(404).json({ error: 'That picture is not available yet' });
+    res.json({ stock_name: row.stock_name, mime: got.mime || row.mime || 'image/jpeg', data: got.buffer.toString('base64') });
+  } catch (e) {
+    console.error(e);
+    res.status(503).json({ error: e.message || 'That picture could not be read' });
+  }
+});
+
+app.post('/api/wholesale/offer-images', async (req, res) => {
+  const name = offerStockName(req.body && req.body.stock_name);
+  const mime = offerMime(req.body && req.body.mime);
+  const buf = offerDecode(req.body && req.body.data);
+  const thumbMime = offerMime(req.body && req.body.thumb_mime) || 'image/jpeg';
+  const thumbBuf = offerDecode(req.body && req.body.thumb);
+  if (!name) return res.status(400).json({ error: 'A product name is required' });
+  if (!mime) return res.status(400).json({ error: 'Use a JPG, PNG, or WebP picture' });
+  if (buf.length < 100) return res.status(400).json({ error: 'That picture is empty or unreadable' });
+  if (buf.length > 9 * 1024 * 1024) return res.status(400).json({ error: 'That picture is too large (max 9 MB)' });
+  try {
+    if (!drivePhotos.configured()) return res.status(503).json({ error: 'PHOTO_DIR is not set, so the picture was not saved' });
+    const stockId = await offerStockId(name);
+    const full = await drivePhotos.uploadBuffer({
+      folder: 'offers',
+      filename: drivePhotos.fileName(stockId, name, 'offer', shPhotoExt(mime)),
+      buffer: buf
+    });
+    let thumb = null;
+    if (thumbBuf.length >= 100 && thumbBuf.length <= 1024 * 1024) {
+      thumb = await drivePhotos.uploadBuffer({
+        folder: 'offers',
+        filename: drivePhotos.fileName(stockId, name, 'offer thumb', shPhotoExt(thumbMime)),
+        buffer: thumbBuf
+      });
+    }
+    await shNotePcCopy(full.id);
+    if (thumb) await shNotePcCopy(thumb.id);
+    const fullReady = await shWaitForPc(full.id);
+    const thumbReady = thumb ? await shWaitForPc(thumb.id) : true;
+    if (!fullReady || !thumbReady) {
+      await shDropUncopied(full.id);
+      if (thumb) await shDropUncopied(thumb.id);
+      return res.status(503).json({ error: SH_PC_COPY_MISS });
+    }
+    const previous = await withConnection(async conn => {
+      const existing = await conn.execute(
+        `SELECT DRIVE_FILE_ID, THUMB_DRIVE_FILE_ID FROM WHOLESALE_OFFER_IMAGES WHERE STOCK_NAME = :name`,
+        { name }
+      );
+      const prev = lower(existing.rows)[0] || null;
+      if (!prev) {
+        await conn.execute(
+          `INSERT INTO WHOLESALE_OFFER_IMAGES (STOCK_NAME, DRIVE_FILE_ID, THUMB_DRIVE_FILE_ID, MIME, UPDATED_AT)
+           VALUES (:name, :fid, :tid, :mime, SYSTIMESTAMP)`,
+          { name, fid: full.id, tid: thumb ? thumb.id : null, mime },
+          { autoCommit: true }
+        );
+      } else {
+        await conn.execute(
+          `UPDATE WHOLESALE_OFFER_IMAGES
+              SET DRIVE_FILE_ID = :fid, THUMB_DRIVE_FILE_ID = :tid, MIME = :mime, UPDATED_AT = SYSTIMESTAMP
+            WHERE STOCK_NAME = :name`,
+          { name, fid: full.id, tid: thumb ? thumb.id : null, mime },
+          { autoCommit: true }
+        );
+      }
+      return prev;
+    });
+    if (previous) {
+      if (previous.drive_file_id && previous.drive_file_id !== full.id) await drivePhotos.trash(previous.drive_file_id);
+      if (previous.thumb_drive_file_id && (!thumb || previous.thumb_drive_file_id !== thumb.id)) await drivePhotos.trash(previous.thumb_drive_file_id);
+    }
+    res.json({ ok: true, stock_name: name, path: full.id });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+app.post('/api/wholesale/offer-images/delete', async (req, res) => {
+  const name = offerStockName(req.body && req.body.stock_name);
+  if (!name) return res.status(400).json({ error: 'A product name is required' });
+  try {
+    const gone = await withConnection(async conn => {
+      const existing = await conn.execute(
+        `SELECT DRIVE_FILE_ID, THUMB_DRIVE_FILE_ID FROM WHOLESALE_OFFER_IMAGES WHERE STOCK_NAME = :name`,
+        { name }
+      );
+      const row = lower(existing.rows)[0] || null;
+      await conn.execute(
+        `DELETE FROM WHOLESALE_OFFER_IMAGES WHERE STOCK_NAME = :name`,
+        { name },
+        { autoCommit: true }
+      );
+      return row;
+    });
+    if (gone) {
+      await drivePhotos.trash(gone.drive_file_id);
+      await drivePhotos.trash(gone.thumb_drive_file_id);
+    }
+    res.json({ ok: true });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+function parseFlyerOffers(body) {
+  const modeRaw = String((body && body.mode) || '').toLowerCase();
+  const mode = modeRaw === 'veg' ? 'VEG' : (modeRaw === 'whole' ? 'WHOLE' : '');
+  if (!mode) return { error: "mode must be 'whole' or 'veg'" };
+  if (!Array.isArray(body && body.offers)) return { error: 'offers must be a list' };
+  if (body.offers.length > 30) return { error: 'Too many special offer pages' };
+  const offers = [];
+  for (const row of body.offers) {
+    const animation = row && row.animation === 'multi' ? 'multi' : (row && row.animation === 'single' ? 'single' : '');
+    if (!animation) return { error: 'Each offer needs animation single or multi' };
+    const page = Number(row && row.insert_at_page);
+    if (!Number.isInteger(page) || page < 1 || page > 500) return { error: 'Each offer needs a page number' };
+    const products = Array.isArray(row.products) ? row.products.map(offerStockName).filter(Boolean) : [];
+    const unique = [...new Set(products)];
+    if (unique.length !== products.length) return { error: 'The same product cannot be picked twice on one animation' };
+    if (animation === 'single' && unique.length !== 1) return { error: 'A single animation needs one product' };
+    if (animation === 'multi' && (unique.length < 2 || unique.length > 8)) return { error: 'A multiple animation needs 2 to 8 products' };
+    offers.push({ animation, insert_at_page: page, products: unique });
+  }
+  return { mode, offers };
+}
+
+app.get('/api/wholesale/flyer/special-offers', async (req, res) => {
+  const modeRaw = String(req.query.mode || '').toLowerCase();
+  const mode = modeRaw === 'veg' ? 'VEG' : (modeRaw === 'whole' ? 'WHOLE' : '');
+  if (!mode) return res.status(400).json({ error: "mode must be 'whole' or 'veg'" });
+  try {
+    const offers = await withConnection(async conn => {
+      const result = await conn.execute(
+        `SELECT ANIMATION, INSERT_AT_PAGE, SORT_ORDER, PRODUCTS_JSON
+           FROM WHOLESALE_FLYER_OFFERS WHERE FLYER_MODE = :mode ORDER BY SORT_ORDER, OFFER_ID`,
+        { mode },
+        { fetchInfo: { PRODUCTS_JSON: { type: oracledb.STRING } } }
+      );
+      const rows = lower(result.rows);
+      const out = [];
+      for (const r of rows) {
+        let products = [];
+        try {
+          const text = typeof r.products_json === 'string' ? r.products_json : await clobToString(r.products_json);
+          const parsed = JSON.parse(text || '[]');
+          if (Array.isArray(parsed)) products = parsed.map(offerStockName).filter(Boolean);
+        } catch (_) { products = []; }
+        out.push({
+          animation: r.animation === 'multi' ? 'multi' : 'single',
+          insert_at_page: Number(r.insert_at_page),
+          products
+        });
+      }
+      return out;
+    });
+    res.json({ mode: mode.toLowerCase(), offers });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+app.post('/api/wholesale/flyer/special-offers', async (req, res) => {
+  const parsed = parseFlyerOffers(req.body || {});
+  if (parsed.error) return res.status(400).json({ error: parsed.error });
+  try {
+    const missing = await withConnection(async conn => {
+      const names = [...new Set(parsed.offers.flatMap(o => o.products))];
+      const absent = [];
+      for (const name of names) {
+        const found = await conn.execute(
+          `SELECT STOCK_NAME FROM WHOLESALE_OFFER_IMAGES WHERE STOCK_NAME = :name`,
+          { name }
+        );
+        if (!found.rows.length) absent.push(name);
+      }
+      if (absent.length) return absent;
+      await conn.execute(`DELETE FROM WHOLESALE_FLYER_OFFERS WHERE FLYER_MODE = :mode`, { mode: parsed.mode });
+      for (let i = 0; i < parsed.offers.length; i++) {
+        const offer = parsed.offers[i];
+        await conn.execute(
+          `INSERT INTO WHOLESALE_FLYER_OFFERS (FLYER_MODE, ANIMATION, INSERT_AT_PAGE, SORT_ORDER, PRODUCTS_JSON)
+           VALUES (:mode, :animation, :page, :sort, :products)`,
+          {
+            mode: parsed.mode,
+            animation: offer.animation,
+            page: offer.insert_at_page,
+            sort: i,
+            products: JSON.stringify(offer.products)
+          }
+        );
+      }
+      await conn.commit();
+      return [];
+    });
+    if (missing.length) return res.status(400).json({ error: 'Upload an image for ' + missing[0] + ' first' });
+    res.json({ ok: true, offers: parsed.offers });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+/* ---------------------------------------------------------
    PDF LIBRARY — uploadable flyers/documents with a public link
    Lets staff upload any number of named PDFs (e.g. the wholesale colour
    flyer, weekly offers) and get back a permanent public URL for each —
@@ -6386,11 +6687,8 @@ function shSyncKeyOk(req, res) {
 }
 async function shThumbDataUrl(row) {
   try {
-    if (row.thumb_data && Buffer.from(row.thumb_data).length) {
-      return 'data:image/jpeg;base64,' + Buffer.from(row.thumb_data).toString('base64');
-    }
     if (row.thumb_drive_file_id) {
-      const dl = await drivePhotos.download(row.thumb_drive_file_id);
+      const dl = await shReadPhotoFile(row.thumb_drive_file_id);
       if (!dl) return null;
       return 'data:' + (dl.mime || 'image/jpeg') + ';base64,' + dl.buffer.toString('base64');
     }
@@ -6399,13 +6697,13 @@ async function shThumbDataUrl(row) {
 }
 function shPhotoRel(value) {
   const clean = String(value || '').replace(/\\/g, '/').replace(/^\/+/, '');
-  if (!/^(camera|pulled|edited)\/[^/]+$/.test(clean) || clean.includes('..')) return '';
+  if (!/^(camera|pulled|edited|till|offers)\/[^/]+$/.test(clean) || clean.includes('..')) return '';
   return clean.slice(0, 400);
 }
 const SH_PC_COPY_MISS = 'The shop PC has not collected this picture yet. Leave the Hallan Woo Push task running, then try again.';
 async function shNotePcCopy(relPath) {
   const rel = shPhotoRel(relPath);
-  if (!rel || rel.includes(' - thumb')) return;
+  if (!rel) return;
   await withConnection(conn => conn.execute(
     `MERGE INTO PHOTO_MIRROR t USING (SELECT :p AS REL_PATH FROM dual) s ON (t.REL_PATH = s.REL_PATH)
      WHEN MATCHED THEN UPDATE SET t.REQUESTED_AT = SYSTIMESTAMP
@@ -6449,7 +6747,7 @@ async function shReadPhotoFile(relPath) {
     const got = await drivePhotos.download(rel);
     if (got) {
       await withConnection(conn => conn.execute(`DELETE FROM PHOTO_FETCH WHERE REL_PATH = :p`, { p: rel }, { autoCommit: true })).catch(() => {});
-      if (!rel.includes(' - thumb')) await drivePhotos.trash(rel);
+      await drivePhotos.trash(rel);
       return got;
     }
   }
@@ -7549,7 +7847,7 @@ app.get('/api/stock/shopify/content/:stockid', async (req, res) => {
     // the real front photo (small version) so the page can show "your photo" next to the tidied picture
     const front = await withConnection(async conn => {
       const rr = await conn.execute(
-        `SELECT THUMB_DATA, THUMB_DRIVE_FILE_ID, MIME FROM SHOPIFY_PHOTOS WHERE STOCKID = :id
+        `SELECT THUMB_DRIVE_FILE_ID, MIME FROM SHOPIFY_PHOTOS WHERE STOCKID = :id
           ORDER BY CASE ROLE WHEN 'front' THEN 0 ELSE 1 END, ID FETCH FIRST 1 ROWS ONLY`, { id });
       return lower(rr.rows)[0] || null;
     });
@@ -7594,7 +7892,7 @@ app.get('/api/stock/shopify/photos/:stockid', async (req, res) => {
   if (!Number.isFinite(id)) return res.status(400).json({ error: 'Bad stock id' });
   try {
     const rows = await withConnection(async conn => lower((await conn.execute(
-      `SELECT ID, ROLE, MIME, THUMB_DATA, THUMB_DRIVE_FILE_ID, CREATED_AT, CREATED_BY, SOURCE FROM SHOPIFY_PHOTOS WHERE STOCKID = :id
+      `SELECT ID, ROLE, MIME, THUMB_DRIVE_FILE_ID, CREATED_AT, CREATED_BY, SOURCE FROM SHOPIFY_PHOTOS WHERE STOCKID = :id
         ORDER BY CASE ROLE WHEN 'front' THEN 0 WHEN 'back' THEN 1 WHEN 'nutrition' THEN 2 WHEN 'side' THEN 3 ELSE 4 END, ID`, { id })).rows));
     // what the website import did for this product (the PowerShell sync writes it)
     let imp = null;
@@ -7636,26 +7934,31 @@ app.post('/api/stock/shopify/photos/:stockid', async (req, res) => {
     const role = SH_PHOTO_ROLES.includes(b.role) ? b.role : (Number(cnt.f) > 0 ? 'back' : 'front');
     const product = await shStockName(id);
     const fullName = drivePhotos.fileName(id, product, role, shPhotoExt(mime));
+    const thumbName = drivePhotos.fileName(id, product, role + ' - thumb', '.jpg');
     const full = await drivePhotos.uploadBuffer({ folder: 'camera', filename: fullName, mime, buffer: buf });
+    const thumbFile = await drivePhotos.uploadBuffer({ folder: 'camera', filename: thumbName, mime: 'image/jpeg', buffer: thumb });
     let photoId = null;
     try {
       const ins = await withConnection(async conn => conn.execute(
-        `INSERT INTO SHOPIFY_PHOTOS (STOCKID, ROLE, MIME, CREATED_BY, DRIVE_FILE_ID, DRIVE_NAME, THUMB_DATA)
-         VALUES (:id, :role, :mime, :byu, :fid, :dname, :thumb) RETURNING ID INTO :oid`,
-        { id, role, mime, byu: by, fid: full.id, dname: fullName, thumb: { val: thumb, type: oracledb.BLOB },
+        `INSERT INTO SHOPIFY_PHOTOS (STOCKID, ROLE, MIME, CREATED_BY, DRIVE_FILE_ID, THUMB_DRIVE_FILE_ID, DRIVE_NAME)
+         VALUES (:id, :role, :mime, :byu, :fid, :tid, :dname) RETURNING ID INTO :oid`,
+        { id, role, mime, byu: by, fid: full.id, tid: thumbFile.id, dname: fullName,
           oid: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT } },
         { autoCommit: true }));
       photoId = Number(ins.outBinds.oid[0]);
       await shNotePcCopy(full.id);
-      if (!(await shWaitForPc(full.id))) {
+      await shNotePcCopy(thumbFile.id);
+      if (!(await shWaitForPc(full.id)) || !(await shWaitForPc(thumbFile.id))) {
         await withConnection(conn => conn.execute(`DELETE FROM SHOPIFY_PHOTOS WHERE ID = :pid`, { pid: photoId }, { autoCommit: true }));
         await shDropUncopied(full.id);
+        await shDropUncopied(thumbFile.id);
         return res.status(503).json({ error: SH_PC_COPY_MISS });
       }
       res.json({ ok: true, id: photoId, role });
     } catch (e) {
       if (photoId) await withConnection(conn => conn.execute(`DELETE FROM SHOPIFY_PHOTOS WHERE ID = :pid`, { pid: photoId }, { autoCommit: true })).catch(() => {});
       await shDropUncopied(full.id);
+      await shDropUncopied(thumbFile.id);
       throw e;
     }
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
@@ -7738,20 +8041,16 @@ async function shMigrateOnePhoto(photoId) {
   const folder = row.source === 'website' ? 'pulled' : 'camera';
   const fullName = drivePhotos.fileName(row.stockid, row.name || '', row.role || 'photo', shPhotoExt(row.mime));
   const full = await drivePhotos.uploadBuffer({ folder, filename: fullName, mime: row.mime || 'image/jpeg', buffer: Buffer.from(row.image_data) });
-  let thumbBuf = row.thumb_data && row.thumb_data.length ? Buffer.from(row.thumb_data) : null;
-  if (!thumbBuf && sharpLib) {
-    try { thumbBuf = await sharpLib(Buffer.from(row.image_data)).resize(420, 420, { fit: 'inside' }).jpeg({ quality: 80 }).toBuffer(); }
-    catch (_) { thumbBuf = null; }
-  }
+  const thumbPath = folder + '/' + drivePhotos.fileName(row.stockid, row.name || '', (row.role || 'photo') + ' - thumb', '.jpg');
   await shNotePcCopy(full.id);
   if (!(await shWaitForPc(full.id))) {
     await shDropUncopied(full.id);
     return false;
   }
   const updated = await withConnection(conn => conn.execute(
-    `UPDATE SHOPIFY_PHOTOS SET DRIVE_FILE_ID = :fid, DRIVE_NAME = :dname, IMAGE_DATA = NULL, THUMB_DATA = :thumb
+    `UPDATE SHOPIFY_PHOTOS SET DRIVE_FILE_ID = :fid, THUMB_DRIVE_FILE_ID = :tid, DRIVE_NAME = :dname, IMAGE_DATA = NULL, THUMB_DATA = NULL
       WHERE ID = :id AND DRIVE_FILE_ID IS NULL`,
-    { fid: full.id, dname: fullName, thumb: thumbBuf ? { val: thumbBuf, type: oracledb.BLOB } : null, id: photoId },
+    { fid: full.id, tid: thumbPath, dname: fullName, id: photoId },
     { autoCommit: true }));
   if (!updated.rowsAffected) return false;
   return true;
@@ -7832,33 +8131,39 @@ app.post('/api/internal/woo/website-photo', async (req, res) => {
   const mime = ['image/jpeg', 'image/png', 'image/webp'].includes(b.mime) ? b.mime : 'image/jpeg';
   if (!Number.isFinite(id) || !role) return res.status(400).json({ error: 'stockid and role are required' });
   const relGiven = shPhotoRel(b.relPath);
+  const thumbGiven = shPhotoRel(b.thumbPath);
   const buf = b.imageBase64 ? Buffer.from(String(b.imageBase64), 'base64') : null;
   let thumb = b.thumbBase64 ? Buffer.from(String(b.thumbBase64), 'base64') : null;
-  let full = null, noteCopy = false, photoId = null;
+  let full = null, thumbId = '', noteCopy = false, photoId = null;
   try {
-    if (relGiven && thumb && thumb.length >= 200) {
+    if (relGiven && thumbGiven) {
       full = { id: relGiven, name: relGiven.split('/')[1] };
+      thumbId = thumbGiven;
     } else {
       if (!buf || buf.length < 1000) return res.status(400).json({ error: 'That photo is empty or unreadable' });
       if (!thumb || thumb.length < 500) thumb = buf;
       const product = await shStockName(id);
       const fullName = drivePhotos.fileName(id, product, role, shPhotoExt(mime));
+      const thumbName = drivePhotos.fileName(id, product, role + ' - thumb', '.jpg');
       full = await drivePhotos.uploadBuffer({ folder: 'pulled', filename: fullName, mime, buffer: buf });
       noteCopy = true;
+      const thumbFile = await drivePhotos.uploadBuffer({ folder: 'pulled', filename: thumbName, mime: 'image/jpeg', buffer: thumb });
+      thumbId = thumbFile.id;
     }
     const ins = await withConnection(conn => conn.execute(
-      `INSERT INTO SHOPIFY_PHOTOS (STOCKID, ROLE, MIME, CREATED_BY, SOURCE, SRC_URL, DRIVE_FILE_ID, DRIVE_NAME, THUMB_DATA)
-       VALUES (:id, :role, :mime, 'Website (WordPress)', 'website', :src, :fid, :dname, :thumb) RETURNING ID INTO :oid`,
-      { id, role, mime, src: shStr(b.srcUrl || '', 1000) || null, fid: full.id, dname: full.name,
-        thumb: { val: thumb, type: oracledb.BLOB },
+      `INSERT INTO SHOPIFY_PHOTOS (STOCKID, ROLE, MIME, CREATED_BY, SOURCE, SRC_URL, DRIVE_FILE_ID, THUMB_DRIVE_FILE_ID, DRIVE_NAME)
+       VALUES (:id, :role, :mime, 'Website (WordPress)', 'website', :src, :fid, :tid, :dname) RETURNING ID INTO :oid`,
+      { id, role, mime, src: shStr(b.srcUrl || '', 1000) || null, fid: full.id, tid: thumbId, dname: full.name,
         oid: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT } },
       { autoCommit: true }));
     photoId = Number(ins.outBinds.oid[0]);
     if (noteCopy) {
       await shNotePcCopy(full.id);
-      if (!(await shWaitForPc(full.id))) {
+      await shNotePcCopy(thumbId);
+      if (!(await shWaitForPc(full.id)) || !(await shWaitForPc(thumbId))) {
         await withConnection(conn => conn.execute(`DELETE FROM SHOPIFY_PHOTOS WHERE ID = :pid`, { pid: photoId }, { autoCommit: true }));
         await shDropUncopied(full.id);
+        await shDropUncopied(thumbId);
         return res.status(503).json({ error: SH_PC_COPY_MISS });
       }
     }
@@ -7866,6 +8171,7 @@ app.post('/api/internal/woo/website-photo', async (req, res) => {
   } catch (e) {
     if (photoId) await withConnection(conn => conn.execute(`DELETE FROM SHOPIFY_PHOTOS WHERE ID = :pid`, { pid: photoId }, { autoCommit: true })).catch(() => {});
     if (noteCopy && full) await shDropUncopied(full.id);
+    if (noteCopy && thumbId) await shDropUncopied(thumbId);
     console.error(e);
     res.status(500).json({ error: e.message });
   }
@@ -7943,7 +8249,7 @@ app.post('/api/internal/photos/mirrored', async (req, res) => {
   const rel = shPhotoRel(req.body && req.body.path);
   if (!rel) return res.status(400).json({ error: 'Bad picture path' });
   try {
-    if (!rel.includes(' - thumb')) await drivePhotos.trash(rel);
+    await drivePhotos.trash(rel);
     await withConnection(conn => conn.execute(`DELETE FROM PHOTO_MIRROR WHERE REL_PATH = :p`, { p: rel }, { autoCommit: true }));
     res.json({ ok: true });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
@@ -12414,7 +12720,7 @@ async function enrichWithWholesaleMeta(conn, items) {
     `SELECT s.STOCKID, s.QUANTITY, d.NAME AS DEPT_NAME, wp.DEPARTMENT_NAME AS WHOLESALE_DEPT_NAME,
             CASE WHEN wp.VATID = 1 AND wp.PRICE_VAT = 0 THEN wp.PRICE_NET / 1.2 ELSE wp.PRICE_NET END AS PRICE_NET,
             wp.VATID,
-            CASE WHEN si.STOCKID IS NOT NULL AND si.IMAGEDATA IS NOT NULL THEN 1 ELSE 0 END AS HAS_IMAGE
+            CASE WHEN si.STOCKID IS NOT NULL THEN 1 ELSE 0 END AS HAS_IMAGE
      FROM VESTOCK s
      LEFT JOIN VEDEPTS d ON d.DEPTID = s.DEPTID
      LEFT JOIN WHOLESALE_PRICING wp ON UPPER(TRIM(wp.STOCK_NAME)) = UPPER(TRIM(s.NAME))
@@ -12448,20 +12754,15 @@ async function enrichWithWholesaleMeta(conn, items) {
 //      Cached hard since MD5HASH-driven sync means the same bytes only ever
 //      change when the actual photo does. ----
 app.get('/api/stock-images/:stockid', async (req, res) => {
+  const id = Number(req.params.stockid);
+  if (!Number.isFinite(id)) return res.status(404).end();
   try {
-    const row = await withConnection(async conn => {
-      const result = await conn.execute(
-        `SELECT IMAGEDATA, MD5HASH FROM STOCK_IMAGES WHERE STOCKID = :stockid`,
-        { stockid: req.params.stockid }
-      );
-      return result.rows.length ? result.rows[0] : null;
-    });
-    if (!row || !row.IMAGEDATA) return res.status(404).end();
-    if (row.MD5HASH) res.set('ETag', '"' + row.MD5HASH + '"');
-    res.set('Content-Type', 'image/jpeg');
-    res.set('Cache-Control', 'public, max-age=604800, immutable');
-    res.send(row.IMAGEDATA);
-  } catch (e) { console.error(e); res.status(500).end(); }
+    const got = await shReadPhotoFile('till/' + id + '.jpg');
+    if (!got) return res.status(404).end();
+    res.set('Content-Type', got.mime || 'image/jpeg');
+    res.set('Cache-Control', 'public, max-age=300');
+    res.send(got.buffer);
+  } catch (e) { console.error(e); res.status(404).end(); }
 });
 
 app.get('/api/restaurant/order/week', restaurantAuthMiddleware, async (req, res) => {
@@ -15991,6 +16292,7 @@ initPool()
     await ensureWholesaleWhatsappScheduleTable();
     await ensureWholesaleWaFlyerPrefs();
     await ensureWholesaleFlyerWebpageScheduleTable();
+    await ensureWholesaleOfferTables();
     // Closes off any WhatsApp schedule left mid-send by a restart/redeploy —
     // see recoverStaleWholesaleWhatsappRuns. Best-effort: a hiccup here must
     // never stop the server from starting.

@@ -1,11 +1,11 @@
-// Product pictures live in the shop PC OneDrive folder (camera, pulled, edited).
+// Product pictures live in the shop PC OneDrive folder (camera, pulled, edited, till, offers).
 // On the API, PHOTO_DIR is only a short-term handoff. When it is unset, the
 // operating-system temporary directory is used, so a free Render service needs no disk.
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-const FOLDERS = new Set(['camera', 'pulled', 'edited']);
+const FOLDERS = new Set(['camera', 'pulled', 'edited', 'till', 'offers']);
 
 function configured() {
   return true;
@@ -23,7 +23,7 @@ function assertFolder(name) {
 
 function safeRel(rel) {
   const clean = String(rel || '').replace(/\\/g, '/').replace(/^\/+/, '');
-  if (!/^(camera|pulled|edited)\/[^/]+$/.test(clean) || clean.includes('..')) throw new Error('Bad picture path');
+  if (!/^(camera|pulled|edited|till|offers)\/[^/]+$/.test(clean) || clean.includes('..')) throw new Error('Bad picture path');
   const full = path.resolve(rootDir(), ...clean.split('/'));
   const relToRoot = path.relative(rootDir(), full);
   if (relToRoot.startsWith('..') || path.isAbsolute(relToRoot)) throw new Error('Bad picture path');
