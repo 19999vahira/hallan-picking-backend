@@ -3356,7 +3356,8 @@ app.get('/api/wholesale/offer-images/file', async (req, res) => {
       return lower(result.rows)[0] || null;
     });
     if (!row) return res.status(404).json({ error: 'No picture for that product' });
-    const rel = wantThumb && row.thumb_drive_file_id ? row.thumb_drive_file_id : row.drive_file_id;
+    const stored = wantThumb && row.thumb_drive_file_id ? row.thumb_drive_file_id : row.drive_file_id;
+    const rel = offerPcPath(stored);
     const got = await shReadPhotoFile(rel);
     if (!got) return res.status(404).json({ error: 'That picture is not available yet' });
     res.json({ stock_name: row.stock_name, mime: got.mime || row.mime || 'image/jpeg', data: got.buffer.toString('base64') });
@@ -6700,6 +6701,11 @@ function shPhotoRel(value) {
   const clean = String(value || '').replace(/\\/g, '/').replace(/^\/+/, '');
   if (!/^(camera|pulled|edited|till|offers)\/[^/]+$/.test(clean) || clean.includes('..')) return '';
   return clean.slice(0, 400);
+}
+function offerPcPath(value) {
+  const clean = shPhotoRel(value);
+  if (clean.startsWith('offers/')) return 'edited/' + clean.slice('offers/'.length);
+  return clean;
 }
 const SH_PC_COPY_MISS = 'The shop PC has not collected this picture yet. Leave the Hallan Woo Push task running, then try again.';
 async function shNotePcCopy(relPath) {
