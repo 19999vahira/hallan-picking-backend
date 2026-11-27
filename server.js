@@ -199,6 +199,30 @@ async function ensurePortalTrustedDevices() {
     }
   }
 }
+
+// Remembered rota browsers. The secret itself is never stored.
+// Created on boot; ORA-00955 means an earlier boot already made the table.
+// Separate from PORTAL_TRUSTED_DEVICES so a picking-sheets secret cannot
+// sign a person into the rota.
+async function ensureStaffTrustedDevices() {
+  const statements = [
+    `CREATE TABLE STAFF_TRUSTED_DEVICES (
+       DEVICE_ID      NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+       EMPLOYEE_ID    VARCHAR2(50) NOT NULL,
+       SECRET_HASH    VARCHAR2(64) NOT NULL,
+       TOKEN_VERSION  NUMBER DEFAULT 0 NOT NULL,
+       CREATED_AT     TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+       LAST_USED_AT   TIMESTAMP
+     )`
+  ];
+  for (const sql of statements) {
+    try {
+      await withConnection(conn => conn.execute(sql, {}, { autoCommit: true }));
+    } catch (e) {
+      if (e.errorNum !== 955) console.error('[staff-trusted-devices] schema error:', e.message);
+    }
+  }
+}
  
 /* ---------------------------------------------------------
    STEP 1: Unpack the wallet (sent as base64 env var) to disk
@@ -11106,12 +11130,15 @@ app.get('/api/staff/health', (req, res) => res.json({ status: 'ok', area: 'staff
    STAFF LOGIN 2FA (email code) — same two-step pattern as the Portal
    login above (PORTAL_USERS / PORTAL_LOGIN_OTP): step 1 checks the
    password and, if correct, emails a 6-digit code instead of handing
-   back a token straight away; step 2 (/api/staff/login/verify) checks
-   that code and only then issues the JWT. This applies uniformly to
-   /api/staff/login, /api/staff/signup and /api/staff/forgot-password —
-   all three now end by calling beginStaffOtp() instead of signing a
-   token directly, so there is exactly one place (verify, below) that
-   ever hands out a Rota session.
+   back a token straight away. A browser that already chose "remember
+   this device" on the rota may also send that device secret; when the
+   password matches and the secret matches, this step returns the staff
+   JWT and does not send a new email. The secret alone is not a session.
+   step 2 (/api/staff/login/verify) checks the emailed code and issues
+   the JWT for every browser that is not remembered. Signup and
+   forgot-password still always end in beginStaffOtp() and never accept
+   a device secret. A request with no device secret follows the email
+   path, which is what the staff portal sends.
 
    staff_employees already has an EMAIL column (used elsewhere in the
    Staff Portal), so no schema change is needed there — this reuses
@@ -11223,9 +11250,39 @@ function issueStaffToken(emp, tokenVersion) {
   };
 }
 
-// ---- Login, step 1: { employeeId, password } -> emails a 6-digit code.
-// Role comes entirely from the employee's real department on file —
-// nothing about role or department is ever asked at login. ----
+// True only when this secret was issued for this employee and the
+// password has not changed since (TOKEN_VERSION). A miss, or a request
+// that presents no device, falls through to the email code.
+async function consumeTrustedStaffDevice(conn, employeeId, tokenVersion, device) {
+  try {
+    const result = await conn.execute(
+      `SELECT DEVICE_ID, SECRET_HASH, NVL(TOKEN_VERSION, 0) AS TOKEN_VERSION
+         FROM STAFF_TRUSTED_DEVICES
+        WHERE DEVICE_ID = :deviceId AND EMPLOYEE_ID = :employeeId`,
+      { deviceId: device.deviceId, employeeId }
+    );
+    const row = lower(result.rows)[0];
+    if (!row) return false;
+    if (Number(row.token_version) !== Number(tokenVersion || 0)) return false;
+    if (!deviceSecretMatches(row.secret_hash, device.deviceSecret)) return false;
+    await conn.execute(
+      `UPDATE STAFF_TRUSTED_DEVICES SET LAST_USED_AT = CURRENT_TIMESTAMP WHERE DEVICE_ID = :deviceId`,
+      { deviceId: row.device_id },
+      { autoCommit: true }
+    );
+    return true;
+  } catch (e) {
+    console.error('staff trusted device check failed', e);
+    try { await conn.rollback(); } catch (rollbackErr) { /* the email path still has to run */ }
+    return false;
+  }
+}
+
+// ---- Login, step 1: { employeeId, password, deviceId?, deviceSecret? }
+// -> emails a 6-digit code, unless this browser presents a device secret
+// issued after an earlier code for this same employee. Role comes
+// entirely from the employee's real department on file — nothing about
+// role or department is ever asked at login. ----
 app.post('/api/staff/login', async (req, res) => {
   const { employeeId, password } = req.body || {};
   if (!employeeId || !password) {
@@ -11266,6 +11323,21 @@ app.post('/api/staff/login', async (req, res) => {
         }
       }
       if (!passwordOk) return { ok: false, error: 'Incorrect password' };
+
+      // No device fields: this is the staff-portal login, and every rota
+      // login on a browser that has not been remembered. Leave that path
+      // on the emailed code.
+      const device = presentedPortalDevice(req.body);
+      if (device) {
+        const tvRs = await conn.execute(
+          `SELECT NVL(token_version, 0) AS token_version FROM staff_auth WHERE employee_id = :id`,
+          { id: employeeId }
+        );
+        const tv = tvRs.rows.length ? Number(lower(tvRs.rows)[0].token_version) : 0;
+        if (await consumeTrustedStaffDevice(conn, employeeId, tv, device)) {
+          return issueStaffToken(emp, tv);
+        }
+      }
 
       return beginStaffOtp(conn, emp);
     });
@@ -11367,6 +11439,31 @@ app.post('/api/staff/login/verify', async (req, res) => {
   } catch (err) {
     console.error('staff login verify error', err);
     res.status(500).json({ ok: false, error: 'Verification failed, please try again' });
+  }
+});
+
+// Issued only after a staff session exists, which itself exists only after
+// an emailed code (or a device secret that was issued after one). The raw
+// secret is returned once. The table keeps the SHA-256 hash.
+app.post('/api/staff/devices/remember', staffAuthMiddleware, async (req, res) => {
+  const secret = crypto.randomBytes(32).toString('hex');
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `INSERT INTO STAFF_TRUSTED_DEVICES (EMPLOYEE_ID, SECRET_HASH, TOKEN_VERSION)
+       VALUES (:employeeId, :secretHash, :tv)
+       RETURNING DEVICE_ID INTO :deviceId`,
+      {
+        employeeId: req.staffUser.employeeId,
+        secretHash: hashDeviceSecret(secret),
+        tv: Number(req.staffUser.tv || 0),
+        deviceId: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT }
+      },
+      { autoCommit: true }
+    ));
+    res.json({ ok: true, deviceId: result.outBinds.deviceId[0], deviceSecret: secret });
+  } catch (e) {
+    console.error('staff remember device error', e);
+    res.status(500).json({ ok: false, error: 'Could not remember this device' });
   }
 });
 
@@ -16297,6 +16394,7 @@ initPool()
     await ensureStaffHolidayTables();
     await ensureTokenVersionColumns();
     await ensurePortalTrustedDevices();
+    await ensureStaffTrustedDevices();
     await ensureWholesaleCsvScheduleTables();
     await ensureWholesaleWhatsappScheduleTable();
     await ensureWholesaleWaFlyerPrefs();
