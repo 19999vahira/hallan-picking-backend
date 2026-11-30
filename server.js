@@ -5681,11 +5681,12 @@ app.get('/api/stock/woo/queue/status', async (req, res) => {
 //    SHOPIFY_PRICE_MODE       gross (default: adds VAT to VAT-rated items) | net (send price as stored)
 //    SHOPIFY_VAT_RATE         default 0.2
 //    SHOPIFY_VENDOR           vendor name to put on new products (blank = Shopify's default)
-//    SHOPIFY_SYNC_STOCK       1 = also push stock quantity (needs SHOPIFY_LOCATION_ID + write_inventory scope)
+//    SHOPIFY_SYNC_STOCK       default on. Set 0 to stop pushing stock quantity.
+//                             Needs SHOPIFY_LOCATION_ID + write_inventory scope.
 //    SHOPIFY_LOCATION_ID      numeric location id (Shopify admin > Settings > Locations > click the location > number in the URL)
 //    SHOPIFY_CACHE_MINUTES    default 10 — how long the Shopify product list is cached
-//    SHOPIFY_STOCK_SYNC_MINUTES   default 5 — how often changed stock is pushed to Shopify in the
-//                                 background (only runs when SHOPIFY_SYNC_STOCK=1 and SHOPIFY_LOCATION_ID is set).
+//    SHOPIFY_STOCK_SYNC_MINUTES   default 10 — how often changed stock is pushed to Shopify in the
+//                                 background (only runs when stock sync is on and SHOPIFY_LOCATION_ID is set).
 //                                 0 = background sync off (stock then only goes out when a product is pushed)
 //    SHOPIFY_STOCK_FULL_SYNC_HOURS  default 6 — every this many hours ALL linked products are re-sent, not just
 //                                 the changed ones, to correct any drift (0 = never)
@@ -5731,7 +5732,11 @@ const SHOPIFY_VAT_RATE = (() => {
   return process.env.SHOPIFY_VAT_RATE && isFinite(n) && n >= 0 ? n : 0.2;
 })();
 const SHOPIFY_VENDOR = (process.env.SHOPIFY_VENDOR || '').trim();
-const SHOPIFY_SYNC_STOCK = ['1', 'true', 'yes'].includes(String(process.env.SHOPIFY_SYNC_STOCK || '').trim().toLowerCase());
+const SHOPIFY_SYNC_STOCK = (() => {
+  const raw = process.env.SHOPIFY_SYNC_STOCK;
+  const v = (raw === undefined || String(raw).trim() === '') ? '1' : String(raw).trim().toLowerCase();
+  return !['0', 'false', 'no', 'off'].includes(v);
+})();
 const SHOPIFY_LOCATION_GID = (() => {
   const v = (process.env.SHOPIFY_LOCATION_ID || '').trim();
   if (!v) return '';
@@ -5741,7 +5746,7 @@ const SH_CACHE_MS = Math.max(1, Number(process.env.SHOPIFY_CACHE_MINUTES) || 10)
 const SH_MAX_PUSH_PER_REQUEST = 25;
 const SH_STOCK_SYNC_MS = (() => {
   const raw = process.env.SHOPIFY_STOCK_SYNC_MINUTES;
-  const n = (raw === undefined || raw === '') ? 5 : Number(raw);
+  const n = (raw === undefined || raw === '') ? 10 : Number(raw);
   return isFinite(n) && n > 0 ? Math.max(1, n) * 60 * 1000 : 0;
 })();
 const SH_STOCK_FULL_SYNC_MS = (() => {
@@ -6054,7 +6059,22 @@ const SH_VARIANTS_BULK_UPDATE = `mutation($productId:ID!,$variants:[ProductVaria
     userErrors{ field message }
   }
 }`;
-const SH_INVENTORY_SET = `mutation($input:InventorySetQuantitiesInput!){
+function shApiAtLeast(version) {
+  const months = s => {
+    const m = String(s || '').match(/^(\d{4})-(\d{2})/);
+    return m ? Number(m[1]) * 12 + Number(m[2]) : 0;
+  };
+  return months(SHOPIFY_API_VERSION) >= months(version);
+}
+// 2026-04 rejects ignoreCompareQuantity and requires changeFromQuantity plus an idempotency key.
+const SH_INVENTORY_SET = shApiAtLeast('2026-04')
+  ? `mutation($input:InventorySetQuantitiesInput!,$idempotencyKey:String!){
+  inventorySetQuantities(input:$input) @idempotent(key:$idempotencyKey){
+    inventoryAdjustmentGroup{ id }
+    userErrors{ field message }
+  }
+}`
+  : `mutation($input:InventorySetQuantitiesInput!){
   inventorySetQuantities(input:$input){
     inventoryAdjustmentGroup{ id }
     userErrors{ field message }
@@ -6154,10 +6174,9 @@ async function shPushOne(r, by, opts) {
     else if (!inventoryItemId) warning = 'Stock not sent: Shopify returned no inventory item';
     else {
       try {
-        const inv = (await shGraphQL(SH_INVENTORY_SET, { input: {
-          name: 'available', reason: 'correction', ignoreCompareQuantity: true,
-          quantities: [{ inventoryItemId, locationId: SHOPIFY_LOCATION_GID, quantity: p.qty }]
-        } })).inventorySetQuantities;
+        const inv = (await shGraphQL(SH_INVENTORY_SET, shInventorySetVars(
+          shSetQuantitiesInput([{ iid: inventoryItemId, qty: p.qty }])
+        ))).inventorySetQuantities;
         if (inv.userErrors && inv.userErrors.length) warning = 'Stock not sent: ' + shUserErrors(inv.userErrors);
         else qtySent = p.qty;
       } catch (e) { warning = 'Stock not sent: ' + e.message; }
@@ -6202,15 +6221,26 @@ const SH_INVENTORY_ACTIVATE = `mutation($itemId:ID!,$locationId:ID!){
 }`;
 
 function shSetQuantitiesInput(items) {
-  return { name: 'available', reason: 'correction', ignoreCompareQuantity: true,
-           quantities: items.map(i => ({ inventoryItemId: i.iid, locationId: SHOPIFY_LOCATION_GID, quantity: i.qty })) };
+  const input = {
+    name: 'available', reason: 'correction',
+    quantities: items.map(i => {
+      const row = { inventoryItemId: i.iid, locationId: SHOPIFY_LOCATION_GID, quantity: i.qty };
+      if (shApiAtLeast('2026-04')) row.changeFromQuantity = null;
+      return row;
+    })
+  };
+  if (!shApiAtLeast('2026-04')) input.ignoreCompareQuantity = true;
+  return input;
+}
+function shInventorySetVars(input) {
+  return shApiAtLeast('2026-04') ? { input, idempotencyKey: crypto.randomUUID() } : { input };
 }
 
 // Sends one batch. Returns { ok: [items], failed: [{item, error}] }. If a batch is rejected as a whole
 // (one bad product spoils it), each product is retried on its own so the good ones still go through.
 async function shSendStockBatch(items) {
   try {
-    const inv = (await shGraphQL(SH_INVENTORY_SET, { input: shSetQuantitiesInput(items) })).inventorySetQuantities;
+    const inv = (await shGraphQL(SH_INVENTORY_SET, shInventorySetVars(shSetQuantitiesInput(items)))).inventorySetQuantities;
     if (!(inv.userErrors && inv.userErrors.length)) return { ok: items, failed: [] };
     if (items.length === 1) return { ok: [], failed: [{ item: items[0], error: shUserErrors(inv.userErrors), fixable: true }] };
   } catch (e) {
@@ -6314,7 +6344,7 @@ async function shSyncStockOnce(opts) {
 // Called once from the boot sequence. Never throws; never blocks startup.
 function startShopifyStockSync() {
   if (!shConfigured()) return console.log('[shopify] stock sync not started: Shopify is not configured');
-  if (!SHOPIFY_SYNC_STOCK) return console.log('[shopify] stock sync not started: SHOPIFY_SYNC_STOCK is not 1');
+  if (!SHOPIFY_SYNC_STOCK) return console.log('[shopify] stock sync not started: SHOPIFY_SYNC_STOCK is off');
   if (!SHOPIFY_LOCATION_GID) return console.log('[shopify] stock sync not started: SHOPIFY_LOCATION_ID is not set');
   if (!SH_STOCK_SYNC_MS) return console.log('[shopify] stock sync not started: SHOPIFY_STOCK_SYNC_MINUTES is 0');
   shStockSync.enabled = true;
@@ -16771,7 +16801,7 @@ initPool()
     setInterval(pollWholesaleWhatsappSchedules, WHOLESALE_WA_SCHEDULE_POLL_MS);
     // Wholesale flyer webpage publish schedule runner — same reasoning as above.
     setInterval(pollWholesaleFlyerWebpageSchedules, WHOLESALE_FLYER_WEB_SCHEDULE_POLL_MS);
-    // Shopify continuous stock sync (EPOS quantity -> Shopify). Needs SHOPIFY_SYNC_STOCK=1 + SHOPIFY_LOCATION_ID.
+    // Shopify continuous stock sync (EPOS quantity -> Shopify). On unless SHOPIFY_SYNC_STOCK=0. Needs SHOPIFY_LOCATION_ID.
     startShopifyStockSync();
     // Shopify automation worker (Stock Info > Shopify > supplier > Automate)
     startShopifyAutomation();
