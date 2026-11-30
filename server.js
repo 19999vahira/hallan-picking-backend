@@ -1241,7 +1241,8 @@ app.get('/api/stock/barcode/:code', async (req, res) => {
  
 /* ---------------------------------------------------------
    STOCK INFO: one search box, barcode or name, returns
-   Stock Name / Barcode / Location / In Stock in one shot.
+   Stock Name / Barcode / Location / In Stock / retail Price in one shot.
+   Price is PRICEID 1 (retail) only. Cost and wholesale prices are not selected.
    "Location" is pulled from LOCATION_ROW_ITEMS (see the
    Store Locations section below) if the item has been filed
    in a zone/shelf/row; otherwise it comes back blank.
@@ -1311,7 +1312,9 @@ app.get('/api/stock/info', async (req, res) => {
                    JOIN LOCATION_SHELVES sh ON sh.SHELF_ID = a.SHELF_ID
                    JOIN LOCATION_ZONES z ON z.ZONE_ID = sh.ZONE_ID
                    WHERE li.STOCKID IS NULL AND li.ITEM_NAME = s.NAME)
-                ) AS LOCATIONS
+                ) AS LOCATIONS,
+                (SELECT MAX(p.PRICE_NET) FROM STOCK_PRICES p
+                 WHERE p.STOCKID = s.STOCKID AND p.PRICEID = 1) AS RETAIL_PRICE
          FROM VESTOCK s
          WHERE s.STOCKID IN (${idPlaceholders})`,
         idBinds
