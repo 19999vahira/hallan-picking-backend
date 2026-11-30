@@ -5961,6 +5961,7 @@ const SH_STOCK_SELECT = `
          NVL(ct.COMPLETED, 0) AS SH_COMPLETED,
          NVL(ct.DO_LATER, 0) AS SH_LATER,
          NVL(ct.FINISHED, 0) AS SH_FINISHED,
+         NVL(ct.IN_GENERATE, 0) AS SH_GENERATE,
          CASE WHEN NVL(DBMS_LOB.GETLENGTH(ct.DESCRIPTION), 0) > 0 AND (NVL(DBMS_LOB.GETLENGTH(ct.IMAGE_DATA), 0) > 0 OR ct.IMAGE_DRIVE_FILE_ID IS NOT NULL) AND ct.IMAGE_SOURCE IS NOT NULL THEN 1 ELSE 0 END AS CONTENT_READY,
          NVL(ct.NEEDS_REVIEW, 0) AS CONTENT_REVIEW,
          ct.IMAGE_SOURCE,
@@ -6404,6 +6405,7 @@ app.get('/api/stock/shopify/items', async (req, res) => {
         sh_completed: Number(r.sh_completed) === 1,
         sh_later: Number(r.sh_later) === 1,
         sh_finished: Number(r.sh_finished) === 1,
+        sh_generate: Number(r.sh_generate) === 1,
         linked: !!r.shopify_variant_id,
         last_pushed_at: r.last_pushed_at,
         shopify_status: st.shopify_status, shopify_url: st.shopify_url,
@@ -6437,10 +6439,10 @@ app.get('/api/stock/shopify/thumbs', async (req, res) => {
   if (!ids.length) return res.status(400).json({ error: 'ids is required (comma-separated stock ids)' });
   if (ids.length > 120) return res.status(400).json({ error: 'At most 120 ids per request' });
   try {
-    const thumbs = await shAutoThumbs(ids);
+    const got = await shListThumbs(ids);
     const out = {};
-    ids.forEach(id => { if (thumbs.has(id)) out[id] = thumbs.get(id); });
-    res.json({ thumbs: out });
+    ids.forEach(id => { if (got.out.has(id)) out[id] = got.out.get(id); });
+    res.json({ thumbs: out, pending: got.pending });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
@@ -6546,11 +6548,14 @@ async function ensureShopifyContentTable() {
     `ALTER TABLE SHOPIFY_CONTENT ADD (FINISHED NUMBER(1) DEFAULT 0 NOT NULL)`,
     `ALTER TABLE SHOPIFY_CONTENT ADD (IMAGE_DRIVE_FILE_ID VARCHAR2(400))`,
     `ALTER TABLE SHOPIFY_CONTENT ADD (EDITED_DRIVE_FILE_ID VARCHAR2(400))`,
-    `ALTER TABLE SHOPIFY_CONTENT ADD (IMAGE_DRIVE_NAME VARCHAR2(400))`
+    `ALTER TABLE SHOPIFY_CONTENT ADD (IMAGE_DRIVE_NAME VARCHAR2(400))`,
+    `ALTER TABLE SHOPIFY_CONTENT ADD (IN_GENERATE NUMBER(1) DEFAULT 0 NOT NULL)`
   ]) {
     try { await withConnection(conn => conn.execute(sql, [], { autoCommit: true })); }
     catch (e) { if (e.errorNum !== 1430) console.error('[shopify] SHOPIFY_CONTENT alter error:', e.message); }
   }
+  try { await withConnection(conn => conn.execute(`ALTER TABLE SHOPIFY_CONTENT DROP COLUMN PORTAL_JPEG`, [], { autoCommit: true })); }
+  catch (e) { if (e.errorNum !== 904) console.error('[shopify] SHOPIFY_CONTENT drop PORTAL_JPEG:', e.message); }
   // The photos taken with the camera button (front / back / nutrition panel ...)
   try {
     await withConnection(conn => conn.execute(
@@ -6713,11 +6718,18 @@ function shSyncKeyOk(req, res) {
 }
 async function shThumbDataUrl(row) {
   try {
-    if (row.thumb_drive_file_id) {
-      const dl = await shReadPhotoFile(row.thumb_drive_file_id);
-      if (!dl) return null;
-      return 'data:' + (dl.mime || 'image/jpeg') + ';base64,' + dl.buffer.toString('base64');
+    const rel = row.thumb_drive_file_id || row.drive_file_id;
+    if (!rel) return null;
+    const dl = await drivePhotos.download(rel);
+    if (dl && dl.buffer) {
+      const jpeg = await shPortalJpeg(dl.buffer);
+      const body = jpeg || dl.buffer;
+      const mime = jpeg ? 'image/jpeg' : (dl.mime || 'image/jpeg');
+      const url = 'data:' + mime + ';base64,' + Buffer.from(body).toString('base64');
+      await shReleaseShownCopy(rel);
+      return url;
     }
+    await shQueuePhotoFetch(rel);
   } catch (e) { console.error('[photos] thumb ' + (row.id || '') + ': ' + e.message); }
   return null;
 }
@@ -6846,6 +6858,73 @@ async function shLoadContent(stockid, withImage) {
   return out;
 }
 
+async function shPortalJpeg(buffer) {
+  if (!sharpLib || !buffer || !buffer.length) return null;
+  try {
+    return await sharpLib(Buffer.from(buffer))
+      .resize(640, 640, { fit: 'contain', background: '#ffffff' })
+      .flatten({ background: '#ffffff' })
+      .jpeg({ quality: 72 })
+      .toBuffer();
+  } catch (e) {
+    console.error('[shopify] portal jpeg:', e.message);
+    return null;
+  }
+}
+async function shQueuePhotoFetch(relPath) {
+  const rel = shPhotoRel(relPath);
+  if (!rel) return;
+  await withConnection(conn => conn.execute(
+    `MERGE INTO PHOTO_FETCH t USING (SELECT :p AS REL_PATH FROM dual) s ON (t.REL_PATH = s.REL_PATH)
+     WHEN MATCHED THEN UPDATE SET t.REQUESTED_AT = SYSTIMESTAMP
+     WHEN NOT MATCHED THEN INSERT (REL_PATH, REQUESTED_AT) VALUES (s.REL_PATH, SYSTIMESTAMP)`,
+    { p: rel }, { autoCommit: true }));
+}
+// The OneDrive folder is the copy that stays. Drop the API handoff file only after this response
+// has the bytes, and only once the shop PC has already copied it onto OneDrive.
+async function shReleaseShownCopy(relPath) {
+  const rel = shPhotoRel(relPath);
+  if (!rel) return;
+  const waiting = await withConnection(async conn => {
+    const res = await conn.execute(`SELECT REL_PATH FROM PHOTO_MIRROR WHERE REL_PATH = :p`, { p: rel });
+    return lower(res.rows)[0] || null;
+  });
+  if (waiting) return;
+  await drivePhotos.trash(rel);
+}
+async function shListThumbs(ids) {
+  const out = new Map();
+  const pending = [];
+  if (!ids.length) return { out, pending };
+  const binds = {};
+  const inList = ids.map((id, i) => { binds['p' + i] = id; return ':p' + i; }).join(',');
+  const rows = lower((await withConnection(conn => conn.execute(
+    `SELECT STOCKID, IMAGE_DRIVE_FILE_ID, IMAGE_SOURCE
+       FROM SHOPIFY_CONTENT WHERE STOCKID IN (${inList}) AND IMAGE_SOURCE IS NOT NULL`,
+    binds))).rows);
+  const byId = new Map(rows.map(r => [Number(r.stockid), r]));
+  for (const id of ids) {
+    const row = byId.get(id);
+    if (!row || !row.image_drive_file_id) continue;
+    try {
+      const local = await drivePhotos.download(row.image_drive_file_id);
+      if (!local || !local.buffer) {
+        await shQueuePhotoFetch(row.image_drive_file_id);
+        pending.push(id);
+        continue;
+      }
+      const jpeg = await shPortalJpeg(local.buffer);
+      const body = jpeg || local.buffer;
+      const mime = jpeg ? 'image/jpeg' : (local.mime || 'image/jpeg');
+      out.set(id, 'data:' + mime + ';base64,' + Buffer.from(body).toString('base64'));
+      await shReleaseShownCopy(row.image_drive_file_id);
+    } catch (e) {
+      console.error('[shopify] list picture ' + id + ':', e.message);
+      pending.push(id);
+    }
+  }
+  return { out, pending };
+}
 const SH_CONTENT_COLS = {
   short_desc: 'v', description: 'c', ingredients: 'c', nutrition: 'c', storage: 'v', seo_title: 'v', seo_desc: 'v',
   tags: 'v', pack_desc: 'v', needs_review: 'n', review_note: 'v', image_mime: 'v', image_data: 'b',
@@ -7878,7 +7957,7 @@ app.get('/api/stock/shopify/content/:stockid', async (req, res) => {
     // the real front photo (small version) so the page can show "your photo" next to the tidied picture
     const front = await withConnection(async conn => {
       const rr = await conn.execute(
-        `SELECT THUMB_DRIVE_FILE_ID, MIME FROM SHOPIFY_PHOTOS WHERE STOCKID = :id
+        `SELECT ID, THUMB_DRIVE_FILE_ID, MIME FROM SHOPIFY_PHOTOS WHERE STOCKID = :id
           ORDER BY CASE ROLE WHEN 'front' THEN 0 ELSE 1 END, ID FETCH FIRST 1 ROWS ONLY`, { id });
       return lower(rr.rows)[0] || null;
     });
@@ -8318,8 +8397,9 @@ app.post('/api/stock/shopify/completed', async (req, res) => {
         `UPDATE SHOPIFY_CONTENT SET COMPLETED = :c, COMPLETED_AT = CASE WHEN :c2 = 1 THEN SYSTIMESTAMP ELSE NULL END,
                 COMPLETED_BY = CASE WHEN :c3 = 1 THEN :byu ELSE NULL END,
                 DO_LATER = CASE WHEN :c4 = 1 THEN 0 ELSE DO_LATER END,
-                FINISHED = CASE WHEN :c5 = 0 THEN 0 ELSE FINISHED END WHERE STOCKID = :id`,
-        { c: done, c2: done, c3: done, c4: done, c5: done, byu: by, id }, { autoCommit: true });
+                FINISHED = CASE WHEN :c5 = 0 THEN 0 ELSE FINISHED END,
+                IN_GENERATE = CASE WHEN :c6 = 1 THEN 0 ELSE IN_GENERATE END WHERE STOCKID = :id`,
+        { c: done, c2: done, c3: done, c4: done, c5: done, c6: done, byu: by, id }, { autoCommit: true });
       if (!up.rowsAffected) {
         await conn.execute(
           `INSERT INTO SHOPIFY_CONTENT (STOCKID, COMPLETED, COMPLETED_AT, COMPLETED_BY)
@@ -8344,9 +8424,10 @@ app.post('/api/stock/shopify/later', async (req, res) => {
                 COMPLETED = CASE WHEN :l2 = 1 THEN 0 ELSE COMPLETED END,
                 COMPLETED_AT = CASE WHEN :l3 = 1 THEN NULL ELSE COMPLETED_AT END,
                 COMPLETED_BY = CASE WHEN :l4 = 1 THEN NULL ELSE COMPLETED_BY END,
-                FINISHED = CASE WHEN :l5 = 1 THEN 0 ELSE FINISHED END
+                FINISHED = CASE WHEN :l5 = 1 THEN 0 ELSE FINISHED END,
+                IN_GENERATE = CASE WHEN :l6 = 1 THEN 0 ELSE IN_GENERATE END
           WHERE STOCKID = :id`,
-        { l: later, l2: later, l3: later, l4: later, l5: later, id }, { autoCommit: true });
+        { l: later, l2: later, l3: later, l4: later, l5: later, l6: later, id }, { autoCommit: true });
       if (!up.rowsAffected) {
         await conn.execute(
           `INSERT INTO SHOPIFY_CONTENT (STOCKID, DO_LATER, COMPLETED, COMPLETED_BY)
@@ -8369,9 +8450,10 @@ app.post('/api/stock/shopify/finished', async (req, res) => {
       const up = await conn.execute(
         `UPDATE SHOPIFY_CONTENT SET FINISHED = :f,
                 COMPLETED = CASE WHEN :f2 = 1 THEN 1 ELSE COMPLETED END,
-                DO_LATER = CASE WHEN :f3 = 1 THEN 0 ELSE DO_LATER END
+                DO_LATER = CASE WHEN :f3 = 1 THEN 0 ELSE DO_LATER END,
+                IN_GENERATE = CASE WHEN :f4 = 1 THEN 0 ELSE IN_GENERATE END
           WHERE STOCKID = :id`,
-        { f: finished, f2: finished, f3: finished, id }, { autoCommit: true });
+        { f: finished, f2: finished, f3: finished, f4: finished, id }, { autoCommit: true });
       if (!up.rowsAffected) {
         await conn.execute(
           `INSERT INTO SHOPIFY_CONTENT (STOCKID, FINISHED, COMPLETED, COMPLETED_AT, COMPLETED_BY)
@@ -8380,6 +8462,275 @@ app.post('/api/stock/shopify/finished', async (req, res) => {
       }
     });
     res.json({ ok: true, finished: finished === 1 });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// ====================================================================
+//  SHOPIFY LIST AUTOMATE  (the Generate tab on the product list)
+//  Asks for a count and an email, pulls website pictures, generates that
+//  many Published To do products, and emails the counts. Does not send
+//  them to Shopify and does not use the supplier Automate queue.
+// ====================================================================
+const shListAuto = { busy: false };
+async function ensureShopifyListAutoTables() {
+  const ddls = [
+    `CREATE TABLE SHOPIFY_LIST_JOB (
+       ID          NUMBER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+       SUPPID      NUMBER NOT NULL,
+       PREFERRED   VARCHAR2(3) NOT NULL,
+       EMAIL       VARCHAR2(200) NOT NULL,
+       WANTED      NUMBER NOT NULL,
+       STATUS      VARCHAR2(12) DEFAULT 'running' NOT NULL,
+       CREATED_AT  TIMESTAMP DEFAULT SYSTIMESTAMP,
+       CREATED_BY  VARCHAR2(200),
+       FINISHED_AT TIMESTAMP,
+       MAIL_NOTE   VARCHAR2(500)
+     )`,
+    `CREATE TABLE SHOPIFY_LIST_JOB_ITEM (
+       ID         NUMBER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+       JOB_ID     NUMBER NOT NULL,
+       STOCKID    NUMBER NOT NULL,
+       STATE      VARCHAR2(12) DEFAULT 'waiting' NOT NULL,
+       MESSAGE    VARCHAR2(500),
+       UPDATED_AT TIMESTAMP DEFAULT SYSTIMESTAMP
+     )`,
+    `CREATE INDEX SHOPIFY_LIST_JOB_ITEM_IX ON SHOPIFY_LIST_JOB_ITEM (JOB_ID, STATE)`
+  ];
+  for (const sql of ddls) {
+    try { await withConnection(conn => conn.execute(sql, [], { autoCommit: true })); }
+    catch (e) { if (e.errorNum !== 955 && e.errorNum !== 1408) console.error('[shopify][list-auto] schema:', e.message); }
+  }
+}
+async function shListAutoWaitPhotos(id, by) {
+  const read = async () => lower((await withConnection(conn => conn.execute(
+    `SELECT (SELECT COUNT(*) FROM SHOPIFY_PHOTOS WHERE STOCKID = :a) AS N,
+            (SELECT MAX(STATUS) FROM WOO_PHOTO_IMPORT WHERE STOCKID = :b) AS ST,
+            (SELECT MAX(MESSAGE) FROM WOO_PHOTO_IMPORT WHERE STOCKID = :c) AS MSG
+       FROM dual`, { a: id, b: id, c: id }))).rows)[0];
+  let row = await read();
+  if (Number(row.n) > 0) return { ok: true };
+  await withConnection(conn => conn.execute(
+    `MERGE INTO WOO_PHOTO_IMPORT t USING (SELECT :id AS STOCKID FROM dual) s ON (t.STOCKID = s.STOCKID)
+     WHEN MATCHED THEN UPDATE SET t.STATUS = 'PENDING', t.REQUESTED_AT = SYSTIMESTAMP, t.REQUESTED_BY = :byu, t.FINISHED_AT = NULL, t.MESSAGE = NULL
+     WHEN NOT MATCHED THEN INSERT (STOCKID, STATUS, REQUESTED_BY) VALUES (s.STOCKID, 'PENDING', :byu2)`,
+    { id, byu: by || null, byu2: by || null }, { autoCommit: true }));
+  const deadline = Date.now() + 6 * 60 * 1000;
+  for (;;) {
+    await new Promise(r => setTimeout(r, 10000));
+    row = await read();
+    if (Number(row.n) > 0) return { ok: true };
+    const st = String(row.st || '').toUpperCase();
+    if (st && st !== 'PENDING' && st !== 'PROCESSING') {
+      return { ok: false, message: st === 'ERROR'
+        ? ('Pull from website failed: ' + (row.msg || 'unknown error'))
+        : 'No pictures found on the website for this product' };
+    }
+    if (Date.now() > deadline) return { ok: false, message: 'The website did not send the pictures within 6 minutes' };
+  }
+}
+async function shListAutoClaim() {
+  return withConnection(async conn => {
+    const it = lower((await conn.execute(
+      `SELECT j.ID AS JOB_ID, j.CREATED_BY, i.ID AS ITEM_ID, i.STOCKID
+         FROM SHOPIFY_LIST_JOB j
+         JOIN SHOPIFY_LIST_JOB_ITEM i ON i.JOB_ID = j.ID
+        WHERE j.STATUS = 'running' AND i.STATE = 'waiting'
+        ORDER BY i.ID
+        FETCH FIRST 1 ROWS ONLY`)).rows)[0];
+    if (!it) return null;
+    const up = await conn.execute(
+      `UPDATE SHOPIFY_LIST_JOB_ITEM SET STATE = 'working', UPDATED_AT = SYSTIMESTAMP WHERE ID = :id AND STATE = 'waiting'`,
+      { id: it.item_id }, { autoCommit: true });
+    if (!up.rowsAffected) return null;
+    return it;
+  });
+}
+async function shListAutoProcess(it) {
+  const id = Number(it.stockid);
+  const by = (it.created_by ? it.created_by + ' ' : '') + '(list)';
+  const mark = (state, msg) => withConnection(conn => conn.execute(
+    `UPDATE SHOPIFY_LIST_JOB_ITEM SET STATE = :s, MESSAGE = :m, UPDATED_AT = SYSTIMESTAMP WHERE ID = :id`,
+    { s: state, m: msg ? shStr(msg, 500) : null, id: it.item_id }, { autoCommit: true }));
+  try {
+    const photos = await shListAutoWaitPhotos(id, by);
+    if (!photos.ok) { await mark('failed', photos.message); return; }
+    const row = await shAutoLoadRow(id);
+    if (!row) { await mark('failed', 'Product not found'); return; }
+    const out = await shGenerateOne(row, by, false, 'all');
+    await mark('done', out && out.note ? out.note : null);
+  } catch (e) {
+    console.error('[shopify][list-auto] stock ' + id + ':', e.message);
+    await mark('failed', e.message);
+  }
+}
+async function shListAutoEmail(job) {
+  const rows = lower((await withConnection(conn => conn.execute(
+    `SELECT i.STATE, i.MESSAGE, s.NAME
+       FROM SHOPIFY_LIST_JOB_ITEM i
+       LEFT JOIN VESTOCK s ON s.STOCKID = i.STOCKID
+      WHERE i.JOB_ID = :id
+      ORDER BY i.ID`, { id: job.id }))).rows);
+  const ok = rows.filter(r => r.state === 'done').length;
+  const failed = rows.filter(r => r.state !== 'done');
+  const sup = lower((await withConnection(conn => conn.execute(
+    `SELECT NAME FROM SUPPLIERS WHERE SUPPID = :s`, { s: job.suppid }))).rows)[0];
+  const who = (sup && sup.name) ? sup.name : 'Shopify';
+  const lines = [who + ' — generate finished.', 'Generated: ' + ok, 'Failed: ' + failed.length];
+  if (failed.length) {
+    lines.push('', 'Failed:');
+    failed.forEach(r => lines.push('- ' + (r.name || 'Product') + ': ' + (r.message || 'failed')));
+  }
+  let note = '';
+  try {
+    const mail = await sendMail({
+      to: job.email,
+      subject: 'Shopify generate finished — ' + ok + ' generated, ' + failed.length + ' failed',
+      text: lines.join('\n')
+    });
+    if (!mail.sent) note = mail.reason || 'Email was not sent';
+  } catch (e) {
+    note = e.message;
+    console.error('[shopify][list-auto] email:', e.message);
+  }
+  await withConnection(conn => conn.execute(
+    `UPDATE SHOPIFY_LIST_JOB SET STATUS = 'finished', FINISHED_AT = SYSTIMESTAMP, MAIL_NOTE = :n WHERE ID = :id`,
+    { n: note ? shStr(note, 500) : null, id: job.id }, { autoCommit: true }));
+}
+async function shListAutoFinishJobs() {
+  const jobs = lower((await withConnection(conn => conn.execute(
+    `SELECT j.ID, j.EMAIL, j.SUPPID FROM SHOPIFY_LIST_JOB j
+      WHERE j.STATUS = 'running'
+        AND NOT EXISTS (SELECT 1 FROM SHOPIFY_LIST_JOB_ITEM i WHERE i.JOB_ID = j.ID AND i.STATE IN ('waiting', 'working'))`
+  ))).rows);
+  for (const job of jobs) {
+    const locked = await withConnection(conn => conn.execute(
+      `UPDATE SHOPIFY_LIST_JOB SET STATUS = 'mailing' WHERE ID = :id AND STATUS = 'running'`,
+      { id: job.id }, { autoCommit: true }));
+    if (!locked.rowsAffected) continue;
+    await shListAutoEmail(job);
+  }
+}
+async function shListAutoTick() {
+  if (shListAuto.busy) return;
+  shListAuto.busy = true;
+  try {
+    for (;;) {
+      const next = await shListAutoClaim();
+      if (!next) break;
+      await shListAutoProcess(next);
+    }
+    await shListAutoFinishJobs();
+  } catch (e) { console.error('[shopify][list-auto]', e.message); }
+  finally { shListAuto.busy = false; }
+}
+function startShopifyListAuto() {
+  withConnection(conn => conn.execute(
+    `UPDATE SHOPIFY_LIST_JOB_ITEM SET STATE = 'waiting', UPDATED_AT = SYSTIMESTAMP WHERE STATE = 'working'`,
+    [], { autoCommit: true }))
+    .catch(e => console.error('[shopify][list-auto] restart:', e.message))
+    .finally(() => {
+      withConnection(conn => conn.execute(
+        `UPDATE SHOPIFY_LIST_JOB SET STATUS = 'running' WHERE STATUS = 'mailing'`,
+        [], { autoCommit: true })).catch(() => {});
+      setInterval(() => { shListAutoTick().catch(() => {}); }, 15000);
+      shListAutoTick().catch(() => {});
+      console.log('[shopify][list-auto] worker started');
+    });
+}
+const shListAutoKick = () => { setTimeout(() => { shListAutoTick().catch(() => {}); }, 300); };
+
+app.post('/api/stock/shopify/list-auto', async (req, res) => {
+  const b = req.body || {};
+  const suppId = Number(b.suppid);
+  const preferred = String(b.preferred || '').toLowerCase();
+  const count = Math.floor(Number(b.count));
+  const email = String(b.email || '').trim();
+  if (!Number.isFinite(suppId)) return res.status(400).json({ error: 'suppid is required' });
+  if (preferred !== 'yes' && preferred !== 'no') return res.status(400).json({ error: "preferred must be 'yes' or 'no'" });
+  if (!Number.isFinite(count) || count < 1 || count > 25) return res.status(400).json({ error: 'Choose between 1 and 25 products' });
+  if (!isValidEmail(email)) return res.status(400).json({ error: 'Type a valid email address' });
+  if (!process.env.BREVO_API_KEY || !process.env.MAIL_FROM) return res.status(400).json({ error: 'Email is not set up on the server yet' });
+  if (!process.env.GEMINI_API_KEY) return res.status(400).json({ error: 'GEMINI_API_KEY is not set on the server' });
+  const by = (req.portalUser && req.portalUser.name) || null;
+  try {
+    const act = lower((await withConnection(conn => conn.execute(
+      `SELECT COUNT(*) AS N FROM SHOPIFY_LIST_JOB WHERE SUPPID = :s AND STATUS IN ('running', 'mailing')`,
+      { s: suppId }))).rows)[0];
+    if (Number(act.n) > 0) return res.status(400).json({ error: 'This supplier already has a generate running. Wait for the email, then start another.' });
+    const clause = preferred === 'yes' ? 'AND ss.PREFERRED = 1' : 'AND NVL(ss.PREFERRED, 0) != 1';
+    const rows = lower((await withConnection(conn => conn.execute(
+      `SELECT s.STOCKID, s.NAME,
+              (SELECT LISTAGG(b.BARCODE, ',') WITHIN GROUP (ORDER BY b.BARCODE) FROM VEBARCODES b WHERE b.STOCKID = s.STOCKID) AS BARCODES
+         FROM VESTOCK s
+         LEFT JOIN SHOPIFY_CONTENT ct ON ct.STOCKID = s.STOCKID
+        WHERE s.STOCKID IN (SELECT ss.STOCKID FROM SUPPLIER_STOCK ss WHERE ss.SUPPID = :suppId ${clause})
+          AND NVL(ct.COMPLETED, 0) <> 1
+          AND NVL(ct.DO_LATER, 0) <> 1
+          AND NVL(ct.FINISHED, 0) <> 1
+          AND NVL(ct.IN_GENERATE, 0) <> 1
+          AND NOT (NVL(DBMS_LOB.GETLENGTH(ct.DESCRIPTION), 0) > 0
+                   AND (NVL(DBMS_LOB.GETLENGTH(ct.IMAGE_DATA), 0) > 0 OR ct.IMAGE_DRIVE_FILE_ID IS NOT NULL)
+                   AND ct.IMAGE_SOURCE IS NOT NULL)
+        ORDER BY s.NAME`,
+      { suppId }))).rows);
+    const web = await wcGetProducts(false);
+    if (!web.map && !(await wooLinkMap()).size) return res.status(400).json({ error: 'Could not read which products are published on the website' });
+    const links = await wooLinkMap();
+    const picked = [];
+    for (const r of rows) {
+      const wb = wooResolve(r.stockid, String(r.barcodes || '').split(',').map(x => x.trim()).filter(Boolean), links, web.map);
+      if (wb.web_status !== 'publish') continue;
+      picked.push(r);
+      if (picked.length >= count) break;
+    }
+    if (!picked.length) return res.status(400).json({ error: 'No To do products are Published on the website and still need generating.' });
+    const jobId = await withConnection(async conn => {
+      const ins = await conn.execute(
+        `INSERT INTO SHOPIFY_LIST_JOB (SUPPID, PREFERRED, EMAIL, WANTED, CREATED_BY)
+         VALUES (:s, :p, :e, :n, :byu) RETURNING ID INTO :oid`,
+        { s: suppId, p: preferred, e: email, n: picked.length, byu: by, oid: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT } },
+        { autoCommit: true });
+      const id = Number(ins.outBinds.oid[0]);
+      await conn.executeMany(
+        `INSERT INTO SHOPIFY_LIST_JOB_ITEM (JOB_ID, STOCKID) VALUES (:job, :sid)`,
+        picked.map(r => ({ job: id, sid: Number(r.stockid) })),
+        { autoCommit: true });
+      for (const r of picked) {
+        await conn.execute(
+          `MERGE INTO SHOPIFY_CONTENT t USING (SELECT :id AS STOCKID FROM dual) s ON (t.STOCKID = s.STOCKID)
+           WHEN MATCHED THEN UPDATE SET IN_GENERATE = 1, DO_LATER = 0, COMPLETED = 0, FINISHED = 0
+           WHEN NOT MATCHED THEN INSERT (STOCKID, IN_GENERATE, COMPLETED, DO_LATER, FINISHED) VALUES (s.STOCKID, 1, 0, 0, 0)`,
+          { id: Number(r.stockid) }, { autoCommit: true });
+      }
+      return id;
+    });
+    shListAutoKick();
+    res.json({ ok: true, job_id: jobId, count: picked.length, email });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+app.get('/api/stock/shopify/list-auto/latest', async (req, res) => {
+  const suppId = Number(req.query.suppid);
+  if (!Number.isFinite(suppId)) return res.status(400).json({ error: 'suppid is required' });
+  try {
+    const job = lower((await withConnection(conn => conn.execute(
+      `SELECT ID, EMAIL, WANTED, STATUS, MAIL_NOTE FROM SHOPIFY_LIST_JOB
+        WHERE SUPPID = :s ORDER BY ID DESC FETCH FIRST 1 ROWS ONLY`, { s: suppId }))).rows)[0];
+    if (!job) return res.json({ job: null });
+    const counts = lower((await withConnection(conn => conn.execute(
+      `SELECT STATE, COUNT(*) AS N FROM SHOPIFY_LIST_JOB_ITEM WHERE JOB_ID = :id GROUP BY STATE`,
+      { id: job.id }))).rows);
+    const n = st => { const row = counts.find(c => c.state === st); return row ? Number(row.n) : 0; };
+    res.json({
+      job: {
+        id: Number(job.id),
+        status: job.status === 'mailing' ? 'running' : job.status,
+        email: job.email,
+        wanted: Number(job.wanted) || 0,
+        generated: n('done'),
+        failed: n('failed'),
+        mail_note: job.mail_note || ''
+      }
+    });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
@@ -8722,6 +9073,7 @@ async function shAutoCandidateIds(suppId, list, runId) {
       WHERE s.STOCKID IN (SELECT ss.STOCKID FROM SUPPLIER_STOCK ss WHERE ss.SUPPID = :suppId ${clause})
         AND NVL(ct.COMPLETED, 0) <> 1
         AND NVL(ct.DO_LATER, 0) <> 1
+        AND NVL(ct.IN_GENERATE, 0) <> 1
         AND NOT EXISTS (SELECT 1 FROM SHOPIFY_AUTO_ITEM i JOIN SHOPIFY_AUTO_RUN r ON r.ID = i.RUN_ID
                          WHERE i.STOCKID = s.STOCKID AND (i.RUN_ID = :runId OR i.STATE IN ('done', 'held') OR r.STATUS IN ('running', 'paused')))
       ORDER BY (SELECT MAX(NVL(s2.PREFERRED, 0)) FROM SUPPLIER_STOCK s2 WHERE s2.STOCKID = s.STOCKID AND s2.SUPPID = :suppId2) DESC, s.NAME`,
@@ -16381,6 +16733,7 @@ initPool()
     await ensureOnlineDataChecksTable();
     await ensureShopifySyncTable();
     await ensureShopifyContentTable();
+    await ensureShopifyListAutoTables();
     await ensurePhotoJobTables();
     await ensureShopifyAutoTables();
     await ensureWooTables();
@@ -16419,6 +16772,7 @@ initPool()
     startShopifyStockSync();
     // Shopify automation worker (Stock Info > Shopify > supplier > Automate)
     startShopifyAutomation();
+    startShopifyListAuto();
   })
   .catch(err => {
     console.error('Failed to create Oracle pool:', err);
