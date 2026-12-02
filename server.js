@@ -8533,6 +8533,13 @@ async function ensureShopifyListAutoTables() {
     try { await withConnection(conn => conn.execute(sql, [], { autoCommit: true })); }
     catch (e) { if (e.errorNum !== 955 && e.errorNum !== 1408) console.error('[shopify][list-auto] schema:', e.message); }
   }
+  // Checkbox jobs store no address. Oracle treats '' as NULL, so the column has to allow NULL.
+  // ORA-01451 means it is already nullable.
+  try {
+    await withConnection(conn => conn.execute(`ALTER TABLE SHOPIFY_LIST_JOB MODIFY (EMAIL NULL)`, [], { autoCommit: true }));
+  } catch (e) {
+    if (e.errorNum !== 1451) console.error('[shopify][list-auto] schema:', e.message);
+  }
 }
 async function shListAutoWaitPhotos(id, by) {
   const read = async () => lower((await withConnection(conn => conn.execute(
@@ -8597,6 +8604,12 @@ async function shListAutoProcess(it) {
   }
 }
 async function shListAutoEmail(job) {
+  if (!String(job.email || '').trim()) {
+    await withConnection(conn => conn.execute(
+      `UPDATE SHOPIFY_LIST_JOB SET STATUS = 'finished', FINISHED_AT = SYSTIMESTAMP WHERE ID = :id`,
+      { id: job.id }, { autoCommit: true }));
+    return;
+  }
   const rows = lower((await withConnection(conn => conn.execute(
     `SELECT i.STATE, i.MESSAGE, s.NAME
        FROM SHOPIFY_LIST_JOB_ITEM i
@@ -8745,6 +8758,34 @@ app.get('/api/stock/shopify/list-auto/latest', async (req, res) => {
   const suppId = Number(req.query.suppid);
   if (!Number.isFinite(suppId)) return res.status(400).json({ error: 'suppid is required' });
   try {
+    const running = lower((await withConnection(conn => conn.execute(
+      `SELECT ID, EMAIL, WANTED, STATUS, MAIL_NOTE FROM SHOPIFY_LIST_JOB
+        WHERE SUPPID = :s AND STATUS IN ('running', 'mailing')
+        ORDER BY ID`,
+      { s: suppId }))).rows);
+    if (running.length > 1) {
+      const counts = lower((await withConnection(conn => conn.execute(
+        `SELECT i.STATE, COUNT(*) AS N
+           FROM SHOPIFY_LIST_JOB_ITEM i
+           JOIN SHOPIFY_LIST_JOB j ON j.ID = i.JOB_ID
+          WHERE j.SUPPID = :s AND j.STATUS IN ('running', 'mailing')
+          GROUP BY i.STATE`,
+        { s: suppId }))).rows);
+      const n = st => { const row = counts.find(c => c.state === st); return row ? Number(row.n) : 0; };
+      const emailed = running.find(j => String(j.email || '').trim());
+      const shown = emailed || running[running.length - 1];
+      return res.json({
+        job: {
+          id: Number(shown.id),
+          status: 'running',
+          email: emailed ? emailed.email : '',
+          wanted: running.reduce((sum, j) => sum + (Number(j.wanted) || 0), 0),
+          generated: n('done'),
+          failed: n('failed'),
+          mail_note: (emailed && emailed.mail_note) || ''
+        }
+      });
+    }
     const job = lower((await withConnection(conn => conn.execute(
       `SELECT ID, EMAIL, WANTED, STATUS, MAIL_NOTE FROM SHOPIFY_LIST_JOB
         WHERE SUPPID = :s ORDER BY ID DESC FETCH FIRST 1 ROWS ONLY`, { s: suppId }))).rows)[0];
@@ -8765,6 +8806,134 @@ app.get('/api/stock/shopify/list-auto/latest', async (req, res) => {
       }
     });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+// Checkbox on the product list. Moves the chosen products into Generate and
+// appends the ones that still need content onto a job with no email address.
+// The list worker already runs one product at a time. An emailed Automate job is left alone.
+function shListAutoHttpError(status, message) {
+  const err = new Error(message);
+  err.status = status;
+  return err;
+}
+async function shListAutoEnqueue(suppId, preferred, stockids, by) {
+  const readySql = `SELECT s.STOCKID AS STOCKID,
+      CASE WHEN NVL(DBMS_LOB.GETLENGTH(ct.DESCRIPTION), 0) > 0
+            AND (NVL(DBMS_LOB.GETLENGTH(ct.IMAGE_DATA), 0) > 0 OR ct.IMAGE_DRIVE_FILE_ID IS NOT NULL)
+            AND ct.IMAGE_SOURCE IS NOT NULL THEN 1 ELSE 0 END AS READY
+     FROM VESTOCK s
+     LEFT JOIN SHOPIFY_CONTENT ct ON ct.STOCKID = s.STOCKID
+    WHERE s.STOCKID = :id
+      AND s.STOCKID IN (SELECT ss.STOCKID FROM SUPPLIER_STOCK ss WHERE ss.SUPPID = :supp)`;
+  const pending = [];
+  for (const id of stockids) {
+    const row = lower((await withConnection(conn => conn.execute(readySql, { id, supp: suppId }))).rows)[0];
+    if (!row) throw shListAutoHttpError(400, 'That product is not on this supplier list');
+    if (Number(row.ready) === 1) continue;
+    pending.push(id);
+  }
+  if (pending.length && !process.env.GEMINI_API_KEY) {
+    throw shListAutoHttpError(400, 'GEMINI_API_KEY is not set on the server');
+  }
+  const jobId = await withConnection(async conn => {
+    for (const id of stockids) {
+      await conn.execute(
+        `MERGE INTO SHOPIFY_CONTENT t USING (SELECT :id AS STOCKID FROM dual) s ON (t.STOCKID = s.STOCKID)
+         WHEN MATCHED THEN UPDATE SET IN_GENERATE = 1, DO_LATER = 0, COMPLETED = 0, FINISHED = 0
+         WHEN NOT MATCHED THEN INSERT (STOCKID, IN_GENERATE, COMPLETED, DO_LATER, FINISHED) VALUES (s.STOCKID, 1, 0, 0, 0)`,
+        { id }, { autoCommit: true });
+    }
+    const toQueue = [];
+    for (const id of pending) {
+      const busy = lower((await conn.execute(
+        `SELECT i.ID FROM SHOPIFY_LIST_JOB_ITEM i
+           JOIN SHOPIFY_LIST_JOB j ON j.ID = i.JOB_ID
+          WHERE i.STOCKID = :id AND i.STATE IN ('waiting', 'working')
+            AND j.STATUS IN ('running', 'mailing') AND j.SUPPID = :s`,
+        { id, s: suppId })).rows)[0];
+      if (!busy) toQueue.push(id);
+    }
+    if (!toQueue.length) return { jobId: null, queued: 0 };
+    const open = lower((await conn.execute(
+      `SELECT ID FROM SHOPIFY_LIST_JOB
+        WHERE SUPPID = :s AND STATUS = 'running' AND EMAIL IS NULL
+        ORDER BY ID DESC FETCH FIRST 1 ROWS ONLY`,
+      { s: suppId })).rows)[0];
+    let id;
+    if (open) {
+      id = Number(open.id);
+      await conn.execute(
+        `UPDATE SHOPIFY_LIST_JOB SET WANTED = NVL(WANTED, 0) + :n WHERE ID = :id`,
+        { n: toQueue.length, id }, { autoCommit: true });
+    } else {
+      const ins = await conn.execute(
+        `INSERT INTO SHOPIFY_LIST_JOB (SUPPID, PREFERRED, EMAIL, WANTED, CREATED_BY)
+         VALUES (:s, :p, NULL, :n, :byu) RETURNING ID INTO :oid`,
+        { s: suppId, p: preferred, n: toQueue.length, byu: by, oid: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT } },
+        { autoCommit: true });
+      id = Number(ins.outBinds.oid[0]);
+    }
+    await conn.executeMany(
+      `INSERT INTO SHOPIFY_LIST_JOB_ITEM (JOB_ID, STOCKID) VALUES (:job, :sid)`,
+      toQueue.map(sid => ({ job: id, sid })),
+      { autoCommit: true });
+    return { jobId: id, queued: toQueue.length };
+  });
+  return { ok: true, job_id: jobId.jobId, queued: jobId.queued, moved: stockids.length };
+}
+async function shListAutoUnqueue(suppId, stockids) {
+  let generating = false;
+  let automating = false;
+  await withConnection(async conn => {
+    for (const id of stockids) {
+      const rows = lower((await conn.execute(
+        `SELECT i.STATE, j.EMAIL
+           FROM SHOPIFY_LIST_JOB_ITEM i
+           JOIN SHOPIFY_LIST_JOB j ON j.ID = i.JOB_ID
+          WHERE i.STOCKID = :id AND j.SUPPID = :s
+            AND j.STATUS IN ('running', 'mailing')
+            AND i.STATE IN ('waiting', 'working')`,
+        { id, s: suppId })).rows);
+      if (rows.some(r => r.state === 'working')) { generating = true; continue; }
+      if (rows.some(r => r.state === 'waiting' && String(r.email || '').trim())) { automating = true; continue; }
+      await conn.execute(
+        `UPDATE SHOPIFY_LIST_JOB_ITEM SET STATE = 'cancelled', MESSAGE = 'Removed from Generate', UPDATED_AT = SYSTIMESTAMP
+          WHERE STOCKID = :id AND STATE = 'waiting'
+            AND JOB_ID IN (SELECT ID FROM SHOPIFY_LIST_JOB WHERE SUPPID = :s AND EMAIL IS NULL AND STATUS IN ('running', 'mailing'))`,
+        { id, s: suppId }, { autoCommit: true });
+      await conn.execute(
+        `UPDATE SHOPIFY_LIST_JOB j SET WANTED = (
+            SELECT COUNT(*) FROM SHOPIFY_LIST_JOB_ITEM i WHERE i.JOB_ID = j.ID AND i.STATE <> 'cancelled'
+          )
+          WHERE j.SUPPID = :s AND j.EMAIL IS NULL AND j.STATUS IN ('running', 'mailing')`,
+        { s: suppId }, { autoCommit: true });
+      await conn.execute(
+        `UPDATE SHOPIFY_CONTENT SET IN_GENERATE = 0 WHERE STOCKID = :id`,
+        { id }, { autoCommit: true });
+    }
+  });
+  return { ok: true, generating, automating };
+}
+app.post('/api/stock/shopify/generate-queue', async (req, res) => {
+  const b = req.body || {};
+  const suppId = Number(b.suppid);
+  const preferred = String(b.preferred || '').toLowerCase();
+  const generate = b.generate !== false && b.generate !== 0 && b.generate !== '0' && b.generate !== 'false';
+  const stockids = [...new Set((Array.isArray(b.stockids) ? b.stockids : []).map(Number).filter(n => Number.isFinite(n) && n > 0))];
+  if (!Number.isFinite(suppId)) return res.status(400).json({ error: 'suppid is required' });
+  if (preferred !== 'yes' && preferred !== 'no') return res.status(400).json({ error: "preferred must be 'yes' or 'no'" });
+  if (!stockids.length || stockids.length > 25) return res.status(400).json({ error: 'Choose between 1 and 25 products' });
+  const by = (req.portalUser && req.portalUser.name) || null;
+  try {
+    const result = generate
+      ? await shListAutoEnqueue(suppId, preferred, stockids, by)
+      : await shListAutoUnqueue(suppId, stockids);
+    if (generate && result.job_id) shListAutoKick();
+    res.json(result);
+  } catch (e) {
+    console.error(e);
+    res.status(e.status || 500).json({ error: e.message });
+  }
 });
 
 // ====================================================================
