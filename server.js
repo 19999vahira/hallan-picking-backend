@@ -25,9 +25,9 @@ const PORTAL_PUBLIC_BASE_URL = (process.env.WHATSAPP_PUBLIC_BASE_URL || process.
 // set up, and we deliberately avoided it for security). So instead of
 // Render pushing files via FTP, a small script running ON the shop PC
 // (order-xml-puller.js, separate file) polls the endpoint below every
-// couple of minutes, asks "what's new", and writes the XML files onto its
-// own local disk — where FileZilla Server/EPOS then picks them up exactly
-// as already configured. This shared secret is just so that endpoint can't
+// couple of minutes, asks "what's new", and writes each OrderMessage file
+// into C:\hallan-orders\ftp. Vector reads that folder and writes its reply
+// into C:\hallan-orders\ftp\orders. This shared secret is just so that endpoint can't
 // be called by randoms on the internet; set the same value in
 // LOCAL_SYNC_SECRET here and in order-xml-puller.js on the shop PC.
 const LOCAL_SYNC_SECRET = process.env.LOCAL_SYNC_SECRET || '';
@@ -41,26 +41,45 @@ function xmlEscape(v) {
     .replace(/'/g, '&apos;');
 }
 
-// Builds the XML document for one submitted restaurant order.
+function vectorDateTime(d) {
+  const p = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+// Vector Customer Orders Import reads OrderMessage, and matches the customer
+// from AccountNumber plus the file name. The till prices the lines itself,
+// so this file does not carry a price. customerName is kept on the signature
+// because the pending export still has it; the till does not read it here.
 function buildOrderXml(orderId, customerId, customerName, items) {
-  const itemsXml = items.map(it => `    <Item>
-      <StockId>${xmlEscape(it.stockid || '')}</StockId>
-      <ItemName>${xmlEscape(it.item_name)}</ItemName>
-      <Qty>${xmlEscape(it.qty)}</Qty>
-      <TradePrice>${xmlEscape(it.trade_price)}</TradePrice>
-      <Source>${xmlEscape(it.source || 'OTHER')}</Source>
-      <Notes>${xmlEscape(it.notes || '')}</Notes>
-    </Item>`).join('\n');
-  return `<?xml version="1.0" encoding="UTF-8"?>
+  void customerName;
+  const lines = [];
+  for (const it of items) {
+    const code = String(it.product_code || it.stockno || '').trim();
+    const qty = Number(it.qty);
+    if (!code || !Number.isFinite(qty) || qty === 0) continue;
+    lines.push(`   <Line>
+      <LineNumber>${lines.length + 1}</LineNumber>
+      <ProductCode>${xmlEscape(code)}</ProductCode>
+      <PackSize>1</PackSize>
+      <Quantity>${xmlEscape(qty)}</Quantity>
+   </Line>`);
+  }
+  if (lines.length === 0) return null;
+  return `<?xml version="1.0" ?>
+<OrderMessage>
+<Header>
+   <TerminalID>Back office</TerminalID>
+   <ProductCodeType>PCD</ProductCodeType>
+   <OrderType>N</OrderType>
+   <DateTimeSent>${xmlEscape(vectorDateTime(new Date()))}</DateTimeSent>
+</Header>
 <Order>
-  <OrderId>${xmlEscape(orderId)}</OrderId>
-  <CustomerId>${xmlEscape(customerId)}</CustomerId>
-  <CustomerName>${xmlEscape(customerName)}</CustomerName>
-  <SubmittedAt>${xmlEscape(new Date().toISOString())}</SubmittedAt>
-  <Items>
-${itemsXml}
-  </Items>
+   <AccountNumber>${xmlEscape(customerId)}</AccountNumber>
+   <OrderSourceReference>${xmlEscape(orderId)}</OrderSourceReference>
+   <OrderReference>${xmlEscape(orderId)}</OrderReference>
+${lines.join('\n')}
 </Order>
+</OrderMessage>
 `;
 }
 
@@ -13623,14 +13642,27 @@ app.get('/api/restaurant/orders/pending-xml', requireLocalSyncSecret, async (req
       const out = [];
       for (const h of headers) {
         const itemsResult = await conn.execute(
-          `SELECT STOCKID, ITEM_NAME, QTY, TRADE_PRICE, SOURCE, NOTES
-           FROM RESTAURANT_ORDER_ITEMS
-           WHERE ORDER_ID = :orderId`,
+          `SELECT i.STOCKID, i.ITEM_NAME, i.QTY, i.TRADE_PRICE, i.SOURCE, i.NOTES,
+                  (SELECT MAX(ss.STOCKNO) FROM SUPPLIER_STOCK ss
+                    WHERE ss.STOCKID = i.STOCKID
+                      AND ss.STOCKNO IS NOT NULL
+                      AND NVL(ss.PREFERRED, 0) = (
+                        SELECT MAX(NVL(p.PREFERRED, 0))
+                          FROM SUPPLIER_STOCK p
+                         WHERE p.STOCKID = i.STOCKID
+                           AND p.STOCKNO IS NOT NULL
+                      )) AS STOCKNO
+             FROM RESTAURANT_ORDER_ITEMS i
+            WHERE i.ORDER_ID = :orderId`,
           { orderId: h.order_id }
         );
         const items = lower(itemsResult.rows);
         const xml = buildOrderXml(h.order_id, h.customer_id, h.customer_name, items);
-        out.push({ order_id: h.order_id, file_name: `restaurant-order-${h.order_id}.xml`, xml });
+        out.push({
+          order_id: h.order_id,
+          file_name: `${h.customer_id}-order-${h.order_id}.xml`,
+          xml
+        });
       }
       return out;
     });
