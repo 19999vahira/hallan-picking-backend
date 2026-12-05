@@ -130,7 +130,7 @@ app.use((req, res, next) => {
     : req.path;
   if (normalizedPath === '/api/whatsapp/webhook') return jsonParserWebhook(req, res, next);
   // This upload is multipart, not JSON. Every other path still uses the JSON parser.
-  if (req.method === 'POST' && normalizedPath === '/api/invoices/front-sheets/upload') return next();
+  if (req.method === 'POST' && (normalizedPath === '/api/invoices/front-sheets/upload' || normalizedPath === '/api/goodsin/scan-sheets/upload')) return next();
   return jsonParserLarge(req, res, next);
 });
 
@@ -10662,6 +10662,166 @@ app.post('/api/goodsin/sessions/:id/discrepancies/whatsapp', async (req, res) =>
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
+app.get('/api/goodsin/register/suppliers', async (req, res) => {
+  const q = String(req.query.q || '').trim().slice(0, 200);
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT name FROM (
+         SELECT DISTINCT TRIM(SUPPLIER_NAME) AS name
+           FROM GOODS_IN_SESSIONS
+          WHERE STATUS = 'COMPLETED' AND SUPPLIER_NAME IS NOT NULL
+         UNION
+         SELECT DISTINCT TRIM(SUPPLIER_NAME)
+           FROM FRONT_SHEETS
+          WHERE STATUS = 'SAVED' AND SUPPLIER_NAME IS NOT NULL
+       )
+       WHERE name IS NOT NULL
+         AND (:q IS NULL OR UPPER(name) LIKE '%' || UPPER(:q) || '%')
+       ORDER BY name
+       FETCH FIRST 50 ROWS ONLY`,
+      { q: q || null }
+    ));
+    res.json({ suppliers: lower(result.rows).map(row => row.name).filter(Boolean) });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.get('/api/goodsin/register/dates', async (req, res) => {
+  const name = String(req.query.supplier || '').trim().slice(0, 200);
+  if (!name) return res.status(400).json({ error: 'Choose a supplier' });
+  try {
+    const data = await withConnection(async conn => {
+      const sessions = lower((await conn.execute(
+        `SELECT SESSION_ID, TO_CHAR(COMPLETED_AT, 'YYYY-MM-DD') AS DAY,
+                TO_CHAR(COMPLETED_AT, 'HH24:MI') AS AT_TIME, SCANNED_BY
+           FROM GOODS_IN_SESSIONS
+          WHERE STATUS = 'COMPLETED' AND UPPER(TRIM(SUPPLIER_NAME)) = UPPER(TRIM(:name))
+          ORDER BY COMPLETED_AT DESC`,
+        { name }
+      )).rows);
+      const sheets = lower((await conn.execute(
+        `SELECT SHEET_ID, TO_CHAR(SHEET_DATE, 'YYYY-MM-DD') AS DAY, BARCODE
+           FROM FRONT_SHEETS
+          WHERE STATUS = 'SAVED' AND UPPER(TRIM(SUPPLIER_NAME)) = UPPER(TRIM(:name))
+          ORDER BY SHEET_DATE DESC, SHEET_ID DESC`,
+        { name }
+      )).rows);
+      const usedSheets = new Set();
+      const deliveries = sessions.map(session => {
+        const sheet = sheets.find(row => row.day === session.day && !usedSheets.has(row.sheet_id));
+        if (sheet) usedSheets.add(sheet.sheet_id);
+        return {
+          day: session.day,
+          at_time: session.at_time || '',
+          session_id: session.session_id,
+          sheet_id: sheet ? sheet.sheet_id : null,
+          barcode: sheet ? sheet.barcode : ''
+        };
+      });
+      sheets.forEach(sheet => {
+        if (usedSheets.has(sheet.sheet_id)) return;
+        deliveries.push({
+          day: sheet.day,
+          at_time: '',
+          session_id: null,
+          sheet_id: sheet.sheet_id,
+          barcode: sheet.barcode || ''
+        });
+      });
+      deliveries.sort((a, b) => String(b.day).localeCompare(String(a.day)) || String(b.at_time).localeCompare(String(a.at_time)));
+      return deliveries;
+    });
+    res.json({ deliveries: data });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.get('/api/goodsin/register/delivery', async (req, res) => {
+  const name = String(req.query.supplier || '').trim().slice(0, 200);
+  const day = frontSheetIsoDate(req.query.date);
+  const sessionId = Number(req.query.session_id);
+  const sheetId = Number(req.query.sheet_id);
+  if (!name || !day) return res.status(400).json({ error: 'Choose a supplier and a date' });
+  try {
+    const data = await withConnection(async conn => {
+      const order = lower((await conn.execute(
+        `SELECT SUPPLIER_NAME, ORDERED_BY,
+                TO_CHAR(ORDERED_AT, 'YYYY-MM-DD') AS ORDERED_ON,
+                TO_CHAR(EXPECTED_ON, 'YYYY-MM-DD') AS EXPECTED_ON
+           FROM SUPPLIER_ORDERS_PLACED
+          WHERE UPPER(TRIM(SUPPLIER_NAME)) = UPPER(TRIM(:name))
+            AND ORDERED_AT < TO_DATE(:day, 'YYYY-MM-DD') + 1
+          ORDER BY ORDERED_AT DESC
+          FETCH FIRST 1 ROW ONLY`,
+        { name, day }
+      )).rows)[0] || null;
+      let session = null;
+      let items = [];
+      if (Number.isInteger(sessionId) && sessionId > 0) {
+        session = lower((await conn.execute(
+          `SELECT SESSION_ID, SUPPLIER_NAME, SCANNED_BY,
+                  TO_CHAR(COMPLETED_AT, 'YYYY-MM-DD') AS COMPLETED_ON
+             FROM GOODS_IN_SESSIONS
+            WHERE SESSION_ID = :sessionId AND STATUS = 'COMPLETED'`,
+          { sessionId }
+        )).rows)[0] || null;
+        if (session) {
+          items = lower((await conn.execute(
+            `SELECT ITEM_NAME, BARCODE, QUANTITY
+               FROM GOODS_IN_SCANNED_ITEMS
+              WHERE SESSION_ID = :sessionId
+              ORDER BY ITEM_ID`,
+            { sessionId }
+          )).rows).map(item => ({
+            item_name: item.item_name,
+            barcode: item.barcode || '',
+            quantity: item.quantity,
+            scanned_by: session.scanned_by || ''
+          }));
+        }
+      }
+      let sheet = null;
+      if (Number.isInteger(sheetId) && sheetId > 0) {
+        sheet = lower((await conn.execute(
+          `SELECT SHEET_ID, BARCODE, TO_CHAR(SHEET_DATE, 'YYYY-MM-DD') AS SHEET_DATE
+             FROM FRONT_SHEETS
+            WHERE SHEET_ID = :sheetId AND STATUS = 'SAVED'`,
+          { sheetId }
+        )).rows)[0] || null;
+      }
+      return {
+        supplier_name: name,
+        received_on: day,
+        order: order ? {
+          supplier_name: order.supplier_name,
+          ordered_on: order.ordered_on,
+          ordered_by: order.ordered_by,
+          expected_on: order.expected_on || '',
+          received_on: day
+        } : { supplier_name: name, ordered_on: '', ordered_by: '', expected_on: '', received_on: day },
+        session_id: session ? session.session_id : null,
+        scanned_by: session ? (session.scanned_by || '') : '',
+        items,
+        sheet_id: sheet ? sheet.sheet_id : null,
+        barcode: sheet ? (sheet.barcode || '') : ''
+      };
+    });
+    res.json(data);
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.get('/api/goodsin/front-sheets/:id/file', async (req, res) => {
+  const id = frontSheetId(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Bad sheet id' });
+  try {
+    const sheet = await loadFrontSheet(id);
+    if (!sheet || !sheet.file_rel) return res.status(404).json({ error: 'That invoice has not been saved' });
+    let pdf = null;
+    if (invoiceFiles.configured()) pdf = await invoiceFiles.readPdf(sheet.file_rel);
+    if (!pdf) pdf = await readFrontSheetBody(id);
+    if (!pdf) return res.status(404).json({ error: 'The saved invoice file is not in the OneDrive folder' });
+    sendFrontSheetPdf(res, pdf, (sheet.barcode || 'invoice') + '.pdf');
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
 /* ---------------------------------------------------------
    SCAN GOODS (Goods In scanning)
    Requires GOODS_IN_SESSIONS + GOODS_IN_SCANNED_ITEMS — see
@@ -18309,22 +18469,14 @@ app.delete('/api/invoices/front-sheets/:id', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
-app.post('/api/invoices/front-sheets/upload', async (req, res) => {
+async function saveUploadedFrontSheets(uploaded) {
   const canWriteFolder = invoiceFiles.configured();
-  let uploaded;
-  try {
-    uploaded = await readFrontSheetUploads(req);
-  } catch (e) {
-    console.error(e);
-    return res.status(400).json({ error: 'Upload the invoices as PDF files.' });
-  }
   const saved = [];
   const duplicates = [];
   const unrecognized = [];
   const leading = [];
   const fileErrors = uploaded.skipped.slice();
-  try {
-    for (const file of uploaded.files) {
+  for (const file of uploaded.files) {
       let split;
       try {
         split = await frontSheetPdf.splitUploadedPdf(file.buffer);
@@ -18396,12 +18548,27 @@ app.post('/api/invoices/front-sheets/upload', async (req, res) => {
         }
       }
     }
-    if (!uploaded.files.length && !fileErrors.length) {
-      return res.status(400).json({ error: 'Choose at least one PDF' });
-    }
-    res.json({ saved, duplicates, unrecognized, leading_pages: leading, file_errors: fileErrors });
+  return {
+    empty: !uploaded.files.length && !fileErrors.length,
+    body: { saved, duplicates, unrecognized, leading_pages: leading, file_errors: fileErrors }
+  };
+}
+async function respondFrontSheetUpload(req, res) {
+  let uploaded;
+  try {
+    uploaded = await readFrontSheetUploads(req);
+  } catch (e) {
+    console.error(e);
+    return res.status(400).json({ error: 'Upload the invoices as PDF files.' });
+  }
+  try {
+    const result = await saveUploadedFrontSheets(uploaded);
+    if (result.empty) return res.status(400).json({ error: 'Choose at least one PDF' });
+    res.json(result.body);
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
-});
+}
+app.post('/api/invoices/front-sheets/upload', respondFrontSheetUpload);
+app.post('/api/goodsin/scan-sheets/upload', respondFrontSheetUpload);
 
 initPool()
   .then(async () => {
