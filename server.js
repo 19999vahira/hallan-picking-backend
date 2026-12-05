@@ -557,6 +557,46 @@ function resolvePortalModule(req) {
   return null;
 }
 
+// A few screens call a route that was filed under a different section.
+// Those paths accept the original section and the section that draws the
+// screen. Everything else stays on resolvePortalModule. Location edits are
+// not in this list: shelf replenishment can read zones and shelves only.
+function extraPortalModules(req) {
+  const method = req.method;
+  const p = String(req.path || '').replace(/\/+$/, '');
+  if (method === 'GET' && (p === '/api/location/zones' || /^\/api\/location\/zones\/[^/]+\/shelves$/.test(p))) {
+    return ['location', 'replenishment'];
+  }
+  if (method === 'GET' && p === '/api/stock/search') {
+    return ['stockinfo', 'picking', 'location', 'returns', 'invoices', 'labels'];
+  }
+  if (method === 'GET' && /^\/api\/stock\/barcode\/[^/]+$/.test(p)) {
+    return ['stockinfo', 'picking', 'location', 'labels'];
+  }
+  if (method === 'GET' && p === '/api/stock/item') return ['stockinfo', 'picking'];
+  if (method === 'GET' && /^\/api\/stock\/[^/]+\/retail-price$/.test(p)) return ['stockinfo', 'returns'];
+  if (method === 'GET' && /^\/api\/stock\/[^/]+\/label-info$/.test(p)) return ['stockinfo', 'labels'];
+  if (method === 'PUT' && (p === '/api/stock/level-overrides/bulk' || /^\/api\/stock\/[^/]+\/level-override$/.test(p))) {
+    return ['stockinfo', 'supplier'];
+  }
+  if (method === 'GET' && p === '/api/suppliers/search') return ['supplier', 'invoices', 'returns'];
+  if ((method === 'GET' || method === 'PUT') && p === '/api/departments/margins') return ['picking', 'invoices'];
+  if (p.startsWith('/api/goods-in/')) {
+    if (method === 'GET' && p === '/api/goods-in/expiry-list') return ['picking', 'invoices', 'stockinfo'];
+    if (method === 'POST' && p === '/api/goods-in/quick-add') return ['picking', 'invoices', 'stockinfo'];
+    if (method === 'DELETE' && /^\/api\/goods-in\/items\/[^/]+$/.test(p)) return ['picking', 'invoices', 'stockinfo'];
+    return ['picking', 'invoices'];
+  }
+  return null;
+}
+
+function portalModulesForRequest(req) {
+  const extra = extraPortalModules(req);
+  if (extra) return extra;
+  const one = resolvePortalModule(req);
+  return one ? [one] : null;
+}
+
 // Routes that must stay completely outside the new login+IP gate:
 //  - /health: Render's own uptime check, must always respond
 //  - /api/portal/login: you can't require login to reach the login endpoint
@@ -710,11 +750,11 @@ async function portalIpGate(req, res, next) {
 }
 
 function portalModuleGate(req, res, next) {
-  const mod = resolvePortalModule(req);
-  if (!mod) return next(); // not tied to a specific section
+  const mods = portalModulesForRequest(req);
+  if (!mods || !mods.length) return next(); // not tied to a specific section
   if (req.portalUser.role === 'admin') return next();
   const modules = req.portalUser.modules || [];
-  if (modules.includes(mod)) return next();
+  if (mods.some(mod => modules.includes(mod))) return next();
   return res.status(403).json({ error: 'You do not have access to this section.' });
 }
 
@@ -854,20 +894,34 @@ app.post('/api/portal/login', async (req, res) => {
   const { name, passcode } = req.body || {};
   const enteredName = String(name || '').trim();
   const enteredPasscode = String(passcode || '').trim();
-  if (!enteredName || !enteredPasscode) return res.status(400).json({ error: 'Enter your username and passcode' });
+  if (!enteredName || !enteredPasscode) return res.status(400).json({ error: 'Enter your username or email and passcode' });
   try {
+    // The name on the account is the normal login. The email shown on
+    // Manage Users is accepted only when one active account has it.
+    // Management and Shop share info@hallan.co.uk, so that address matches
+    // nobody and those two still sign in with their usernames.
+    const byEmail = enteredName.includes('@');
     const result = await withConnection(conn => conn.execute(
-      `SELECT USER_ID, NAME, EMAIL, PASSCODE_HASH, ROLE, MODULES, NVL(TOKEN_VERSION, 0) AS TOKEN_VERSION
-         FROM PORTAL_USERS
-       WHERE ACTIVE = 1 AND UPPER(NAME) = UPPER(:name)`,
+      byEmail
+        ? `SELECT USER_ID, NAME, EMAIL, PASSCODE_HASH, ROLE, MODULES, NVL(TOKEN_VERSION, 0) AS TOKEN_VERSION
+             FROM PORTAL_USERS
+            WHERE ACTIVE = 1 AND UPPER(EMAIL) = UPPER(:name)`
+        : `SELECT USER_ID, NAME, EMAIL, PASSCODE_HASH, ROLE, MODULES, NVL(TOKEN_VERSION, 0) AS TOKEN_VERSION
+             FROM PORTAL_USERS
+            WHERE ACTIVE = 1 AND UPPER(NAME) = UPPER(:name)`,
       { name: enteredName }
     ));
     const users = lower(result.rows);
+    if (byEmail && users.length !== 1) return res.status(401).json({ error: 'Username or passcode not recognised' });
     // Username is looked up first (not scanned like the old passcode-only
     // flow), then the passcode is checked only against that one user —
     // matches how a normal username+password login behaves.
     const matched = users[0];
-    const passcodeOk = matched ? await bcrypt.compare(enteredPasscode, matched.passcode_hash) : false;
+    let passcodeOk = false;
+    if (matched && matched.passcode_hash) {
+      try { passcodeOk = await bcrypt.compare(enteredPasscode, String(matched.passcode_hash)); }
+      catch (compareErr) { passcodeOk = false; }
+    }
     if (!matched || !passcodeOk) return res.status(401).json({ error: 'Username or passcode not recognised' });
     if (!matched.email) return res.status(500).json({ error: 'No email on file for this account — ask an admin to add one before you can sign in' });
 
@@ -896,14 +950,25 @@ app.post('/api/portal/login', async (req, res) => {
       { userId: matched.user_id, codeHash },
       { autoCommit: true }
     ));
+    let mailed = null;
+    let mailErr = null;
     try {
-      await sendMail({
+      mailed = await sendMail({
         to: matched.email,
         subject: 'Hallan Portal — your sign-in code',
         text: `Your sign-in code is ${code}. It expires in ${OTP_TTL_MINUTES} minutes. If this wasn't you, ignore this email.`
       });
-    } catch (mailErr) {
-      console.error('portal OTP email failed', mailErr);
+    } catch (err) {
+      mailErr = err;
+    }
+    // sendMail resolves without throwing when Brevo is not configured.
+    // That used to tell the person a code was on the way when nothing was sent.
+    if (mailErr || !mailed || mailed.sent === false) {
+      console.error('portal OTP email failed', mailErr || (mailed && mailed.reason));
+      await withConnection(conn => conn.execute(
+        `DELETE FROM PORTAL_LOGIN_OTP WHERE USER_ID = :userId`, { userId: matched.user_id },
+        { autoCommit: true }
+      ));
       return res.status(500).json({ error: "Couldn't send the code email — check BREVO_API_KEY/MAIL_FROM, or try again" });
     }
     // Deliberately no token yet, and the name isn't echoed back beyond
