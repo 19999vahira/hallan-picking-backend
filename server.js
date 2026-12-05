@@ -9954,16 +9954,43 @@ app.get('/api/goodsin/sessions/:id/invoice', async (req, res) => {
       let suppid = session.suppid;
       if (!suppid && session.supplier_name) {
         const supplierResult = await conn.execute(
-          `SELECT SUPPID FROM SUPPLIERS
-            WHERE UPPER(TRIM(NAME)) = UPPER(TRIM(:name)) AND ROWNUM = 1`,
-          { name: session.supplier_name }
+          `SELECT sup.SUPPID
+             FROM SUPPLIERS sup
+            WHERE UPPER(TRIM(sup.NAME)) = UPPER(TRIM(:name))
+               OR (
+                    LENGTH(TRIM(sup.NAME)) >= 3
+                    AND (
+                      UPPER(TRIM(sup.NAME)) LIKE UPPER(TRIM(:name)) || '%'
+                      OR UPPER(TRIM(:name)) LIKE UPPER(TRIM(sup.NAME)) || '%'
+                    )
+                  )
+            ORDER BY
+              CASE WHEN EXISTS (
+                SELECT 1 FROM SUPPLIER_STOCK ss
+                  JOIN GOODS_IN_SCANNED_ITEMS i ON i.STOCKID = ss.STOCKID
+                 WHERE i.SESSION_ID = :id AND ss.SUPPID = sup.SUPPID
+              ) THEN 0 ELSE 1 END,
+              CASE WHEN UPPER(TRIM(sup.NAME)) = UPPER(TRIM(:name)) THEN 0 ELSE 1 END,
+              LENGTH(sup.NAME) DESC
+            FETCH FIRST 1 ROW ONLY`,
+          { name: session.supplier_name, id }
         );
         const supplier = lower(supplierResult.rows)[0];
         if (supplier) suppid = supplier.suppid;
       }
       const itemsResult = await conn.execute(
         `SELECT i.ITEM_ID, i.STOCKID, i.ITEM_NAME, i.BARCODE, i.PACK_SIZE, i.QUANTITY,
-                ss.COST_NET AS PREVIOUS_COST, ss.PACKSIZE AS PACK_SIZE_PREVIOUS,
+                NVL(ss.COST_NET, (
+                  SELECT MAX(CASE WHEN gr.QTY IS NULL OR gr.QTY = 0 THEN NULL ELSE gr.NET_VALUE / gr.QTY END)
+                         KEEP (DENSE_RANK FIRST ORDER BY gr.POSTDATE DESC, gr.RECNOTEID DESC)
+                    FROM GOODS_RECEIVED_NOTES gr
+                   WHERE gr.STOCKID = i.STOCKID AND gr.SUPPID = :suppid AND gr.POSTDATE IS NOT NULL
+                )) AS PREVIOUS_COST,
+                NVL(ss.PACKSIZE, (
+                  SELECT MAX(gr.PACK_SIZE) KEEP (DENSE_RANK FIRST ORDER BY gr.POSTDATE DESC, gr.RECNOTEID DESC)
+                    FROM GOODS_RECEIVED_NOTES gr
+                   WHERE gr.STOCKID = i.STOCKID AND gr.SUPPID = :suppid AND gr.POSTDATE IS NOT NULL
+                )) AS PACK_SIZE_PREVIOUS,
                 sp.PRICE_NET AS STOCK_RETAIL,
                 d.NAME AS DEPARTMENT_NAME, NVL(d.MIN_MARGIN_PCT, 38) AS MIN_MARGIN_PCT,
                 ln.QTY_BOX AS SAVED_QTY_BOX, ln.QTY_PER_BOX AS SAVED_QTY_PER_BOX,
@@ -9981,16 +10008,20 @@ app.get('/api/goodsin/sessions/:id/invoice', async (req, res) => {
         { id, suppid: suppid || null }
       );
       const lines = lower(itemsResult.rows).map(row => {
-        const qtyPer = row.saved_qty_per_box == null
-          ? (row.pack_size == null || row.pack_size === '' ? 1 : Number(row.pack_size) || 1)
-          : Number(row.saved_qty_per_box);
-        const qtyBox = row.saved_qty_box == null
-          ? goodsInInvoiceQtyBox(row.quantity, row.pack_size)
-          : Number(row.saved_qty_box);
+        const costEdited = row.cost_edited === 'Y';
+        const scannedPack = row.pack_size == null || row.pack_size === '' ? null : Number(row.pack_size);
+        const previousPack = row.pack_size_previous == null ? null : Number(row.pack_size_previous);
+        const packForQty = (Number.isFinite(scannedPack) && scannedPack > 0) ? scannedPack : previousPack;
+        const qtyPer = (costEdited && row.saved_qty_per_box != null)
+          ? Number(row.saved_qty_per_box)
+          : (packForQty || 1);
+        const qtyBox = (costEdited && row.saved_qty_box != null)
+          ? Number(row.saved_qty_box)
+          : goodsInInvoiceQtyBox(row.quantity, packForQty);
         const previous = row.previous_cost == null ? null : Number(row.previous_cost);
-        const boxPrice = row.saved_box_price == null
-          ? (previous == null ? null : Math.round(previous * qtyPer * 100) / 100)
-          : Number(row.saved_box_price);
+        const boxPrice = costEdited
+          ? (row.saved_box_price == null ? null : Number(row.saved_box_price))
+          : (previous == null ? null : Math.round(previous * qtyPer * 100) / 100);
         const retail = row.saved_retail == null
           ? (row.stock_retail == null ? null : Number(row.stock_retail))
           : Number(row.saved_retail);
