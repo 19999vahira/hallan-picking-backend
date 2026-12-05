@@ -589,7 +589,7 @@ function extraPortalModules(req) {
     if (method === 'GET' && p === '/api/goods-in/expiry-list') return ['picking', 'invoices', 'stockinfo'];
     if (method === 'POST' && p === '/api/goods-in/quick-add') return ['picking', 'invoices', 'stockinfo'];
     if (method === 'DELETE' && /^\/api\/goods-in\/items\/[^/]+$/.test(p)) return ['picking', 'invoices', 'stockinfo'];
-    return ['picking', 'invoices'];
+    return ['picking', 'invoices', 'goodsin'];
   }
   return null;
 }
@@ -9704,14 +9704,17 @@ async function ensureGoodsInFinishedByColumn() {
    a row from the existing Place Order screen.
    --------------------------------------------------------- */
 function placedOrderListFilters(query) {
-  const range = String((query && query.range) || '1w');
-  const days = { '1d': 1, '1w': 7, '1m': 30 }[range];
-  if (!days) return { error: 'Choose 1 day, 1 week, or 1 month.' };
+  const scanning = String((query && query.scanning) || '');
+  if (scanning && scanning !== 'yes') return { error: 'Scanning filter is yes.' };
   const expected = String((query && query.expected) || '');
   if (expected && expected !== 'allocated' && expected !== 'unallocated') {
     return { error: 'Expected filter is allocated or unallocated.' };
   }
-  return { days, expected };
+  if (scanning === 'yes') return { days: null, expected, scanning: true };
+  const range = String((query && query.range) || '1w');
+  const days = { '1d': 1, '1w': 7, '1m': 30 }[range];
+  if (!days) return { error: 'Choose 1 day, 1 week, or 1 month.' };
+  return { days, expected, scanning: false };
 }
 
 function placedOrderExpectedDate(value) {
@@ -9729,21 +9732,24 @@ function placedOrderExpectedDate(value) {
 async function ensureSupplierOrdersPlacedTable() {
   const statements = [
     `CREATE TABLE SUPPLIER_ORDERS_PLACED (
-       ORDER_ID      NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-       SUPPLIER_NAME VARCHAR2(200) NOT NULL,
-       ORDERED_AT    TIMESTAMP DEFAULT SYSTIMESTAMP NOT NULL,
-       ORDERED_BY    VARCHAR2(200) NOT NULL,
-       EXPECTED_ON   DATE
+       ORDER_ID       NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+       SUPPLIER_NAME  VARCHAR2(200) NOT NULL,
+       ORDERED_AT     TIMESTAMP DEFAULT SYSTIMESTAMP NOT NULL,
+       ORDERED_BY     VARCHAR2(200) NOT NULL,
+       EXPECTED_ON    DATE,
+       START_SCANNING CHAR(1) DEFAULT 'N' NOT NULL
      )`,
-    `CREATE INDEX SUPPLIER_ORDERS_PLACED_AT_IX ON SUPPLIER_ORDERS_PLACED (ORDERED_AT)`
+    `CREATE INDEX SUPPLIER_ORDERS_PLACED_AT_IX ON SUPPLIER_ORDERS_PLACED (ORDERED_AT)`,
+    `ALTER TABLE SUPPLIER_ORDERS_PLACED ADD (START_SCANNING CHAR(1) DEFAULT 'N' NOT NULL)`
   ];
   await withConnection(async conn => {
     for (const sql of statements) {
       try {
         await conn.execute(sql, {}, { autoCommit: true });
-        console.log('[goodsin] applied:', sql.trim().split(/\s+/).slice(0, 3).join(' '));
+        console.log('[goodsin] applied:', sql.trim().split(/\s+/).slice(0, 4).join(' '));
       } catch (e) {
-        if (e.errorNum !== 955) console.error('[goodsin] schema error:', e.message);
+        // 955 = table or index already exists. 1430 = column already exists.
+        if (e.errorNum !== 955 && e.errorNum !== 1430) console.error('[goodsin] schema error:', e.message);
       }
     }
   });
@@ -9752,20 +9758,69 @@ async function ensureSupplierOrdersPlacedTable() {
 app.get('/api/goodsin/placed-orders', async (req, res) => {
   const filters = placedOrderListFilters(req.query);
   if (filters.error) return res.status(400).json({ error: filters.error });
-  let expectedSql = '';
-  if (filters.expected === 'allocated') expectedSql = ' AND EXPECTED_ON IS NOT NULL';
-  if (filters.expected === 'unallocated') expectedSql = ' AND EXPECTED_ON IS NULL';
+  const where = [];
+  const binds = {};
+  if (!filters.scanning) {
+    where.push(`ORDERED_AT >= SYSTIMESTAMP - NUMTODSINTERVAL(:days, 'DAY')`);
+    binds.days = filters.days;
+  }
+  if (filters.expected === 'allocated') where.push('EXPECTED_ON IS NOT NULL');
+  if (filters.expected === 'unallocated') where.push('EXPECTED_ON IS NULL');
+  if (filters.scanning) where.push(`TRIM(NVL(START_SCANNING, 'N')) = 'Y'`);
   try {
     const result = await withConnection(conn => conn.execute(
       `SELECT ORDER_ID, SUPPLIER_NAME, ORDERED_BY,
               TO_CHAR(ORDERED_AT, 'YYYY-MM-DD HH24:MI') AS ORDERED_AT,
-              TO_CHAR(EXPECTED_ON, 'YYYY-MM-DD') AS EXPECTED_ON
+              TO_CHAR(EXPECTED_ON, 'YYYY-MM-DD') AS EXPECTED_ON,
+              NVL(START_SCANNING, 'N') AS START_SCANNING
          FROM SUPPLIER_ORDERS_PLACED
-        WHERE ORDERED_AT >= SYSTIMESTAMP - NUMTODSINTERVAL(:days, 'DAY')${expectedSql}
+        ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
         ORDER BY ORDERED_AT DESC, ORDER_ID DESC`,
-      { days: filters.days }
+      binds
     ));
     res.json({ orders: lower(result.rows) });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/goodsin/placed-orders', async (req, res) => {
+  const supplier = String((req.body && req.body.supplier_name) || '').trim().slice(0, 200);
+  const person = String((req.body && req.body.ordered_by) || '').trim().slice(0, 200);
+  if (!supplier) return res.status(400).json({ error: 'Enter a supplier name.' });
+  if (!person) return res.status(400).json({ error: 'Enter the person.' });
+  const parsed = placedOrderExpectedDate(req.body && req.body.ordered_on);
+  if (!parsed.date) return res.status(400).json({ error: parsed.error || 'Choose the order date.' });
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `INSERT INTO SUPPLIER_ORDERS_PLACED (SUPPLIER_NAME, ORDERED_AT, ORDERED_BY, START_SCANNING)
+       VALUES (:supplier, TO_TIMESTAMP(:ordered, 'YYYY-MM-DD'), :person, 'N')
+       RETURNING ORDER_ID INTO :id`,
+      {
+        supplier,
+        ordered: parsed.date,
+        person,
+        id: { dir: oracledb.BIND_OUT, type: oracledb.NUMBER }
+      },
+      { autoCommit: true }
+    ));
+    const orderId = result.outBinds && result.outBinds.id && result.outBinds.id[0];
+    res.json({ ok: true, order_id: orderId, ordered_on: parsed.date });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.put('/api/goodsin/placed-orders/:id/scanning', async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id < 1) return res.status(400).json({ error: 'Order not found.' });
+  const on = !!(req.body && (req.body.start_scanning === true || req.body.start_scanning === 'Y'));
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `UPDATE SUPPLIER_ORDERS_PLACED
+          SET START_SCANNING = :flag
+        WHERE ORDER_ID = :id`,
+      { id, flag: on ? 'Y' : 'N' },
+      { autoCommit: true }
+    ));
+    if (!result.rowsAffected) return res.status(404).json({ error: 'Order not found.' });
+    res.json({ ok: true, order_id: id, start_scanning: on ? 'Y' : 'N' });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
