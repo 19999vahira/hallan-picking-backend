@@ -9884,8 +9884,10 @@ async function ensureGoodsInInvoiceTables() {
     `CREATE TABLE GOODS_IN_INVOICE_STAGE (
        SESSION_ID     NUMBER PRIMARY KEY,
        INVOICING_DONE CHAR(1) DEFAULT 'N' NOT NULL,
-       PRICE_DONE     CHAR(1) DEFAULT 'N' NOT NULL
+       PRICE_DONE     CHAR(1) DEFAULT 'N' NOT NULL,
+       QTY_DONE       CHAR(1) DEFAULT 'N' NOT NULL
      )`,
+    `ALTER TABLE GOODS_IN_INVOICE_STAGE ADD (QTY_DONE CHAR(1) DEFAULT 'N')`,
     `CREATE TABLE GOODS_IN_INVOICE_LINES (
        SESSION_ID    NUMBER NOT NULL,
        ITEM_ID       NUMBER NOT NULL,
@@ -9925,7 +9927,8 @@ app.get('/api/goodsin/finished-sessions', async (req, res) => {
               TO_CHAR(s.COMPLETED_AT, 'YYYY-MM-DD') AS COMPLETED_ON,
               (SELECT COUNT(*) FROM GOODS_IN_SCANNED_ITEMS i WHERE i.SESSION_ID = s.SESSION_ID) AS ITEM_COUNT,
               TRIM(NVL(st.INVOICING_DONE, 'N')) AS INVOICING_DONE,
-              TRIM(NVL(st.PRICE_DONE, 'N')) AS PRICE_DONE
+              TRIM(NVL(st.PRICE_DONE, 'N')) AS PRICE_DONE,
+              TRIM(NVL(st.QTY_DONE, 'N')) AS QTY_DONE
          FROM GOODS_IN_SESSIONS s
          LEFT JOIN GOODS_IN_INVOICE_STAGE st ON st.SESSION_ID = s.SESSION_ID
         WHERE s.STATUS = 'COMPLETED'
@@ -9943,7 +9946,8 @@ app.get('/api/goodsin/sessions/:id/invoice', async (req, res) => {
       const sessionResult = await conn.execute(
         `SELECT s.SESSION_ID, s.SUPPID, s.SUPPLIER_NAME, s.STATUS,
                 TRIM(NVL(st.INVOICING_DONE, 'N')) AS INVOICING_DONE,
-                TRIM(NVL(st.PRICE_DONE, 'N')) AS PRICE_DONE
+                TRIM(NVL(st.PRICE_DONE, 'N')) AS PRICE_DONE,
+                TRIM(NVL(st.QTY_DONE, 'N')) AS QTY_DONE
            FROM GOODS_IN_SESSIONS s
            LEFT JOIN GOODS_IN_INVOICE_STAGE st ON st.SESSION_ID = s.SESSION_ID
           WHERE s.SESSION_ID = :id`,
@@ -10047,7 +10051,8 @@ app.get('/api/goodsin/sessions/:id/invoice', async (req, res) => {
           session_id: session.session_id,
           supplier_name: session.supplier_name,
           invoicing_done: session.invoicing_done === 'Y' ? 'Y' : 'N',
-          price_done: session.price_done === 'Y' ? 'Y' : 'N'
+          price_done: session.price_done === 'Y' ? 'Y' : 'N',
+          qty_done: session.qty_done === 'Y' ? 'Y' : 'N'
         },
         lines
       };
@@ -10107,7 +10112,9 @@ app.put('/api/goodsin/sessions/:id/invoice-stage', async (req, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id < 1) return res.status(400).json({ error: 'Scan not found.' });
   const stage = String((req.body && req.body.stage) || '');
-  if (stage !== 'invoicing' && stage !== 'price') return res.status(400).json({ error: 'Choose invoicing or price.' });
+  if (stage !== 'invoicing' && stage !== 'price' && stage !== 'qty') {
+    return res.status(400).json({ error: 'Choose invoicing, price, or quantity.' });
+  }
   try {
     const saved = await withConnection(async conn => {
       const owned = await conn.execute(
@@ -10126,7 +10133,7 @@ app.put('/api/goodsin/sessions/:id/invoice-stage', async (req, res) => {
           { id },
           { autoCommit: true }
         );
-      } else {
+      } else if (stage === 'price') {
         await conn.execute(
           `MERGE INTO GOODS_IN_INVOICE_STAGE t
            USING (SELECT :id AS SESSION_ID FROM DUAL) s
@@ -10137,11 +10144,90 @@ app.put('/api/goodsin/sessions/:id/invoice-stage', async (req, res) => {
           { id },
           { autoCommit: true }
         );
+      } else {
+        await conn.execute(
+          `MERGE INTO GOODS_IN_INVOICE_STAGE t
+           USING (SELECT :id AS SESSION_ID FROM DUAL) s
+              ON (t.SESSION_ID = s.SESSION_ID)
+            WHEN MATCHED THEN UPDATE SET QTY_DONE = 'Y'
+            WHEN NOT MATCHED THEN INSERT (SESSION_ID, INVOICING_DONE, PRICE_DONE, QTY_DONE)
+              VALUES (:id, 'N', 'N', 'Y')`,
+          { id },
+          { autoCommit: true }
+        );
       }
       return true;
     });
     if (!saved) return res.status(404).json({ error: 'Scan not found.' });
     res.json({ ok: true, stage });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.get('/api/goodsin/sessions/:id/quantity-check', async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id < 1) return res.status(400).json({ error: 'Scan not found.' });
+  try {
+    const data = await withConnection(async conn => {
+      const sessionResult = await conn.execute(
+        `SELECT SESSION_ID, SUPPID, SUPPLIER_NAME FROM GOODS_IN_SESSIONS WHERE SESSION_ID = :id`,
+        { id }
+      );
+      const session = lower(sessionResult.rows)[0];
+      if (!session) return null;
+      let suppid = session.suppid;
+      if (!suppid && session.supplier_name) {
+        const supplierResult = await conn.execute(
+          `SELECT sup.SUPPID
+             FROM SUPPLIERS sup
+            WHERE UPPER(TRIM(sup.NAME)) = UPPER(TRIM(:name))
+               OR (
+                    LENGTH(TRIM(sup.NAME)) >= 3
+                    AND (
+                      UPPER(TRIM(sup.NAME)) LIKE UPPER(TRIM(:name)) || '%'
+                      OR UPPER(TRIM(:name)) LIKE UPPER(TRIM(sup.NAME)) || '%'
+                    )
+                  )
+            ORDER BY
+              CASE WHEN EXISTS (
+                SELECT 1 FROM SUPPLIER_STOCK ss
+                  JOIN GOODS_IN_SCANNED_ITEMS i ON i.STOCKID = ss.STOCKID
+                 WHERE i.SESSION_ID = :id AND ss.SUPPID = sup.SUPPID
+              ) THEN 0 ELSE 1 END,
+              CASE WHEN UPPER(TRIM(sup.NAME)) = UPPER(TRIM(:name)) THEN 0 ELSE 1 END,
+              LENGTH(sup.NAME) DESC
+            FETCH FIRST 1 ROW ONLY`,
+          { name: session.supplier_name, id }
+        );
+        const supplier = lower(supplierResult.rows)[0];
+        if (supplier) suppid = supplier.suppid;
+      }
+      if (!suppid) {
+        return { supplier_found: false, pending_notes: 0, stockids: [], barcodes: [] };
+      }
+      const notesResult = await conn.execute(
+        `SELECT COUNT(DISTINCT RECNOTEID) AS NOTE_COUNT
+           FROM GOODS_RECEIVED_NOTES
+          WHERE SUPPID = :suppid AND POSTDATE IS NULL`,
+        { suppid }
+      );
+      const pendingNotes = Number(lower(notesResult.rows)[0].note_count) || 0;
+      const linesResult = await conn.execute(
+        `SELECT DISTINCT g.STOCKID,
+                (SELECT MIN(b.BARCODE) FROM VEBARCODES b WHERE b.STOCKID = g.STOCKID) AS BARCODE
+           FROM GOODS_RECEIVED_NOTES g
+          WHERE g.SUPPID = :suppid AND g.POSTDATE IS NULL`,
+        { suppid }
+      );
+      const rows = lower(linesResult.rows);
+      return {
+        supplier_found: true,
+        pending_notes: pendingNotes,
+        stockids: rows.map(row => row.stockid).filter(value => value != null),
+        barcodes: rows.map(row => row.barcode).filter(Boolean)
+      };
+    });
+    if (!data) return res.status(404).json({ error: 'Scan not found.' });
+    res.json(data);
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
