@@ -517,7 +517,8 @@ const PORTAL_MODULES = [
   { key: 'restaurant',    label: 'Restaurant Orders' },
   { key: 'whatsapp',      label: 'WhatsApp Broadcast' },
   { key: 'returns',       label: 'Returns' },
-  { key: 'labels',        label: 'Label Printer' }
+  { key: 'labels',        label: 'Label Printer' },
+  { key: 'goodsin',       label: 'Goods In' }
 ];
 
 // IPv4-mapped IPv6 addresses (::ffff:203.0.113.4) show up when Node's under
@@ -542,6 +543,9 @@ function getClientIp(req) {
 // gated by login, not by module.
 function resolvePortalModule(req) {
   const p = req.path;
+  // Goods In home section. This prefix is /api/goodsin/, not /api/goods-in/
+  // (scan goods), which stays on picking further down.
+  if (p.startsWith('/api/goodsin/')) return 'goodsin';
   if (p.startsWith('/api/wholesale/')) return 'wholesale';
   if (p.startsWith('/api/location/')) return p.includes('/replenishment') ? 'replenishment' : 'location';
   if (p.startsWith('/api/stock/') || p.startsWith('/api/stock-images/')) return 'stockinfo';
@@ -9693,6 +9697,101 @@ async function ensureGoodsInFinishedByColumn() {
 }
 
 /* ---------------------------------------------------------
+   GOODS IN — orders placed
+   A placed supplier order is one row: supplier, when it was ordered,
+   who placed it, and an optional expected date that can be filled later.
+   This step only lists rows and saves Expected on. It does not create
+   a row from the existing Place Order screen.
+   --------------------------------------------------------- */
+function placedOrderListFilters(query) {
+  const range = String((query && query.range) || '1w');
+  const days = { '1d': 1, '1w': 7, '1m': 30 }[range];
+  if (!days) return { error: 'Choose 1 day, 1 week, or 1 month.' };
+  const expected = String((query && query.expected) || '');
+  if (expected && expected !== 'allocated' && expected !== 'unallocated') {
+    return { error: 'Expected filter is allocated or unallocated.' };
+  }
+  return { days, expected };
+}
+
+function placedOrderExpectedDate(value) {
+  if (value == null || value === '') return { date: null };
+  const s = String(value).slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return { error: 'Use a real date.' };
+  const parts = s.split('-').map(Number);
+  const dt = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2]));
+  if (dt.getUTCFullYear() !== parts[0] || dt.getUTCMonth() !== parts[1] - 1 || dt.getUTCDate() !== parts[2]) {
+    return { error: 'Use a real date.' };
+  }
+  return { date: s };
+}
+
+async function ensureSupplierOrdersPlacedTable() {
+  const statements = [
+    `CREATE TABLE SUPPLIER_ORDERS_PLACED (
+       ORDER_ID      NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+       SUPPLIER_NAME VARCHAR2(200) NOT NULL,
+       ORDERED_AT    TIMESTAMP DEFAULT SYSTIMESTAMP NOT NULL,
+       ORDERED_BY    VARCHAR2(200) NOT NULL,
+       EXPECTED_ON   DATE
+     )`,
+    `CREATE INDEX SUPPLIER_ORDERS_PLACED_AT_IX ON SUPPLIER_ORDERS_PLACED (ORDERED_AT)`
+  ];
+  await withConnection(async conn => {
+    for (const sql of statements) {
+      try {
+        await conn.execute(sql, {}, { autoCommit: true });
+        console.log('[goodsin] applied:', sql.trim().split(/\s+/).slice(0, 3).join(' '));
+      } catch (e) {
+        if (e.errorNum !== 955) console.error('[goodsin] schema error:', e.message);
+      }
+    }
+  });
+}
+
+app.get('/api/goodsin/placed-orders', async (req, res) => {
+  const filters = placedOrderListFilters(req.query);
+  if (filters.error) return res.status(400).json({ error: filters.error });
+  let expectedSql = '';
+  if (filters.expected === 'allocated') expectedSql = ' AND EXPECTED_ON IS NOT NULL';
+  if (filters.expected === 'unallocated') expectedSql = ' AND EXPECTED_ON IS NULL';
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT ORDER_ID, SUPPLIER_NAME, ORDERED_BY,
+              TO_CHAR(ORDERED_AT, 'YYYY-MM-DD HH24:MI') AS ORDERED_AT,
+              TO_CHAR(EXPECTED_ON, 'YYYY-MM-DD') AS EXPECTED_ON
+         FROM SUPPLIER_ORDERS_PLACED
+        WHERE ORDERED_AT >= SYSTIMESTAMP - NUMTODSINTERVAL(:days, 'DAY')${expectedSql}
+        ORDER BY ORDERED_AT DESC, ORDER_ID DESC`,
+      { days: filters.days }
+    ));
+    res.json({ orders: lower(result.rows) });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.put('/api/goodsin/placed-orders/:id/expected', async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id < 1) return res.status(400).json({ error: 'Order not found.' });
+  const parsed = placedOrderExpectedDate(req.body && req.body.expected_on);
+  if (parsed.error) return res.status(400).json({ error: parsed.error });
+  try {
+    const result = await withConnection(conn => conn.execute(
+      parsed.date
+        ? `UPDATE SUPPLIER_ORDERS_PLACED
+              SET EXPECTED_ON = TO_DATE(:expected, 'YYYY-MM-DD')
+            WHERE ORDER_ID = :id`
+        : `UPDATE SUPPLIER_ORDERS_PLACED
+              SET EXPECTED_ON = NULL
+            WHERE ORDER_ID = :id`,
+      parsed.date ? { id, expected: parsed.date } : { id },
+      { autoCommit: true }
+    ));
+    if (!result.rowsAffected) return res.status(404).json({ error: 'Order not found.' });
+    res.json({ ok: true, order_id: id, expected_on: parsed.date });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+/* ---------------------------------------------------------
    SCAN GOODS (Goods In scanning)
    Requires GOODS_IN_SESSIONS + GOODS_IN_SCANNED_ITEMS — see
    goods_in_schema.sql. GOODS_IN_SCANNED_ITEMS is a permanent
@@ -17439,6 +17538,7 @@ initPool()
     await ensureSupplierCreditNoteTables();
     await ensureFrontSheetTables();
     await ensureGoodsInFinishedByColumn();
+    await ensureSupplierOrdersPlacedTable();
     await ensureLabelTemplatesTable();
     await ensureLabelStandardsTable();
     await ensureLabelQueueTable();
