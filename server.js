@@ -9615,6 +9615,18 @@ app.get('/api/suppliers/search', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
+async function ensureGoodsInFinishedByColumn() {
+  try {
+    await withConnection(conn => conn.execute(
+      `ALTER TABLE GOODS_IN_SESSIONS ADD (FINISHED_BY VARCHAR2(200))`,
+      {},
+      { autoCommit: true }
+    ));
+  } catch (e) {
+    if (e.errorNum !== 1430) console.error('[goods-in] finished-by column:', e.message);
+  }
+}
+
 /* ---------------------------------------------------------
    SCAN GOODS (Goods In scanning)
    Requires GOODS_IN_SESSIONS + GOODS_IN_SCANNED_ITEMS — see
@@ -9629,7 +9641,7 @@ app.get('/api/goods-in/sessions', async (req, res) => {
   const status = (req.query.status || '').trim().toUpperCase();
   try {
     const result = await withConnection(conn => conn.execute(
-      `SELECT s.SESSION_ID, s.SUPPID, s.SUPPLIER_NAME, s.SCANNED_BY, s.STARTED_AT, s.STATUS, s.COMPLETED_AT,
+      `SELECT s.SESSION_ID, s.SUPPID, s.SUPPLIER_NAME, s.SCANNED_BY, s.STARTED_AT, s.STATUS, s.COMPLETED_AT, s.FINISHED_BY,
               (SELECT COUNT(*) FROM GOODS_IN_SCANNED_ITEMS i WHERE i.SESSION_ID = s.SESSION_ID) AS ITEM_COUNT
        FROM GOODS_IN_SESSIONS s
        ${status ? 'WHERE s.STATUS = :status' : ''}
@@ -9670,7 +9682,7 @@ app.get('/api/goods-in/sessions/:id', async (req, res) => {
   try {
     const data = await withConnection(async conn => {
       const sessionResult = await conn.execute(
-        `SELECT SESSION_ID, SUPPID, SUPPLIER_NAME, SCANNED_BY, STARTED_AT, STATUS, COMPLETED_AT
+        `SELECT SESSION_ID, SUPPID, SUPPLIER_NAME, SCANNED_BY, STARTED_AT, STATUS, COMPLETED_AT, FINISHED_BY
          FROM GOODS_IN_SESSIONS WHERE SESSION_ID = :id`,
         { id: req.params.id }
       );
@@ -9775,8 +9787,13 @@ app.post('/api/goods-in/sessions/:id/complete', async (req, res) => {
   try {
     await withConnection(async conn => {
       await conn.execute(
-        `UPDATE GOODS_IN_SESSIONS SET STATUS = 'COMPLETED', COMPLETED_AT = SYSTIMESTAMP WHERE SESSION_ID = :id`,
-        { id: req.params.id },
+        `UPDATE GOODS_IN_SESSIONS
+            SET STATUS = 'COMPLETED', COMPLETED_AT = SYSTIMESTAMP, FINISHED_BY = :finished_by
+          WHERE SESSION_ID = :id`,
+        {
+          id: req.params.id,
+          finished_by: { val: (req.portalUser && req.portalUser.name) ? String(req.portalUser.name).slice(0, 200) : null, type: oracledb.STRING }
+        },
         { autoCommit: true }
       );
     });
@@ -9790,7 +9807,9 @@ app.post('/api/goods-in/sessions/:id/restore', async (req, res) => {
   try {
     await withConnection(async conn => {
       await conn.execute(
-        `UPDATE GOODS_IN_SESSIONS SET STATUS = 'OPEN', COMPLETED_AT = NULL WHERE SESSION_ID = :id`,
+        `UPDATE GOODS_IN_SESSIONS
+            SET STATUS = 'OPEN', COMPLETED_AT = NULL, FINISHED_BY = NULL
+          WHERE SESSION_ID = :id`,
         { id: req.params.id },
         { autoCommit: true }
       );
@@ -17107,6 +17126,22 @@ function readFrontSheetUploads(req) {
   });
 }
 
+app.get('/api/invoices/front-sheets/barcode/:code', async (req, res) => {
+  const code = String(req.params.code || '').trim();
+  if (!code) return res.json({ item: null });
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT s.NAME
+       FROM VEBARCODES b
+       JOIN VESTOCK s ON s.STOCKID = b.STOCKID
+       WHERE b.BARCODE = :code`,
+      { code }
+    ));
+    const row = lower(result.rows)[0];
+    res.json({ item: row ? { name: row.name, barcode: code } : null });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
 app.get('/api/invoices/front-sheets/suppliers', async (req, res) => {
   try {
     const result = await withConnection(conn => conn.execute(
@@ -17338,6 +17373,7 @@ initPool()
     await ensureReturnsTables();
     await ensureSupplierCreditNoteTables();
     await ensureFrontSheetTables();
+    await ensureGoodsInFinishedByColumn();
     await ensureLabelTemplatesTable();
     await ensureLabelStandardsTable();
     await ensureLabelQueueTable();
