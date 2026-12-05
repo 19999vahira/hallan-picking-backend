@@ -585,6 +585,10 @@ function extraPortalModules(req) {
   }
   if (method === 'GET' && p === '/api/suppliers/search') return ['supplier', 'invoices', 'returns'];
   if ((method === 'GET' || method === 'PUT') && p === '/api/departments/margins') return ['picking', 'invoices'];
+  if (p.startsWith('/api/vector-import/')) {
+    if (method === 'POST' && p === '/api/vector-import/queue') return ['picking', 'goodsin'];
+    if (method === 'GET' && /^\/api\/vector-import\/[^/]+\/status$/.test(p)) return ['picking', 'goodsin'];
+  }
   if (p.startsWith('/api/goods-in/')) {
     if (method === 'GET' && p === '/api/goods-in/expiry-list') return ['picking', 'invoices', 'stockinfo'];
     if (method === 'POST' && p === '/api/goods-in/quick-add') return ['picking', 'invoices', 'stockinfo'];
@@ -9868,6 +9872,248 @@ app.put('/api/goodsin/placed-orders/:id/expected', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
+function goodsInInvoiceNumber(value) {
+  if (value === null || value === undefined || value === '') return { value: null };
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0) return { error: 'Use a number that is zero or more.' };
+  return { value: n };
+}
+
+async function ensureGoodsInInvoiceTables() {
+  const statements = [
+    `CREATE TABLE GOODS_IN_INVOICE_STAGE (
+       SESSION_ID     NUMBER PRIMARY KEY,
+       INVOICING_DONE CHAR(1) DEFAULT 'N' NOT NULL,
+       PRICE_DONE     CHAR(1) DEFAULT 'N' NOT NULL
+     )`,
+    `CREATE TABLE GOODS_IN_INVOICE_LINES (
+       SESSION_ID    NUMBER NOT NULL,
+       ITEM_ID       NUMBER NOT NULL,
+       QTY_BOX       NUMBER,
+       QTY_PER_BOX   NUMBER,
+       BOX_PRICE     NUMBER,
+       RETAIL_PRICE  NUMBER,
+       COST_EDITED   CHAR(1) DEFAULT 'N' NOT NULL,
+       RETAIL_EDITED CHAR(1) DEFAULT 'N' NOT NULL,
+       PRIMARY KEY (SESSION_ID, ITEM_ID)
+     )`
+  ];
+  await withConnection(async conn => {
+    for (const sql of statements) {
+      try {
+        await conn.execute(sql, {}, { autoCommit: true });
+        console.log('[goodsin] applied:', sql.trim().split(/\s+/).slice(0, 4).join(' '));
+      } catch (e) {
+        if (e.errorNum !== 955 && e.errorNum !== 1430) console.error('[goodsin] schema error:', e.message);
+      }
+    }
+  });
+}
+
+function goodsInInvoiceQtyBox(quantity, packSize) {
+  const qty = Number(quantity);
+  const pack = Number(packSize);
+  if (!Number.isFinite(qty)) return null;
+  if (Number.isFinite(pack) && pack > 0) return Math.round((qty / pack) * 1000) / 1000;
+  return qty;
+}
+
+app.get('/api/goodsin/finished-sessions', async (req, res) => {
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT s.SESSION_ID, s.SUPPLIER_NAME,
+              TO_CHAR(s.COMPLETED_AT, 'YYYY-MM-DD') AS COMPLETED_ON,
+              (SELECT COUNT(*) FROM GOODS_IN_SCANNED_ITEMS i WHERE i.SESSION_ID = s.SESSION_ID) AS ITEM_COUNT,
+              TRIM(NVL(st.INVOICING_DONE, 'N')) AS INVOICING_DONE,
+              TRIM(NVL(st.PRICE_DONE, 'N')) AS PRICE_DONE
+         FROM GOODS_IN_SESSIONS s
+         LEFT JOIN GOODS_IN_INVOICE_STAGE st ON st.SESSION_ID = s.SESSION_ID
+        WHERE s.STATUS = 'COMPLETED'
+        ORDER BY s.COMPLETED_AT DESC, s.SESSION_ID DESC`
+    ));
+    res.json({ sessions: lower(result.rows) });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.get('/api/goodsin/sessions/:id/invoice', async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id < 1) return res.status(400).json({ error: 'Scan not found.' });
+  try {
+    const data = await withConnection(async conn => {
+      const sessionResult = await conn.execute(
+        `SELECT s.SESSION_ID, s.SUPPID, s.SUPPLIER_NAME, s.STATUS,
+                TRIM(NVL(st.INVOICING_DONE, 'N')) AS INVOICING_DONE,
+                TRIM(NVL(st.PRICE_DONE, 'N')) AS PRICE_DONE
+           FROM GOODS_IN_SESSIONS s
+           LEFT JOIN GOODS_IN_INVOICE_STAGE st ON st.SESSION_ID = s.SESSION_ID
+          WHERE s.SESSION_ID = :id`,
+        { id }
+      );
+      const session = lower(sessionResult.rows)[0];
+      if (!session) return null;
+      let suppid = session.suppid;
+      if (!suppid && session.supplier_name) {
+        const supplierResult = await conn.execute(
+          `SELECT SUPPID FROM SUPPLIERS
+            WHERE UPPER(TRIM(NAME)) = UPPER(TRIM(:name)) AND ROWNUM = 1`,
+          { name: session.supplier_name }
+        );
+        const supplier = lower(supplierResult.rows)[0];
+        if (supplier) suppid = supplier.suppid;
+      }
+      const itemsResult = await conn.execute(
+        `SELECT i.ITEM_ID, i.STOCKID, i.ITEM_NAME, i.BARCODE, i.PACK_SIZE, i.QUANTITY,
+                ss.COST_NET AS PREVIOUS_COST, ss.PACKSIZE AS PACK_SIZE_PREVIOUS,
+                sp.PRICE_NET AS STOCK_RETAIL,
+                d.NAME AS DEPARTMENT_NAME, NVL(d.MIN_MARGIN_PCT, 38) AS MIN_MARGIN_PCT,
+                ln.QTY_BOX AS SAVED_QTY_BOX, ln.QTY_PER_BOX AS SAVED_QTY_PER_BOX,
+                ln.BOX_PRICE AS SAVED_BOX_PRICE, ln.RETAIL_PRICE AS SAVED_RETAIL,
+                TRIM(NVL(ln.COST_EDITED, 'N')) AS COST_EDITED,
+                TRIM(NVL(ln.RETAIL_EDITED, 'N')) AS RETAIL_EDITED
+           FROM GOODS_IN_SCANNED_ITEMS i
+           LEFT JOIN VESTOCK s ON s.STOCKID = i.STOCKID
+           LEFT JOIN VEDEPTS d ON d.DEPTID = s.DEPTID
+           LEFT JOIN SUPPLIER_STOCK ss ON ss.STOCKID = i.STOCKID AND ss.SUPPID = :suppid
+           LEFT JOIN STOCK_PRICES sp ON sp.STOCKID = i.STOCKID AND sp.PRICEID = 1
+           LEFT JOIN GOODS_IN_INVOICE_LINES ln ON ln.SESSION_ID = i.SESSION_ID AND ln.ITEM_ID = i.ITEM_ID
+          WHERE i.SESSION_ID = :id
+          ORDER BY i.ITEM_ID`,
+        { id, suppid: suppid || null }
+      );
+      const lines = lower(itemsResult.rows).map(row => {
+        const qtyPer = row.saved_qty_per_box == null
+          ? (row.pack_size == null || row.pack_size === '' ? 1 : Number(row.pack_size) || 1)
+          : Number(row.saved_qty_per_box);
+        const qtyBox = row.saved_qty_box == null
+          ? goodsInInvoiceQtyBox(row.quantity, row.pack_size)
+          : Number(row.saved_qty_box);
+        const previous = row.previous_cost == null ? null : Number(row.previous_cost);
+        const boxPrice = row.saved_box_price == null
+          ? (previous == null ? null : Math.round(previous * qtyPer * 100) / 100)
+          : Number(row.saved_box_price);
+        const retail = row.saved_retail == null
+          ? (row.stock_retail == null ? null : Number(row.stock_retail))
+          : Number(row.saved_retail);
+        return {
+          item_id: row.item_id,
+          stockid: row.stockid,
+          item_name: row.item_name,
+          barcode: row.barcode,
+          qty_box: qtyBox,
+          qty_per_box: qtyPer,
+          box_price: boxPrice,
+          retail_price: retail,
+          previous_cost: previous,
+          pack_size_previous: row.pack_size_previous == null ? null : Number(row.pack_size_previous),
+          department_name: row.department_name || '',
+          min_margin_pct: row.min_margin_pct == null ? 38 : Number(row.min_margin_pct),
+          cost_edited: row.cost_edited === 'Y' ? 'Y' : 'N',
+          retail_edited: row.retail_edited === 'Y' ? 'Y' : 'N'
+        };
+      });
+      return {
+        session: {
+          session_id: session.session_id,
+          supplier_name: session.supplier_name,
+          invoicing_done: session.invoicing_done === 'Y' ? 'Y' : 'N',
+          price_done: session.price_done === 'Y' ? 'Y' : 'N'
+        },
+        lines
+      };
+    });
+    if (!data) return res.status(404).json({ error: 'Scan not found.' });
+    res.json(data);
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.put('/api/goodsin/sessions/:id/invoice-lines/:itemId', async (req, res) => {
+  const id = Number(req.params.id);
+  const itemId = Number(req.params.itemId);
+  if (!Number.isInteger(id) || id < 1 || !Number.isInteger(itemId) || itemId < 1) {
+    return res.status(400).json({ error: 'Line not found.' });
+  }
+  const body = req.body || {};
+  const qtyBox = goodsInInvoiceNumber(body.qty_box);
+  const qtyPer = goodsInInvoiceNumber(body.qty_per_box);
+  const boxPrice = goodsInInvoiceNumber(body.box_price);
+  const retail = goodsInInvoiceNumber(body.retail_price);
+  const bad = [qtyBox, qtyPer, boxPrice, retail].find(part => part.error);
+  if (bad) return res.status(400).json({ error: bad.error });
+  const costEdited = body.cost_edited === 'Y' || body.cost_edited === true ? 'Y' : 'N';
+  const retailEdited = body.retail_edited === 'Y' || body.retail_edited === true ? 'Y' : 'N';
+  try {
+    const saved = await withConnection(async conn => {
+      const owned = await conn.execute(
+        `SELECT ITEM_ID FROM GOODS_IN_SCANNED_ITEMS WHERE SESSION_ID = :id AND ITEM_ID = :itemId`,
+        { id, itemId }
+      );
+      if (!owned.rows.length) return false;
+      await conn.execute(
+        `MERGE INTO GOODS_IN_INVOICE_LINES t
+         USING (SELECT :id AS SESSION_ID, :itemId AS ITEM_ID FROM DUAL) s
+            ON (t.SESSION_ID = s.SESSION_ID AND t.ITEM_ID = s.ITEM_ID)
+          WHEN MATCHED THEN UPDATE SET
+            QTY_BOX = :qtyBox, QTY_PER_BOX = :qtyPer, BOX_PRICE = :boxPrice, RETAIL_PRICE = :retail,
+            COST_EDITED = :costEdited, RETAIL_EDITED = :retailEdited
+          WHEN NOT MATCHED THEN INSERT
+            (SESSION_ID, ITEM_ID, QTY_BOX, QTY_PER_BOX, BOX_PRICE, RETAIL_PRICE, COST_EDITED, RETAIL_EDITED)
+            VALUES (:id, :itemId, :qtyBox, :qtyPer, :boxPrice, :retail, :costEdited, :retailEdited)`,
+        {
+          id, itemId,
+          qtyBox: qtyBox.value, qtyPer: qtyPer.value, boxPrice: boxPrice.value, retail: retail.value,
+          costEdited, retailEdited
+        },
+        { autoCommit: true }
+      );
+      return true;
+    });
+    if (!saved) return res.status(404).json({ error: 'Line not found.' });
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.put('/api/goodsin/sessions/:id/invoice-stage', async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id < 1) return res.status(400).json({ error: 'Scan not found.' });
+  const stage = String((req.body && req.body.stage) || '');
+  if (stage !== 'invoicing' && stage !== 'price') return res.status(400).json({ error: 'Choose invoicing or price.' });
+  try {
+    const saved = await withConnection(async conn => {
+      const owned = await conn.execute(
+        `SELECT SESSION_ID FROM GOODS_IN_SESSIONS WHERE SESSION_ID = :id`,
+        { id }
+      );
+      if (!owned.rows.length) return false;
+      if (stage === 'invoicing') {
+        await conn.execute(
+          `MERGE INTO GOODS_IN_INVOICE_STAGE t
+           USING (SELECT :id AS SESSION_ID FROM DUAL) s
+              ON (t.SESSION_ID = s.SESSION_ID)
+            WHEN MATCHED THEN UPDATE SET INVOICING_DONE = 'Y'
+            WHEN NOT MATCHED THEN INSERT (SESSION_ID, INVOICING_DONE, PRICE_DONE)
+              VALUES (:id, 'Y', 'N')`,
+          { id },
+          { autoCommit: true }
+        );
+      } else {
+        await conn.execute(
+          `MERGE INTO GOODS_IN_INVOICE_STAGE t
+           USING (SELECT :id AS SESSION_ID FROM DUAL) s
+              ON (t.SESSION_ID = s.SESSION_ID)
+            WHEN MATCHED THEN UPDATE SET PRICE_DONE = 'Y'
+            WHEN NOT MATCHED THEN INSERT (SESSION_ID, INVOICING_DONE, PRICE_DONE)
+              VALUES (:id, 'N', 'Y')`,
+          { id },
+          { autoCommit: true }
+        );
+      }
+      return true;
+    });
+    if (!saved) return res.status(404).json({ error: 'Scan not found.' });
+    res.json({ ok: true, stage });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
 /* ---------------------------------------------------------
    SCAN GOODS (Goods In scanning)
    Requires GOODS_IN_SESSIONS + GOODS_IN_SCANNED_ITEMS — see
@@ -17616,6 +17862,7 @@ initPool()
     await ensureFrontSheetTables();
     await ensureGoodsInFinishedByColumn();
     await ensureSupplierOrdersPlacedTable();
+    await ensureGoodsInInvoiceTables();
     await ensureLabelTemplatesTable();
     await ensureLabelStandardsTable();
     await ensureLabelQueueTable();
