@@ -9894,6 +9894,20 @@ app.put('/api/goodsin/placed-orders/:id/expected', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
+app.delete('/api/goodsin/placed-orders/:id', async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id < 1) return res.status(400).json({ error: 'Order not found.' });
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `DELETE FROM SUPPLIER_ORDERS_PLACED WHERE ORDER_ID = :id`,
+      { id },
+      { autoCommit: true }
+    ));
+    if (!result.rowsAffected) return res.status(404).json({ error: 'Order not found.' });
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
 function goodsInInvoiceNumber(value) {
   if (value === null || value === undefined || value === '') return { value: null };
   const n = Number(value);
