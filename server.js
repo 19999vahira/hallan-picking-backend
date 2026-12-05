@@ -10511,6 +10511,7 @@ app.put('/api/goodsin/sessions/:id/discrepancies', async (req, res) => {
       const session = await goodsInLoadStageSession(conn, id);
       if (!session) return false;
       await goodsInReplaceDiscrepancies(conn, id, lines);
+      await conn.commit();
       return true;
     });
     if (!saved) return res.status(404).json({ error: 'Scan not found.' });
