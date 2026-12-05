@@ -7,14 +7,20 @@
     "start": "node server.js"
   },
   "dependencies": {
+    "@napi-rs/canvas": "^1.2.1",
+    "@zxing/library": "^0.23.0",
     "adm-zip": "^0.5.14",
     "bcryptjs": "^2.4.3",
+    "busboy": "^1.6.0",
+    "bwip-js": "^4.11.4",
     "compression": "^1.7.4",
     "cors": "^2.8.5",
     "dotenv": "^18.0.7",
     "express": "^4.19.2",
     "jsonwebtoken": "^9.0.2",
     "oracledb": "^6.5.1",
+    "pdf-lib": "^1.17.1",
+    "pdfjs-dist": "^4.10.38",
     "sharp": "^0.34.0"
   },
   "engines": {

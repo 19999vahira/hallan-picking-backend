@@ -16,6 +16,9 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const rotaSecurity = require('./rota-security');
 const drivePhotos = require('./drive-photos');
+const invoiceFiles = require('./invoice-files');
+const frontSheetPdf = require('./front-sheet-pdf');
+const Busboy = require('busboy');
 
 
 const PORTAL_PUBLIC_BASE_URL = (process.env.WHATSAPP_PUBLIC_BASE_URL || process.env.RENDER_EXTERNAL_URL || 'https://hallan-picking-backend.onrender.com').replace(/\/$/, '');
@@ -126,6 +129,8 @@ app.use((req, res, next) => {
     ? req.path.slice(0, -1)
     : req.path;
   if (normalizedPath === '/api/whatsapp/webhook') return jsonParserWebhook(req, res, next);
+  // This upload is multipart, not JSON. Every other path still uses the JSON parser.
+  if (req.method === 'POST' && normalizedPath === '/api/invoices/front-sheets/upload') return next();
   return jsonParserLarge(req, res, next);
 });
 
@@ -16956,10 +16961,343 @@ app.delete('/api/labels-queue/:id', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
+/* ---------------------------------------------------------
+   FRONT SHEETS
+   A printed goods-in checklist (barcode FS + sheet id) and the
+   scanned invoices filed under INVOICE_DIR. Routes stay under
+   /api/invoices/ so the existing invoices module check applies.
+   --------------------------------------------------------- */
+async function ensureFrontSheetTables() {
+  const statements = [
+    `CREATE TABLE FRONT_SHEETS (
+       SHEET_ID       NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+       SUPPID         NUMBER,
+       SUPPLIER_NAME  VARCHAR2(200) NOT NULL,
+       SHEET_DATE     DATE NOT NULL,
+       DAMAGES        VARCHAR2(2000),
+       EXTRAS         VARCHAR2(2000),
+       MISSING_ITEMS  VARCHAR2(2000),
+       BARCODE        VARCHAR2(40),
+       STATUS         VARCHAR2(20) DEFAULT 'PENDING' NOT NULL,
+       FILE_REL       VARCHAR2(400),
+       CREATED_BY     VARCHAR2(200),
+       CREATED_AT     TIMESTAMP DEFAULT SYSTIMESTAMP,
+       SAVED_AT       TIMESTAMP
+     )`,
+    `CREATE UNIQUE INDEX FRONT_SHEETS_BARCODE_UX ON FRONT_SHEETS (BARCODE)`,
+    `CREATE INDEX FRONT_SHEETS_STATUS_IX ON FRONT_SHEETS (STATUS, SHEET_DATE)`
+  ];
+  await withConnection(async conn => {
+    for (const sql of statements) {
+      try {
+        await conn.execute(sql, {}, { autoCommit: true });
+        console.log('[front-sheets] applied:', sql.trim().split(/\s+/).slice(0, 3).join(' '));
+      } catch (e) {
+        if (e.errorNum !== 955) console.error('[front-sheets] schema error:', e.message);
+      }
+    }
+  });
+}
+
+function frontSheetUserName(req) {
+  return (req.portalUser && req.portalUser.name) ? String(req.portalUser.name).slice(0, 200) : null;
+}
+function frontSheetId(value) {
+  const id = Number(value);
+  return Number.isInteger(id) && id > 0 ? id : null;
+}
+function frontSheetIsoDate(value) {
+  const s = String(value || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return null;
+  const [y, m, d] = s.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d) return null;
+  return s;
+}
+function frontSheetNote(value) {
+  const s = String(value == null ? '' : value).replace(/\u0000/g, '').trim();
+  return s ? s.slice(0, 2000) : null;
+}
+function frontSheetPublic(row) {
+  return {
+    sheet_id: row.sheet_id,
+    suppid: row.suppid,
+    supplier_name: row.supplier_name,
+    sheet_date: String(row.sheet_date || '').slice(0, 10),
+    damages: row.damages || '',
+    extras: row.extras || '',
+    missing_items: row.missing_items || '',
+    barcode: row.barcode,
+    status: row.status,
+    has_file: !!row.file_rel
+  };
+}
+const FRONT_SHEET_COLUMNS = `SHEET_ID, SUPPID, SUPPLIER_NAME, TO_CHAR(SHEET_DATE, 'YYYY-MM-DD') AS SHEET_DATE,
+  DAMAGES, EXTRAS, MISSING_ITEMS, BARCODE, STATUS, FILE_REL`;
+async function loadFrontSheet(id) {
+  const result = await withConnection(conn => conn.execute(
+    `SELECT ${FRONT_SHEET_COLUMNS} FROM FRONT_SHEETS WHERE SHEET_ID = :id`,
+    { id }
+  ));
+  return lower(result.rows)[0] || null;
+}
+function sendFrontSheetPdf(res, buffer, filename) {
+  res.setHeader('Content-Type', 'application/pdf');
+  res.setHeader('Content-Disposition', 'inline; filename="' + filename + '"');
+  res.send(buffer);
+}
+function readFrontSheetUploads(req) {
+  return new Promise((resolve, reject) => {
+    let bb;
+    try {
+      bb = Busboy({ headers: req.headers, limits: { files: 20, fileSize: 140 * 1024 * 1024, fields: 5 } });
+    } catch (e) {
+      reject(e);
+      return;
+    }
+    const files = [];
+    const skipped = [];
+    let pending = 0;
+    let finished = false;
+    const done = () => { if (finished && pending === 0) resolve({ files, skipped }); };
+    bb.on('file', (name, stream, info) => {
+      pending += 1;
+      const chunks = [];
+      let limited = false;
+      const filename = info && info.filename ? path.basename(info.filename) : 'upload.pdf';
+      stream.on('limit', () => { limited = true; });
+      stream.on('data', (d) => chunks.push(d));
+      stream.on('error', reject);
+      stream.on('end', () => {
+        pending -= 1;
+        if (limited) skipped.push(filename + ' is larger than 140MB and was not saved');
+        else {
+          const buffer = Buffer.concat(chunks);
+          const isPdf = buffer.length >= 5 && buffer.subarray(0, 5).toString() === '%PDF-';
+          if (!isPdf) skipped.push(filename + ' is not a PDF and was not saved');
+          else files.push({ filename, buffer });
+        }
+        done();
+      });
+    });
+    bb.on('error', reject);
+    bb.on('finish', () => { finished = true; done(); });
+    req.pipe(bb);
+  });
+}
+
+app.get('/api/invoices/front-sheets/suppliers', async (req, res) => {
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT SUPPID, NAME FROM SUPPLIERS WHERE NAME IS NOT NULL ORDER BY NAME`
+    ));
+    res.json({ items: lower(result.rows).map(r => ({ suppid: r.suppid, name: r.name })) });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.get('/api/invoices/front-sheets', async (req, res) => {
+  const status = String(req.query.status || '').trim().toUpperCase();
+  if (status !== 'PENDING' && status !== 'SAVED') {
+    return res.status(400).json({ error: 'status must be pending or saved' });
+  }
+  const q = String(req.query.q || '').trim().slice(0, 200);
+  if (req.query.date && !frontSheetIsoDate(req.query.date)) {
+    return res.status(400).json({ error: 'date must be YYYY-MM-DD' });
+  }
+  const sheetDate = frontSheetIsoDate(req.query.date);
+  let sql = `SELECT ${FRONT_SHEET_COLUMNS} FROM FRONT_SHEETS WHERE STATUS = :status`;
+  const binds = { status };
+  if (q) {
+    sql += ` AND UPPER(SUPPLIER_NAME) LIKE :q ESCAPE '\\'`;
+    binds.q = '%' + q.toUpperCase().replace(/[\\%_]/g, (ch) => '\\' + ch) + '%';
+  }
+  if (sheetDate) {
+    sql += ` AND SHEET_DATE = TO_DATE(:sheet_date, 'YYYY-MM-DD')`;
+    binds.sheet_date = sheetDate;
+  }
+  sql += ` ORDER BY SHEET_DATE DESC, SUPPLIER_NAME, SHEET_ID DESC`;
+  try {
+    const result = await withConnection(conn => conn.execute(sql, binds));
+    res.json({ sheets: lower(result.rows).map(frontSheetPublic) });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/invoices/front-sheets', async (req, res) => {
+  const body = req.body || {};
+  const suppid = frontSheetId(body.suppid);
+  const sheetDate = frontSheetIsoDate(body.sheet_date);
+  if (!suppid) return res.status(400).json({ error: 'Choose a supplier' });
+  if (!sheetDate) return res.status(400).json({ error: 'Choose a date' });
+  try {
+    const sheet = await withConnection(async conn => {
+      const found = await conn.execute(
+        `SELECT SUPPID, NAME FROM SUPPLIERS WHERE SUPPID = :suppid`,
+        { suppid }
+      );
+      const supplier = lower(found.rows)[0];
+      if (!supplier || !supplier.name) {
+        const err = new Error('Choose a supplier');
+        err.status = 400;
+        throw err;
+      }
+      const inserted = await conn.execute(
+        `INSERT INTO FRONT_SHEETS (SUPPID, SUPPLIER_NAME, SHEET_DATE, DAMAGES, EXTRAS, MISSING_ITEMS, STATUS, CREATED_BY)
+         VALUES (:suppid, :supplier_name, TO_DATE(:sheet_date, 'YYYY-MM-DD'), :damages, :extras, :missing_items, 'PENDING', :created_by)
+         RETURNING SHEET_ID INTO :new_id`,
+        {
+          suppid,
+          supplier_name: String(supplier.name).slice(0, 200),
+          sheet_date: sheetDate,
+          damages: { val: frontSheetNote(body.damages), type: oracledb.STRING },
+          extras: { val: frontSheetNote(body.extras), type: oracledb.STRING },
+          missing_items: { val: frontSheetNote(body.missing_items), type: oracledb.STRING },
+          created_by: { val: frontSheetUserName(req), type: oracledb.STRING },
+          new_id: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT }
+        },
+        { autoCommit: false }
+      );
+      const id = inserted.outBinds.new_id[0];
+      const barcode = frontSheetPdf.barcodeText(id);
+      await conn.execute(
+        `UPDATE FRONT_SHEETS SET BARCODE = :barcode WHERE SHEET_ID = :id`,
+        { barcode, id },
+        { autoCommit: true }
+      );
+      const loaded = await conn.execute(
+        `SELECT ${FRONT_SHEET_COLUMNS} FROM FRONT_SHEETS WHERE SHEET_ID = :id`,
+        { id }
+      );
+      return lower(loaded.rows)[0];
+    });
+    res.json({ sheet: frontSheetPublic(sheet) });
+  } catch (e) {
+    if (e.status === 400) return res.status(400).json({ error: e.message });
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+app.get('/api/invoices/front-sheets/:id/print', async (req, res) => {
+  const id = frontSheetId(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Bad sheet id' });
+  try {
+    const sheet = await loadFrontSheet(id);
+    if (!sheet) return res.status(404).json({ error: 'That front sheet was not found' });
+    const pdf = await frontSheetPdf.buildFrontSheetPdf(sheet);
+    sendFrontSheetPdf(res, pdf, (sheet.barcode || 'front-sheet') + '.pdf');
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.get('/api/invoices/front-sheets/:id/file', async (req, res) => {
+  const id = frontSheetId(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Bad sheet id' });
+  try {
+    const sheet = await loadFrontSheet(id);
+    if (!sheet || !sheet.file_rel) return res.status(404).json({ error: 'That invoice has not been saved' });
+    const pdf = await invoiceFiles.readPdf(sheet.file_rel);
+    if (!pdf) return res.status(404).json({ error: 'The saved invoice file is not in the OneDrive folder' });
+    sendFrontSheetPdf(res, pdf, (sheet.barcode || 'invoice') + '.pdf');
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.delete('/api/invoices/front-sheets/:id', async (req, res) => {
+  const id = frontSheetId(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Bad sheet id' });
+  try {
+    const removed = await withConnection(conn => conn.execute(
+      `DELETE FROM FRONT_SHEETS WHERE SHEET_ID = :id AND STATUS = 'PENDING' AND FILE_REL IS NULL`,
+      { id },
+      { autoCommit: true }
+    ));
+    if (!removed.rowsAffected) {
+      return res.status(400).json({ error: 'Only a pending sheet with no saved invoice can be removed' });
+    }
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/invoices/front-sheets/upload', async (req, res) => {
+  if (!invoiceFiles.configured()) {
+    req.resume();
+    return res.status(400).json({ error: 'INVOICE_DIR is not set. Set it to the OneDrive folder before saving invoices.' });
+  }
+  let uploaded;
+  try {
+    uploaded = await readFrontSheetUploads(req);
+  } catch (e) {
+    console.error(e);
+    return res.status(400).json({ error: 'Upload the invoices as PDF files.' });
+  }
+  const saved = [];
+  const duplicates = [];
+  const unrecognized = [];
+  const leading = [];
+  const fileErrors = uploaded.skipped.slice();
+  try {
+    for (const file of uploaded.files) {
+      let split;
+      try {
+        split = await frontSheetPdf.splitUploadedPdf(file.buffer);
+      } catch (e) {
+        console.error(e);
+        fileErrors.push(file.filename + ' could not be read');
+        continue;
+      }
+      if (split.leadingPages) leading.push({ file: file.filename, pages: split.leadingPages });
+      for (const group of split.groups) {
+        const id = Number(String(group.barcode).replace(/^FS/i, ''));
+        const row = await loadFrontSheet(id);
+        if (!row || row.barcode !== group.barcode) {
+          unrecognized.push(group.barcode);
+          continue;
+        }
+        if (row.status !== 'PENDING' || row.file_rel) {
+          duplicates.push({ barcode: row.barcode, supplier_name: row.supplier_name, sheet_date: String(row.sheet_date || '').slice(0, 10) });
+          continue;
+        }
+        const filename = invoiceFiles.safeFileName(row.supplier_name, row.barcode);
+        const dateFolder = String(row.sheet_date || '').slice(0, 10);
+        let rel = null;
+        try {
+          rel = await invoiceFiles.savePdf({ dateFolder, filename, buffer: group.pdf });
+          const updated = await withConnection(conn => conn.execute(
+            `UPDATE FRONT_SHEETS
+                SET STATUS = 'SAVED', FILE_REL = :file_rel, SAVED_AT = SYSTIMESTAMP
+              WHERE SHEET_ID = :id AND STATUS = 'PENDING' AND FILE_REL IS NULL`,
+            { file_rel: rel, id: row.sheet_id },
+            { autoCommit: true }
+          ));
+          if (!updated.rowsAffected) {
+            await invoiceFiles.removePdf(rel);
+            duplicates.push({ barcode: row.barcode, supplier_name: row.supplier_name, sheet_date: dateFolder });
+            continue;
+          }
+          saved.push({
+            sheet_id: row.sheet_id,
+            barcode: row.barcode,
+            supplier_name: row.supplier_name,
+            sheet_date: dateFolder,
+            pages: group.pages
+          });
+        } catch (e) {
+          if (rel) { try { await invoiceFiles.removePdf(rel); } catch (_) { /* leave the row pending */ } }
+          console.error(e);
+          fileErrors.push(row.barcode + ' could not be saved');
+        }
+      }
+    }
+    if (!uploaded.files.length && !fileErrors.length) {
+      return res.status(400).json({ error: 'Choose at least one PDF' });
+    }
+    res.json({ saved, duplicates, unrecognized, leading_pages: leading, file_errors: fileErrors });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
 initPool()
   .then(async () => {
     await ensureReturnsTables();
     await ensureSupplierCreditNoteTables();
+    await ensureFrontSheetTables();
     await ensureLabelTemplatesTable();
     await ensureLabelStandardsTable();
     await ensureLabelQueueTable();
