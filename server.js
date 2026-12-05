@@ -9689,15 +9689,19 @@ app.get('/api/suppliers/search', async (req, res) => {
 });
 
 async function ensureGoodsInFinishedByColumn() {
-  try {
-    await withConnection(conn => conn.execute(
-      `ALTER TABLE GOODS_IN_SESSIONS ADD (FINISHED_BY VARCHAR2(200))`,
-      {},
-      { autoCommit: true }
-    ));
-  } catch (e) {
-    if (e.errorNum !== 1430) console.error('[goods-in] finished-by column:', e.message);
-  }
+  const statements = [
+    `ALTER TABLE GOODS_IN_SESSIONS ADD (FINISHED_BY VARCHAR2(200))`,
+    `ALTER TABLE GOODS_IN_SESSIONS ADD (PLACED_ORDER_ID NUMBER)`
+  ];
+  await withConnection(async conn => {
+    for (const sql of statements) {
+      try {
+        await conn.execute(sql, {}, { autoCommit: true });
+      } catch (e) {
+        if (e.errorNum !== 1430) console.error('[goods-in] finished-by column:', e.message);
+      }
+    }
+  });
 }
 
 /* ---------------------------------------------------------
@@ -9749,7 +9753,8 @@ async function ensureSupplierOrdersPlacedTable() {
      )`,
     `CREATE INDEX SUPPLIER_ORDERS_PLACED_AT_IX ON SUPPLIER_ORDERS_PLACED (ORDERED_AT)`,
     `ALTER TABLE SUPPLIER_ORDERS_PLACED ADD (START_SCANNING CHAR(1) DEFAULT 'N' NOT NULL)`,
-    `ALTER TABLE SUPPLIER_ORDERS_PLACED ADD (SCANNING_YES_AT TIMESTAMP)`
+    `ALTER TABLE SUPPLIER_ORDERS_PLACED ADD (SCANNING_YES_AT TIMESTAMP)`,
+    `ALTER TABLE SUPPLIER_ORDERS_PLACED ADD (SCAN_CLOSED CHAR(1) DEFAULT 'N')`
   ];
   await withConnection(async conn => {
     for (const sql of statements) {
@@ -9791,6 +9796,23 @@ app.get('/api/goodsin/placed-orders', async (req, res) => {
   if (filters.expected === 'unallocated') where.push('EXPECTED_ON IS NULL');
   if (filters.scanning === 'yes') where.push(`TRIM(NVL(START_SCANNING, 'N')) = 'Y'`);
   if (filters.scanning === 'no') where.push(`TRIM(NVL(START_SCANNING, 'N')) = 'N'`);
+  if (String(req.query.scanlist || '') === 'open') {
+    where.push(`NVL(SCAN_CLOSED, 'N') <> 'Y'`);
+    where.push(`NOT (
+      EXISTS (
+        SELECT 1 FROM GOODS_IN_SESSIONS s
+        WHERE s.STATUS = 'COMPLETED'
+          AND UPPER(TRIM(s.SUPPLIER_NAME)) = UPPER(TRIM(SUPPLIER_ORDERS_PLACED.SUPPLIER_NAME))
+          AND s.COMPLETED_AT >= NVL(SUPPLIER_ORDERS_PLACED.SCANNING_YES_AT, SUPPLIER_ORDERS_PLACED.ORDERED_AT)
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM GOODS_IN_SESSIONS o
+        WHERE o.STATUS = 'OPEN'
+          AND UPPER(TRIM(o.SUPPLIER_NAME)) = UPPER(TRIM(SUPPLIER_ORDERS_PLACED.SUPPLIER_NAME))
+          AND o.STARTED_AT >= NVL(SUPPLIER_ORDERS_PLACED.SCANNING_YES_AT, SUPPLIER_ORDERS_PLACED.ORDERED_AT)
+      )
+    )`);
+  }
   try {
     const result = await withConnection(conn => conn.execute(
       `SELECT ORDER_ID, SUPPLIER_NAME, ORDERED_BY,
@@ -10896,14 +10918,19 @@ app.post('/api/goods-in/sessions', async (req, res) => {
   if (!supplier_name || !scanned_by) {
     return res.status(400).json({ error: 'supplier_name and scanned_by are required' });
   }
+  const placed = Number(req.body && req.body.placed_order_id);
+  const placedOrderId = Number.isInteger(placed) && placed > 0 ? placed : null;
   try {
     const sessionId = await withConnection(async conn => {
       const result = await conn.execute(
-        `INSERT INTO GOODS_IN_SESSIONS (SUPPID, SUPPLIER_NAME, SCANNED_BY)
-         VALUES (:suppid, :supplier_name, :scanned_by)
+        `INSERT INTO GOODS_IN_SESSIONS (SUPPID, SUPPLIER_NAME, SCANNED_BY, PLACED_ORDER_ID)
+         VALUES (:suppid, :supplier_name, :scanned_by, :placed_order_id)
          RETURNING SESSION_ID INTO :out_id`,
         {
-          suppid: suppid || null, supplier_name, scanned_by,
+          suppid: suppid || null,
+          supplier_name,
+          scanned_by,
+          placed_order_id: { val: placedOrderId, type: oracledb.NUMBER },
           out_id: { dir: oracledb.BIND_OUT, type: oracledb.NUMBER }
         },
         { autoCommit: true }
@@ -11022,8 +11049,15 @@ app.delete('/api/goods-in/items/:id', async (req, res) => {
 //      been downloaded. The rows in GOODS_IN_SCANNED_ITEMS stay exactly as
 //      they are — completing a session never deletes anything. ----
 app.post('/api/goods-in/sessions/:id/complete', async (req, res) => {
+  const fromBody = Number(req.body && req.body.placed_order_id);
+  const requestedOrderId = Number.isInteger(fromBody) && fromBody > 0 ? fromBody : null;
   try {
     await withConnection(async conn => {
+      const session = lower((await conn.execute(
+        `SELECT PLACED_ORDER_ID FROM GOODS_IN_SESSIONS WHERE SESSION_ID = :id`,
+        { id: req.params.id }
+      )).rows)[0];
+      const orderId = requestedOrderId || (session && session.placed_order_id) || null;
       await conn.execute(
         `UPDATE GOODS_IN_SESSIONS
             SET STATUS = 'COMPLETED', COMPLETED_AT = SYSTIMESTAMP, FINISHED_BY = :finished_by
@@ -11031,10 +11065,85 @@ app.post('/api/goods-in/sessions/:id/complete', async (req, res) => {
         {
           id: req.params.id,
           finished_by: { val: (req.portalUser && req.portalUser.name) ? String(req.portalUser.name).slice(0, 200) : null, type: oracledb.STRING }
-        },
+        }
+      );
+      if (orderId) {
+        await conn.execute(
+          `UPDATE GOODS_IN_SESSIONS SET PLACED_ORDER_ID = :order_id WHERE SESSION_ID = :id`,
+          { id: req.params.id, order_id: orderId }
+        );
+        await conn.execute(
+          `UPDATE SUPPLIER_ORDERS_PLACED SET SCAN_CLOSED = 'Y' WHERE ORDER_ID = :order_id`,
+          { order_id: orderId }
+        );
+      }
+      await conn.commit();
+    });
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.put('/api/goodsin/sessions/:id/placed-order', async (req, res) => {
+  const id = Number(req.params.id);
+  const orderId = Number(req.body && req.body.order_id);
+  if (!Number.isInteger(id) || id < 1) return res.status(400).json({ error: 'Scan not found.' });
+  if (!Number.isInteger(orderId) || orderId < 1) return res.status(400).json({ error: 'Choose an order.' });
+  try {
+    const saved = await withConnection(async conn => {
+      const result = await conn.execute(
+        `UPDATE GOODS_IN_SESSIONS SET PLACED_ORDER_ID = :orderId WHERE SESSION_ID = :id`,
+        { orderId, id },
         { autoCommit: true }
       );
+      return result.rowsAffected;
     });
+    if (!saved) return res.status(404).json({ error: 'Scan not found.' });
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/goodsin/sessions/:id/return-to-scan', async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id < 1) return res.status(400).json({ error: 'Scan not found.' });
+  try {
+    const saved = await withConnection(async conn => {
+      const session = lower((await conn.execute(
+        `SELECT SESSION_ID, SUPPLIER_NAME, PLACED_ORDER_ID FROM GOODS_IN_SESSIONS WHERE SESSION_ID = :id`,
+        { id }
+      )).rows)[0];
+      if (!session) return false;
+      await conn.execute(
+        `UPDATE GOODS_IN_SESSIONS
+            SET STATUS = 'OPEN', COMPLETED_AT = NULL, FINISHED_BY = NULL
+          WHERE SESSION_ID = :id`,
+        { id }
+      );
+      let orderId = session.placed_order_id;
+      if (!orderId && session.supplier_name) {
+        const order = lower((await conn.execute(
+          `SELECT ORDER_ID FROM SUPPLIER_ORDERS_PLACED
+            WHERE TRIM(NVL(START_SCANNING, 'N')) = 'Y'
+              AND UPPER(TRIM(SUPPLIER_NAME)) = UPPER(TRIM(:name))
+            ORDER BY NVL(SCANNING_YES_AT, ORDERED_AT) DESC, ORDER_ID DESC
+            FETCH FIRST 1 ROW ONLY`,
+          { name: session.supplier_name }
+        )).rows)[0];
+        orderId = order && order.order_id;
+      }
+      if (orderId) {
+        await conn.execute(
+          `UPDATE SUPPLIER_ORDERS_PLACED SET SCAN_CLOSED = 'N' WHERE ORDER_ID = :orderId`,
+          { orderId }
+        );
+        await conn.execute(
+          `UPDATE GOODS_IN_SESSIONS SET PLACED_ORDER_ID = :orderId WHERE SESSION_ID = :id`,
+          { orderId, id }
+        );
+      }
+      await conn.commit();
+      return true;
+    });
+    if (!saved) return res.status(404).json({ error: 'Scan not found.' });
     res.json({ ok: true });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
