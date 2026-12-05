@@ -9705,16 +9705,19 @@ async function ensureGoodsInFinishedByColumn() {
    --------------------------------------------------------- */
 function placedOrderListFilters(query) {
   const scanning = String((query && query.scanning) || '');
-  if (scanning && scanning !== 'yes') return { error: 'Scanning filter is yes.' };
+  if (scanning && scanning !== 'yes' && scanning !== 'no') return { error: 'Scanning filter is yes or no.' };
   const expected = String((query && query.expected) || '');
   if (expected && expected !== 'allocated' && expected !== 'unallocated') {
     return { error: 'Expected filter is allocated or unallocated.' };
   }
-  if (scanning === 'yes') return { days: null, expected, scanning: true };
-  const range = String((query && query.range) || '1w');
-  const days = { '1d': 1, '1w': 7, '1m': 30 }[range];
-  if (!days) return { error: 'Choose 1 day, 1 week, or 1 month.' };
-  return { days, expected, scanning: false };
+  const hasRange = query && query.range != null && String(query.range) !== '';
+  let days = null;
+  if (hasRange || !scanning) {
+    const range = String((query && query.range) || '1w');
+    days = { '1d': 1, '1w': 7, '1m': 30 }[range];
+    if (!days) return { error: 'Choose 1 day, 1 week, or 1 month.' };
+  }
+  return { days, expected, scanning };
 }
 
 function placedOrderExpectedDate(value) {
@@ -9736,11 +9739,13 @@ async function ensureSupplierOrdersPlacedTable() {
        SUPPLIER_NAME  VARCHAR2(200) NOT NULL,
        ORDERED_AT     TIMESTAMP DEFAULT SYSTIMESTAMP NOT NULL,
        ORDERED_BY     VARCHAR2(200) NOT NULL,
-       EXPECTED_ON    DATE,
-       START_SCANNING CHAR(1) DEFAULT 'N' NOT NULL
+       EXPECTED_ON     DATE,
+       START_SCANNING  CHAR(1) DEFAULT 'N' NOT NULL,
+       SCANNING_YES_AT TIMESTAMP
      )`,
     `CREATE INDEX SUPPLIER_ORDERS_PLACED_AT_IX ON SUPPLIER_ORDERS_PLACED (ORDERED_AT)`,
-    `ALTER TABLE SUPPLIER_ORDERS_PLACED ADD (START_SCANNING CHAR(1) DEFAULT 'N' NOT NULL)`
+    `ALTER TABLE SUPPLIER_ORDERS_PLACED ADD (START_SCANNING CHAR(1) DEFAULT 'N' NOT NULL)`,
+    `ALTER TABLE SUPPLIER_ORDERS_PLACED ADD (SCANNING_YES_AT TIMESTAMP)`
   ];
   await withConnection(async conn => {
     for (const sql of statements) {
@@ -9755,24 +9760,40 @@ async function ensureSupplierOrdersPlacedTable() {
   });
 }
 
+app.get('/api/goodsin/suppliers', async (req, res) => {
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT SUPPID, NAME FROM SUPPLIERS WHERE NAME IS NOT NULL ORDER BY NAME`
+    ));
+    res.json({
+      suppliers: lower(result.rows).map(row => ({
+        suppid: row.suppid,
+        name: row.name
+      })).filter(row => String(row.name || '').trim())
+    });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
 app.get('/api/goodsin/placed-orders', async (req, res) => {
   const filters = placedOrderListFilters(req.query);
   if (filters.error) return res.status(400).json({ error: filters.error });
   const where = [];
   const binds = {};
-  if (!filters.scanning) {
+  if (filters.days) {
     where.push(`ORDERED_AT >= SYSTIMESTAMP - NUMTODSINTERVAL(:days, 'DAY')`);
     binds.days = filters.days;
   }
   if (filters.expected === 'allocated') where.push('EXPECTED_ON IS NOT NULL');
   if (filters.expected === 'unallocated') where.push('EXPECTED_ON IS NULL');
-  if (filters.scanning) where.push(`TRIM(NVL(START_SCANNING, 'N')) = 'Y'`);
+  if (filters.scanning === 'yes') where.push(`TRIM(NVL(START_SCANNING, 'N')) = 'Y'`);
+  if (filters.scanning === 'no') where.push(`TRIM(NVL(START_SCANNING, 'N')) = 'N'`);
   try {
     const result = await withConnection(conn => conn.execute(
       `SELECT ORDER_ID, SUPPLIER_NAME, ORDERED_BY,
               TO_CHAR(ORDERED_AT, 'YYYY-MM-DD HH24:MI') AS ORDERED_AT,
               TO_CHAR(EXPECTED_ON, 'YYYY-MM-DD') AS EXPECTED_ON,
-              NVL(START_SCANNING, 'N') AS START_SCANNING
+              NVL(START_SCANNING, 'N') AS START_SCANNING,
+              TO_CHAR(SCANNING_YES_AT, 'YYYY-MM-DD') AS SCANNING_YES_AT
          FROM SUPPLIER_ORDERS_PLACED
         ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
         ORDER BY ORDERED_AT DESC, ORDER_ID DESC`,
@@ -9814,7 +9835,8 @@ app.put('/api/goodsin/placed-orders/:id/scanning', async (req, res) => {
   try {
     const result = await withConnection(conn => conn.execute(
       `UPDATE SUPPLIER_ORDERS_PLACED
-          SET START_SCANNING = :flag
+          SET START_SCANNING = :flag,
+              SCANNING_YES_AT = CASE WHEN :flag = 'Y' THEN SYSTIMESTAMP ELSE NULL END
         WHERE ORDER_ID = :id`,
       { id, flag: on ? 'Y' : 'N' },
       { autoCommit: true }
