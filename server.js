@@ -572,7 +572,7 @@ function extraPortalModules(req) {
     return ['location', 'replenishment'];
   }
   if (method === 'GET' && p === '/api/stock/search') {
-    return ['stockinfo', 'picking', 'location', 'returns', 'invoices', 'labels'];
+    return ['stockinfo', 'picking', 'location', 'returns', 'invoices', 'labels', 'goodsin'];
   }
   if (method === 'GET' && /^\/api\/stock\/barcode\/[^/]+$/.test(p)) {
     return ['stockinfo', 'picking', 'location', 'labels'];
@@ -9899,8 +9899,10 @@ async function ensureGoodsInInvoiceTables() {
        SESSION_ID NUMBER NOT NULL,
        KIND       VARCHAR2(20) NOT NULL,
        NOTE       VARCHAR2(500) NOT NULL,
-       SOLUTION   VARCHAR2(40)
+       SOLUTION   VARCHAR2(40),
+       PRICE      NUMBER
      )`,
+    `ALTER TABLE GOODS_IN_DISCREPANCY_LINES ADD (PRICE NUMBER)`,
     `CREATE TABLE GOODS_IN_SUPPLIER_CONTACT (
        SUPPID NUMBER PRIMARY KEY,
        EMAIL  VARCHAR2(200),
@@ -10312,6 +10314,17 @@ function goodsInDiscrepancyNote(value) {
   const note = String(value == null ? '' : value).replace(/\u0000/g, '').trim();
   return note ? note.slice(0, 500) : null;
 }
+function goodsInDiscrepancyPrice(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0) return null;
+  return Math.round(n * 100) / 100;
+}
+function goodsInFrontLineText(line) {
+  const note = line.note || '';
+  const price = goodsInDiscrepancyPrice(line.price);
+  return price == null ? note : note + ' — ' + price.toFixed(2);
+}
 function goodsInPhone(value) {
   let digits = String(value || '').replace(/\D/g, '');
   if (digits.startsWith('00')) digits = digits.slice(2);
@@ -10362,22 +10375,26 @@ async function goodsInLoadStageSession(conn, id) {
 }
 async function goodsInReplaceDiscrepancies(conn, id, lines) {
   const existing = lower((await conn.execute(
-    `SELECT KIND, NOTE, SOLUTION FROM GOODS_IN_DISCREPANCY_LINES WHERE SESSION_ID = :id`,
+    `SELECT KIND, NOTE, SOLUTION, PRICE FROM GOODS_IN_DISCREPANCY_LINES WHERE SESSION_ID = :id`,
     { id }
   )).rows);
-  const kept = new Map(existing.map(row => [row.kind + '\n' + row.note, row.solution || null]));
+  const kept = new Map(existing.map(row => [row.kind + '\n' + row.note, row]));
   await conn.execute(`DELETE FROM GOODS_IN_DISCREPANCY_LINES WHERE SESSION_ID = :id`, { id });
   for (const line of lines) {
     const kind = goodsInDiscrepancyKind(line.kind);
     const note = goodsInDiscrepancyNote(line.note);
     if (!kind || !note) continue;
+    const prior = kept.get(kind + '\n' + note) || {};
     const solution = Object.prototype.hasOwnProperty.call(line, 'solution')
       ? goodsInDiscrepancySolution(line.solution)
-      : (kept.get(kind + '\n' + note) || null);
+      : (prior.solution || null);
+    const price = Object.prototype.hasOwnProperty.call(line, 'price')
+      ? goodsInDiscrepancyPrice(line.price)
+      : goodsInDiscrepancyPrice(prior.price);
     await conn.execute(
-      `INSERT INTO GOODS_IN_DISCREPANCY_LINES (SESSION_ID, KIND, NOTE, SOLUTION)
-       VALUES (:id, :kind, :note, :solution)`,
-      { id, kind, note, solution: solution || null }
+      `INSERT INTO GOODS_IN_DISCREPANCY_LINES (SESSION_ID, KIND, NOTE, SOLUTION, PRICE)
+       VALUES (:id, :kind, :note, :solution, :price)`,
+      { id, kind, note, solution: solution || null, price: { val: price, type: oracledb.NUMBER } }
     );
   }
 }
@@ -10389,7 +10406,7 @@ function goodsInDiscrepancyMessage(supplierName, sheetDate, lines) {
     if (!rows.length) continue;
     parts.push('', labels[kind] + ':');
     rows.forEach(line => {
-      parts.push('- ' + line.note + (line.solution ? ' (' + line.solution + ')' : ''));
+      parts.push('- ' + goodsInFrontLineText(line) + (line.solution ? ' (' + line.solution + ')' : ''));
     });
   }
   return parts.join('\n').slice(0, 3500);
@@ -10400,14 +10417,15 @@ app.get('/api/goodsin/barcode/:code', async (req, res) => {
   if (!code) return res.json({ item: null });
   try {
     const result = await withConnection(conn => conn.execute(
-      `SELECT s.NAME
+      `SELECT s.NAME,
+              (SELECT MAX(p.PRICE_NET) FROM STOCK_PRICES p WHERE p.STOCKID = s.STOCKID AND p.PRICEID = 1) AS RETAIL_PRICE
          FROM VEBARCODES b
          JOIN VESTOCK s ON s.STOCKID = b.STOCKID
         WHERE b.BARCODE = :code`,
       { code }
     ));
     const row = lower(result.rows)[0];
-    res.json({ item: row ? { name: row.name, barcode: code } : null });
+    res.json({ item: row ? { name: row.name, barcode: code, retail_price: row.retail_price } : null });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
@@ -10420,7 +10438,7 @@ app.get('/api/goodsin/sessions/:id/discrepancies', async (req, res) => {
       if (!session) return null;
       const suppid = await goodsInResolveSupplier(conn, session, id);
       const lines = lower((await conn.execute(
-        `SELECT LINE_ID, KIND, NOTE, SOLUTION
+        `SELECT LINE_ID, KIND, NOTE, SOLUTION, PRICE
            FROM GOODS_IN_DISCREPANCY_LINES
           WHERE SESSION_ID = :id
           ORDER BY LINE_ID`,
@@ -10451,7 +10469,8 @@ app.get('/api/goodsin/sessions/:id/discrepancies', async (req, res) => {
           line_id: line.line_id,
           kind: line.kind,
           note: line.note,
-          solution: line.solution || ''
+          solution: line.solution || '',
+          price: goodsInDiscrepancyPrice(line.price)
         }))
       };
     });
@@ -10501,10 +10520,10 @@ app.post('/api/goodsin/sessions/:id/front-sheet/print', async (req, res) => {
       )).rows)[0];
       await goodsInReplaceDiscrepancies(conn, id, lines);
       const savedLines = lower((await conn.execute(
-        `SELECT KIND, NOTE FROM GOODS_IN_DISCREPANCY_LINES WHERE SESSION_ID = :id ORDER BY LINE_ID`,
+        `SELECT KIND, NOTE, PRICE FROM GOODS_IN_DISCREPANCY_LINES WHERE SESSION_ID = :id ORDER BY LINE_ID`,
         { id }
       )).rows);
-      const textFor = kind => frontSheetNote(savedLines.filter(line => line.kind === kind).map(line => line.note).join('\n'));
+      const textFor = kind => frontSheetNote(savedLines.filter(line => line.kind === kind).map(goodsInFrontLineText).join('\n'));
       const inserted = await conn.execute(
         `INSERT INTO FRONT_SHEETS (SUPPID, SUPPLIER_NAME, SHEET_DATE, DAMAGES, EXTRAS, MISSING_ITEMS, STATUS, CREATED_BY)
          VALUES (:suppid, :supplier_name, TO_DATE(:sheet_date, 'YYYY-MM-DD'), :damages, :extras, :missing_items, 'PENDING', :created_by)
@@ -10590,7 +10609,7 @@ app.post('/api/goodsin/sessions/:id/discrepancies/mail', async (req, res) => {
         );
       }
       const lines = lower((await conn.execute(
-        `SELECT KIND, NOTE, SOLUTION FROM GOODS_IN_DISCREPANCY_LINES WHERE SESSION_ID = :id ORDER BY LINE_ID`,
+        `SELECT KIND, NOTE, SOLUTION, PRICE FROM GOODS_IN_DISCREPANCY_LINES WHERE SESSION_ID = :id ORDER BY LINE_ID`,
         { id }
       )).rows);
       return { session, lines };
@@ -10637,7 +10656,7 @@ app.post('/api/goodsin/sessions/:id/discrepancies/whatsapp', async (req, res) =>
         );
       }
       const lines = lower((await conn.execute(
-        `SELECT KIND, NOTE, SOLUTION FROM GOODS_IN_DISCREPANCY_LINES WHERE SESSION_ID = :id ORDER BY LINE_ID`,
+        `SELECT KIND, NOTE, SOLUTION, PRICE FROM GOODS_IN_DISCREPANCY_LINES WHERE SESSION_ID = :id ORDER BY LINE_ID`,
         { id }
       )).rows);
       return { session, lines };
