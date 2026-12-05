@@ -17,11 +17,11 @@ const {
 const TEMPLATE = path.join(__dirname, 'assets', 'HCC_Goods_In_UPDATED.pdf');
 
 // Label baselines from the template. Values sit in the blank space those labels leave.
-const DATE_FIELD = { x: 80, y: 754, size: 10, maxWidth: 72 };
-const SUPPLIER_FIELD = { x: 200, y: 754, size: 9, maxWidth: 145 };
-const SHORTAGES_FIELD = { x: 58, y: 590, size: 9, maxWidth: 480, bottom: 516 };
-const DAMAGES_FIELD = { x: 58, y: 478, size: 9, maxWidth: 480, bottom: 418 };
-const EXTRAS_FIELD = { x: 58, y: 383, size: 9, maxWidth: 480, bottom: 312 };
+const DATE_FIELD = { x: 80, y: 752, size: 13, maxWidth: 72 };
+const SUPPLIER_FIELD = { x: 198, y: 752, size: 13, maxWidth: 145 };
+const SHORTAGES_FIELD = { x: 58, y: 586, size: 16, maxWidth: 480, bottom: 516 };
+const DAMAGES_FIELD = { x: 58, y: 474, size: 16, maxWidth: 480, bottom: 418 };
+const EXTRAS_FIELD = { x: 58, y: 379, size: 16, maxWidth: 480, bottom: 312 };
 
 const INK = rgb(0.08, 0.1, 0.14);
 
@@ -86,7 +86,7 @@ function drawWrapped(page, font, field, text) {
   const safe = pdfSafe(font, text).replace(/\t/g, ' ');
   if (!safe.trim()) return;
   const paragraphs = safe.split(/\r?\n/);
-  const lineHeight = field.size + 3;
+  const lineHeight = field.size + 4;
   let y = field.y;
   for (const paragraph of paragraphs) {
     const lines = paragraph.trim() ? wrapParagraph(font, paragraph, field.size, field.maxWidth) : [''];
@@ -126,7 +126,7 @@ async function buildFrontSheetPdf(sheet) {
   const code = sheet.barcode || barcodeText(sheet.sheet_id);
   const doc = await PDFDocument.load(fs.readFileSync(TEMPLATE));
   const page = doc.getPages()[0];
-  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const font = await doc.embedFont(StandardFonts.HelveticaBold);
   drawSingle(page, font, DATE_FIELD, ukDate(sheet.sheet_date));
   drawSingle(page, font, SUPPLIER_FIELD, sheet.supplier_name);
   drawWrapped(page, font, SHORTAGES_FIELD, sheet.missing_items);
@@ -156,8 +156,8 @@ async function buildFrontSheetPdf(sheet) {
   const x = pageW - 16 - imgW;
   const y = pageH - 12 - imgH;
   page.drawImage(image, { x, y, width: imgW, height: imgH });
-  const captionW = font.widthOfTextAtSize(code, 8);
-  page.drawText(code, { x: x + (imgW - captionW) / 2, y: y - 11, size: 8, font, color: INK });
+  const captionW = font.widthOfTextAtSize(code, 12);
+  page.drawText(code, { x: x + (imgW - captionW) / 2, y: y - 14, size: 12, font, color: INK });
   return Buffer.from(await doc.save());
 }
 
