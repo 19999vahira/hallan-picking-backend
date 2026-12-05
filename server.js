@@ -17049,13 +17049,16 @@ async function readFrontSheetBody(id) {
       `SELECT FILE_BODY FROM FRONT_SHEETS WHERE SHEET_ID = :id`,
       { id }
     );
-    const lob = result.rows[0] && result.rows[0][0];
-    if (!lob) return null;
+    const row = result.rows[0];
+    if (!row) return null;
+    const body = row.FILE_BODY || row.file_body;
+    if (!body) return null;
+    if (Buffer.isBuffer(body)) return body;
     const chunks = [];
     return await new Promise((resolve, reject) => {
-      lob.on('data', chunk => chunks.push(chunk));
-      lob.on('end', () => resolve(Buffer.concat(chunks)));
-      lob.on('error', reject);
+      body.on('data', chunk => chunks.push(chunk));
+      body.on('end', () => resolve(Buffer.concat(chunks)));
+      body.on('error', reject);
     });
   });
 }
@@ -17269,7 +17272,14 @@ app.post('/api/invoices/front-sheets/upload', async (req, res) => {
           continue;
         }
         if (row.status !== 'PENDING' || row.file_rel) {
-          duplicates.push({ barcode: row.barcode, supplier_name: row.supplier_name, sheet_date: String(row.sheet_date || '').slice(0, 10) });
+          duplicates.push({
+            barcode: row.barcode,
+            supplier_name: row.supplier_name,
+            sheet_date: String(row.sheet_date || '').slice(0, 10),
+            sheet_id: row.sheet_id,
+            file_rel: row.file_rel || null,
+            stored: row.file_rel && !canWriteFolder ? 'database' : 'folder'
+          });
           continue;
         }
         const filename = invoiceFiles.safeFileName(row.supplier_name, row.barcode);
@@ -17290,7 +17300,14 @@ app.post('/api/invoices/front-sheets/upload', async (req, res) => {
           ));
           if (!updated.rowsAffected) {
             if (canWriteFolder) await invoiceFiles.removePdf(rel);
-            duplicates.push({ barcode: row.barcode, supplier_name: row.supplier_name, sheet_date: dateFolder });
+            duplicates.push({
+              barcode: row.barcode,
+              supplier_name: row.supplier_name,
+              sheet_date: dateFolder,
+              sheet_id: row.sheet_id,
+              file_rel: row.file_rel || rel,
+              stored: (row.file_rel || rel) && !canWriteFolder ? 'database' : 'folder'
+            });
             continue;
           }
           saved.push({
