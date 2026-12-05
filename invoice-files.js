@@ -4,12 +4,21 @@
 const fs = require('fs');
 const path = require('path');
 
+const DEFAULT_INVOICE_DIR = 'C:\\Users\\Hallancc\\OneDrive - Hallan Cash & carry\\Hallan supplier invoices';
+
+function invoiceDir() {
+  const dir = String(process.env.INVOICE_DIR || '').trim();
+  if (dir) return dir;
+  if (fs.existsSync(DEFAULT_INVOICE_DIR)) return DEFAULT_INVOICE_DIR;
+  return '';
+}
+
 function configured() {
-  return !!String(process.env.INVOICE_DIR || '').trim();
+  return !!invoiceDir();
 }
 
 function rootDir() {
-  const dir = String(process.env.INVOICE_DIR || '').trim();
+  const dir = invoiceDir();
   if (!dir) throw new Error('INVOICE_DIR is not set. Set it to the OneDrive folder before saving invoices.');
   return path.resolve(dir);
 }

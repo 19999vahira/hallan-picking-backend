@@ -16980,12 +16980,14 @@ async function ensureFrontSheetTables() {
        BARCODE        VARCHAR2(40),
        STATUS         VARCHAR2(20) DEFAULT 'PENDING' NOT NULL,
        FILE_REL       VARCHAR2(400),
+       FILE_BODY      BLOB,
        CREATED_BY     VARCHAR2(200),
        CREATED_AT     TIMESTAMP DEFAULT SYSTIMESTAMP,
        SAVED_AT       TIMESTAMP
      )`,
     `CREATE UNIQUE INDEX FRONT_SHEETS_BARCODE_UX ON FRONT_SHEETS (BARCODE)`,
-    `CREATE INDEX FRONT_SHEETS_STATUS_IX ON FRONT_SHEETS (STATUS, SHEET_DATE)`
+    `CREATE INDEX FRONT_SHEETS_STATUS_IX ON FRONT_SHEETS (STATUS, SHEET_DATE)`,
+    `ALTER TABLE FRONT_SHEETS ADD (FILE_BODY BLOB)`
   ];
   await withConnection(async conn => {
     for (const sql of statements) {
@@ -16993,7 +16995,7 @@ async function ensureFrontSheetTables() {
         await conn.execute(sql, {}, { autoCommit: true });
         console.log('[front-sheets] applied:', sql.trim().split(/\s+/).slice(0, 3).join(' '));
       } catch (e) {
-        if (e.errorNum !== 955) console.error('[front-sheets] schema error:', e.message);
+        if (e.errorNum !== 955 && e.errorNum !== 1430) console.error('[front-sheets] schema error:', e.message);
       }
     }
   });
@@ -17040,6 +17042,22 @@ async function loadFrontSheet(id) {
     { id }
   ));
   return lower(result.rows)[0] || null;
+}
+async function readFrontSheetBody(id) {
+  return withConnection(async conn => {
+    const result = await conn.execute(
+      `SELECT FILE_BODY FROM FRONT_SHEETS WHERE SHEET_ID = :id`,
+      { id }
+    );
+    const lob = result.rows[0] && result.rows[0][0];
+    if (!lob) return null;
+    const chunks = [];
+    return await new Promise((resolve, reject) => {
+      lob.on('data', chunk => chunks.push(chunk));
+      lob.on('end', () => resolve(Buffer.concat(chunks)));
+      lob.on('error', reject);
+    });
+  });
 }
 function sendFrontSheetPdf(res, buffer, filename) {
   res.setHeader('Content-Type', 'application/pdf');
@@ -17194,7 +17212,9 @@ app.get('/api/invoices/front-sheets/:id/file', async (req, res) => {
   try {
     const sheet = await loadFrontSheet(id);
     if (!sheet || !sheet.file_rel) return res.status(404).json({ error: 'That invoice has not been saved' });
-    const pdf = await invoiceFiles.readPdf(sheet.file_rel);
+    let pdf = null;
+    if (invoiceFiles.configured()) pdf = await invoiceFiles.readPdf(sheet.file_rel);
+    if (!pdf) pdf = await readFrontSheetBody(id);
     if (!pdf) return res.status(404).json({ error: 'The saved invoice file is not in the OneDrive folder' });
     sendFrontSheetPdf(res, pdf, (sheet.barcode || 'invoice') + '.pdf');
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
@@ -17217,10 +17237,7 @@ app.delete('/api/invoices/front-sheets/:id', async (req, res) => {
 });
 
 app.post('/api/invoices/front-sheets/upload', async (req, res) => {
-  if (!invoiceFiles.configured()) {
-    req.resume();
-    return res.status(400).json({ error: 'INVOICE_DIR is not set. Set it to the OneDrive folder before saving invoices.' });
-  }
+  const canWriteFolder = invoiceFiles.configured();
   let uploaded;
   try {
     uploaded = await readFrontSheetUploads(req);
@@ -17257,18 +17274,22 @@ app.post('/api/invoices/front-sheets/upload', async (req, res) => {
         }
         const filename = invoiceFiles.safeFileName(row.supplier_name, row.barcode);
         const dateFolder = String(row.sheet_date || '').slice(0, 10);
-        let rel = null;
+        let rel = dateFolder + '/' + filename;
         try {
-          rel = await invoiceFiles.savePdf({ dateFolder, filename, buffer: group.pdf });
+          if (canWriteFolder) rel = await invoiceFiles.savePdf({ dateFolder, filename, buffer: group.pdf });
           const updated = await withConnection(conn => conn.execute(
             `UPDATE FRONT_SHEETS
-                SET STATUS = 'SAVED', FILE_REL = :file_rel, SAVED_AT = SYSTIMESTAMP
+                SET STATUS = 'SAVED', FILE_REL = :file_rel, FILE_BODY = :file_body, SAVED_AT = SYSTIMESTAMP
               WHERE SHEET_ID = :id AND STATUS = 'PENDING' AND FILE_REL IS NULL`,
-            { file_rel: rel, id: row.sheet_id },
+            {
+              file_rel: rel,
+              file_body: canWriteFolder ? null : { val: group.pdf, type: oracledb.BLOB },
+              id: row.sheet_id
+            },
             { autoCommit: true }
           ));
           if (!updated.rowsAffected) {
-            await invoiceFiles.removePdf(rel);
+            if (canWriteFolder) await invoiceFiles.removePdf(rel);
             duplicates.push({ barcode: row.barcode, supplier_name: row.supplier_name, sheet_date: dateFolder });
             continue;
           }
@@ -17277,10 +17298,12 @@ app.post('/api/invoices/front-sheets/upload', async (req, res) => {
             barcode: row.barcode,
             supplier_name: row.supplier_name,
             sheet_date: dateFolder,
-            pages: group.pages
+            pages: group.pages,
+            file_rel: rel,
+            stored: canWriteFolder ? 'folder' : 'database'
           });
         } catch (e) {
-          if (rel) { try { await invoiceFiles.removePdf(rel); } catch (_) { /* leave the row pending */ } }
+          if (canWriteFolder) { try { await invoiceFiles.removePdf(rel); } catch (_) { /* leave the row pending */ } }
           console.error(e);
           fileErrors.push(row.barcode + ' could not be saved');
         }
