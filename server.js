@@ -1431,6 +1431,10 @@ app.get('/api/stock/barcode/:code', async (req, res) => {
       { code }
     ));
     const rows = lower(result.rows);
+    // One product: same { item } the scanner already uses. More than one
+    // product shares this barcode: item stays empty and items lists every
+    // match so the scanner can ask which one.
+    if (rows.length > 1) return res.json({ item: null, items: rows });
     res.json({ item: rows[0] || null });
   } catch (e) {
     console.error(e);
@@ -10884,15 +10888,16 @@ app.get('/api/goodsin/barcode/:code', async (req, res) => {
   if (!code) return res.json({ item: null });
   try {
     const result = await withConnection(conn => conn.execute(
-      `SELECT s.NAME,
+      `SELECT s.STOCKID, s.NAME,
               (SELECT MAX(p.PRICE_NET) FROM STOCK_PRICES p WHERE p.STOCKID = s.STOCKID AND p.PRICEID = 1) AS RETAIL_PRICE
          FROM VEBARCODES b
          JOIN VESTOCK s ON s.STOCKID = b.STOCKID
         WHERE b.BARCODE = :code`,
       { code }
     ));
-    const row = lower(result.rows)[0];
-    res.json({ item: row ? { name: row.name, barcode: code, retail_price: row.retail_price } : null });
+    const rows = lower(result.rows).map(row => ({ name: row.name, barcode: code, retail_price: row.retail_price, stockid: row.stockid }));
+    if (rows.length > 1) return res.json({ item: null, items: rows });
+    res.json({ item: rows[0] || null });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
@@ -11405,6 +11410,7 @@ app.get('/api/goods-in/scan-lookup/:code', async (req, res) => {
       { code, suppid }
     ));
     const rows = lower(result.rows);
+    if (rows.length > 1) return res.json({ item: null, items: rows });
     res.json({ item: rows[0] || null });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
@@ -11814,7 +11820,12 @@ app.post('/api/goods-in/quick-add', async (req, res) => {
       );
       const stockRows = lower(stockResult.rows);
       if (!stockRows.length) return { notFound: true };
-      const stock = stockRows[0];
+      const requestedId = req.body.stockid != null && req.body.stockid !== '' ? Number(req.body.stockid) : null;
+      if (stockRows.length > 1 && !requestedId) {
+        return { choose: true, items: stockRows.map(row => ({ stockid: row.stockid, name: row.name })) };
+      }
+      const stock = requestedId ? (stockRows.find(row => Number(row.stockid) === requestedId) || null) : stockRows[0];
+      if (!stock) return { notFound: true };
 
       const supplier = await detectSupplierForStock(conn, stock.stockid);
 
@@ -11856,6 +11867,7 @@ app.post('/api/goods-in/quick-add', async (req, res) => {
       return { notFound: false, item_id: itemResult.outBinds.out_id[0], item_name: stock.name, supplier_name: supplier.supplier_name, supplier_source: supplier.source };
     });
     if (outcome.notFound) return res.json({ item: null });
+    if (outcome.choose) return res.json({ item: null, items: outcome.items });
     res.json({ item: outcome });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
@@ -16674,18 +16686,23 @@ app.get('/api/returns/scan-lookup/:code', async (req, res) => {
       );
       const stockRows = lower(stockResult.rows);
       if (!stockRows.length) return null;
-      const stock = stockRows[0];
-      const suppResult = await conn.execute(
-        `SELECT sup.SUPPID, sup.NAME AS SUPPLIER_NAME, ss.COST_NET, NVL(ss.PREFERRED,0) AS PREFERRED
-         FROM SUPPLIER_STOCK ss JOIN SUPPLIERS sup ON sup.SUPPID = ss.SUPPID
-         WHERE ss.STOCKID = :stockid
-         ORDER BY NVL(ss.PREFERRED,0) DESC, sup.NAME`,
-        { stockid: stock.stockid }
-      );
-      stock.suppliers = lower(suppResult.rows);
-      stock.default_vat = returnsDefaultVatFromVatid(stock.vatid);
-      return stock;
+      const withSuppliers = [];
+      for (const stock of stockRows) {
+        const suppResult = await conn.execute(
+          `SELECT sup.SUPPID, sup.NAME AS SUPPLIER_NAME, ss.COST_NET, NVL(ss.PREFERRED,0) AS PREFERRED
+           FROM SUPPLIER_STOCK ss JOIN SUPPLIERS sup ON sup.SUPPID = ss.SUPPID
+           WHERE ss.STOCKID = :stockid
+           ORDER BY NVL(ss.PREFERRED,0) DESC, sup.NAME`,
+          { stockid: stock.stockid }
+        );
+        stock.suppliers = lower(suppResult.rows);
+        stock.default_vat = returnsDefaultVatFromVatid(stock.vatid);
+        withSuppliers.push(stock);
+      }
+      if (withSuppliers.length > 1) return { items: withSuppliers };
+      return withSuppliers[0];
     });
+    if (item && item.items) return res.json({ item: null, items: item.items });
     res.json({ item });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
@@ -17736,8 +17753,10 @@ app.get('/api/warehouse/damage-scan-lookup/:code', async (req, res) => {
         { code }
       );
       const rows = lower(result.rows);
+      if (rows.length > 1) return { items: rows };
       return rows.length ? rows[0] : null;
     });
+    if (item && item.items) return res.json({ item: null, items: item.items });
     res.json({ item });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
