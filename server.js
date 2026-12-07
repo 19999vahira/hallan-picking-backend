@@ -213,6 +213,15 @@ async function ensurePortalTrustedDevices() {
        TOKEN_VERSION  NUMBER DEFAULT 0 NOT NULL,
        CREATED_AT     TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
        LAST_USED_AT   TIMESTAMP
+     )`,
+    // One row per browser an admin has ticked "Skip email verification
+    // on this device". Not tied to one user. The secret itself is never stored.
+    `CREATE TABLE PORTAL_SKIP_EMAIL_DEVICES (
+       DEVICE_ID         NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+       SECRET_HASH       VARCHAR2(64) NOT NULL,
+       CREATED_BY        NUMBER,
+       CREATED_AT        TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+       LAST_USED_AT      TIMESTAMP
      )`
   ];
   for (const sql of statements) {
@@ -850,6 +859,13 @@ function presentedPortalDevice(body) {
   return { deviceId, deviceSecret };
 }
 
+function presentedSkipEmailDevice(body) {
+  const deviceId = Number(body && body.skipDeviceId);
+  const deviceSecret = String((body && body.skipDeviceSecret) || '');
+  if (!Number.isInteger(deviceId) || deviceId <= 0 || !deviceSecret) return null;
+  return { deviceId, deviceSecret };
+}
+
 function hashDeviceSecret(secret) {
   return crypto.createHash('sha256').update(String(secret)).digest('hex');
 }
@@ -899,6 +915,30 @@ async function consumeTrustedPortalDevice(matched, device) {
   }
 }
 
+// True only when this browser holds a skip-email secret an admin issued.
+// A miss falls through to the per-user device check's email code.
+// Returns null on a database error so a blip does not look like a revoked secret.
+async function consumeSkipEmailDevice(device) {
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT DEVICE_ID, SECRET_HASH FROM PORTAL_SKIP_EMAIL_DEVICES WHERE DEVICE_ID = :deviceId`,
+      { deviceId: device.deviceId }
+    ));
+    const row = lower(result.rows)[0];
+    if (!row) return false;
+    if (!deviceSecretMatches(row.secret_hash, device.deviceSecret)) return false;
+    await withConnection(conn => conn.execute(
+      `UPDATE PORTAL_SKIP_EMAIL_DEVICES SET LAST_USED_AT = CURRENT_TIMESTAMP WHERE DEVICE_ID = :deviceId`,
+      { deviceId: row.device_id },
+      { autoCommit: true }
+    ));
+    return true;
+  } catch (e) {
+    console.error('skip-email device check failed', e);
+    return null;
+  }
+}
+
 app.post('/api/portal/login', async (req, res) => {
   const { name, passcode } = req.body || {};
   const enteredName = String(name || '').trim();
@@ -937,6 +977,16 @@ app.post('/api/portal/login', async (req, res) => {
     const device = presentedPortalDevice(req.body);
     if (device && await consumeTrustedPortalDevice(matched, device)) {
       return res.json(await portalSessionPayload(matched, req));
+    }
+
+    // Device-wide skip from Manage Users. The passcode already matched.
+    // A wrong or missing secret falls through to the emailed code.
+    let skipRejected = false;
+    const skipDevice = presentedSkipEmailDevice(req.body);
+    if (skipDevice) {
+      const skipOk = await consumeSkipEmailDevice(skipDevice);
+      if (skipOk === true) return res.json(await portalSessionPayload(matched, req));
+      if (skipOk === false) skipRejected = true;
     }
 
     const code = generateOtpCode();
@@ -983,7 +1033,7 @@ app.post('/api/portal/login', async (req, res) => {
     // Deliberately no token yet, and the name isn't echoed back beyond
     // what the user already typed — step 2 needs userId, which is safe
     // to hand back since it's meaningless without the emailed code too.
-    res.json({ requiresOtp: true, userId: matched.user_id });
+    res.json({ requiresOtp: true, userId: matched.user_id, skipRejected });
   } catch (e) {
     console.error('portal login error', e);
     res.status(500).json({ error: 'Login failed, please try again' });
@@ -1069,6 +1119,57 @@ app.post('/api/portal/devices/remember', async (req, res) => {
   } catch (e) {
     console.error('portal remember device error', e);
     res.status(500).json({ error: 'Could not remember this device' });
+  }
+});
+
+// Admin-only. Issues a secret that lets every portal user on this browser
+// skip the emailed code. The passcode is still required at login. The raw
+// secret is returned once. The table keeps the SHA-256 hash.
+app.post('/api/portal/devices/skip-email', requirePortalAdmin, async (req, res) => {
+  const secret = crypto.randomBytes(32).toString('hex');
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `INSERT INTO PORTAL_SKIP_EMAIL_DEVICES (SECRET_HASH, CREATED_BY)
+       VALUES (:secretHash, :createdBy)
+       RETURNING DEVICE_ID INTO :deviceId`,
+      {
+        secretHash: hashDeviceSecret(secret),
+        createdBy: req.portalUser.userId,
+        deviceId: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT }
+      },
+      { autoCommit: true }
+    ));
+    res.json({ deviceId: result.outBinds.deviceId[0], deviceSecret: secret });
+  } catch (e) {
+    console.error('portal skip-email device error', e);
+    res.status(500).json({ error: 'Could not skip email verification on this device' });
+  }
+});
+
+// Deletes this browser's skip row only when the secret matches. A missing
+// row is already off. A wrong secret does not delete anything.
+app.post('/api/portal/devices/skip-email/revoke', requirePortalAdmin, async (req, res) => {
+  const device = presentedSkipEmailDevice(req.body);
+  if (!device) return res.json({ ok: true });
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT DEVICE_ID, SECRET_HASH FROM PORTAL_SKIP_EMAIL_DEVICES WHERE DEVICE_ID = :deviceId`,
+      { deviceId: device.deviceId }
+    ));
+    const row = lower(result.rows)[0];
+    if (!row) return res.json({ ok: true });
+    if (!deviceSecretMatches(row.secret_hash, device.deviceSecret)) {
+      return res.status(403).json({ error: 'This device secret does not match' });
+    }
+    await withConnection(conn => conn.execute(
+      `DELETE FROM PORTAL_SKIP_EMAIL_DEVICES WHERE DEVICE_ID = :deviceId`,
+      { deviceId: row.device_id },
+      { autoCommit: true }
+    ));
+    res.json({ ok: true });
+  } catch (e) {
+    console.error('portal skip-email revoke error', e);
+    res.status(500).json({ error: 'Could not turn email verification back on for this device' });
   }
 });
 
