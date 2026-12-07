@@ -10473,14 +10473,14 @@ app.post('/api/goodsin/sessions/:id/new-items', async (req, res) => {
            (SESSION_ID, DESCRIPTION, BARCODE, ITEM_SIZE, DEPARTMENT, VAT_RATE, SUPPLIER,
             CATALOGUE_NO, PACK_SIZE, COST_NET, UNIT_COST, COST_INC, RETAIL_PRICE, MANUFACTURER)
          VALUES
-           (:id, :description, :barcode, :size, :department, :vat, :supplier,
+           (:id, :description, :barcode, :itemSize, :department, :vat, :supplier,
             :catalogue, :pack, :cost, :unit, :inc, :retail, :manufacturer)
          RETURNING ITEM_ID INTO :itemId`,
         {
           id,
           description: item.description,
           barcode: item.barcode,
-          size: item.size || null,
+          itemSize: item.size || null,
           department: String(deptRow.name).trim(),
           vat: item.vat,
           supplier: String(suppRow.name).trim(),
