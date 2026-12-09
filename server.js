@@ -7605,6 +7605,61 @@ const SH_IMG_FILL = Math.min(0.95, Math.max(0.5, Number(process.env.SH_IMAGE_FIL
 let sharpLib = null;
 try { sharpLib = require('sharp'); }
 catch (e) { console.warn('[shopify] the "sharp" package is not installed, so product pictures are NOT size-normalised. Run: npm install sharp'); }
+let heicConvert = null;
+try { heicConvert = require('heic-convert'); }
+catch (e) { console.warn('[shopify] heic-convert is not installed, so iPhone HEIC photos cannot be saved. Run: npm install heic-convert'); }
+
+// iPhone gallery photos are HEIC/HEIF. Only the camera upload route calls this.
+// The prebuilt sharp library does not include the HEVC decoder those files need,
+// so heic-convert reads them and sharp only makes the JPEG and the thumbnail.
+// JPEG, PNG, and WebP are left as they arrived.
+const SH_HEIC_BRANDS = ['heic', 'heix', 'hevc', 'hevx', 'heim', 'heis', 'heif', 'mif1', 'msf1'];
+function shIsHeic(mime, buf) {
+  const m = String(mime || '').toLowerCase().split(';')[0].trim();
+  if (m === 'image/heic' || m === 'image/heif' || m === 'image/heic-sequence' || m === 'image/heif-sequence') return true;
+  if (!buf || buf.length < 12 || buf.toString('ascii', 4, 8) !== 'ftyp') return false;
+  const box = buf.readUInt32BE(0);
+  const end = Math.min(buf.length, box > 16 && box < 256 ? box : 32);
+  let heic = false, avif = false;
+  for (let i = 8; i + 4 <= end; i += 4) {
+    if (i === 12) continue;
+    const brand = buf.toString('ascii', i, i + 4).toLowerCase();
+    if (brand === 'avif' || brand === 'avis') avif = true;
+    else if (SH_HEIC_BRANDS.includes(brand)) heic = true;
+  }
+  return heic && !avif;
+}
+async function shHeicToJpeg(buf) {
+  if (!heicConvert || !sharpLib) {
+    const err = new Error('Could not read that iPhone photo (HEIC). The picture tool is not available on the server.');
+    err.status = 400;
+    throw err;
+  }
+  let jpeg;
+  try {
+    const out = await heicConvert({ buffer: buf, format: 'JPEG', quality: 0.88 });
+    jpeg = await sharpLib(Buffer.from(out), { failOn: 'none' }).rotate().jpeg({ quality: 88 }).toBuffer();
+  } catch (e) {
+    const err = new Error('Could not read that iPhone photo (HEIC). Export it as JPG and try again.');
+    err.status = 400;
+    throw err;
+  }
+  if (!jpeg || jpeg.length < 500 || jpeg[0] !== 0xff || jpeg[1] !== 0xd8) {
+    const err = new Error('Could not read that iPhone photo (HEIC). Export it as JPG and try again.');
+    err.status = 400;
+    throw err;
+  }
+  if (jpeg.length > SH_PHOTO_MAX_BYTES) {
+    jpeg = await sharpLib(jpeg).resize({ width: 1800, height: 1800, fit: 'inside' }).jpeg({ quality: 82 }).toBuffer();
+  }
+  if (!jpeg || jpeg.length > SH_PHOTO_MAX_BYTES) {
+    const err = new Error('That photo is too large (max 9 MB)');
+    err.status = 400;
+    throw err;
+  }
+  const thumb = await sharpLib(jpeg).resize({ width: 420, height: 420, fit: 'inside' }).jpeg({ quality: 80 }).toBuffer();
+  return { buffer: jpeg, thumb, mime: 'image/jpeg' };
+}
 
 // Whitens a grey band that floats BELOW the pack with white space between (the "ground shadow" that AI models like to add).
 // A shadow that touches the pack is left to the model and the automatic check.
@@ -8366,11 +8421,22 @@ app.post('/api/stock/shopify/photos/:stockid', async (req, res) => {
   if (!Number.isFinite(id)) return res.status(400).json({ error: 'Bad stock id' });
   const b = req.body || {};
   const strip = v => String(v || '').replace(/^data:[^;]+;base64,/, '');
-  const mime = ['image/jpeg', 'image/png', 'image/webp'].includes(b.mime) ? b.mime : 'image/jpeg';
-  const buf = Buffer.from(strip(b.data), 'base64');
+  let mime = ['image/jpeg', 'image/png', 'image/webp'].includes(b.mime) ? b.mime : 'image/jpeg';
+  let buf = Buffer.from(strip(b.data), 'base64');
   if (buf.length < 1000) return res.status(400).json({ error: 'That photo is empty or unreadable' });
   if (buf.length > SH_PHOTO_MAX_BYTES) return res.status(400).json({ error: 'That photo is too large (max 9 MB)' });
   let thumb = b.thumb ? Buffer.from(strip(b.thumb), 'base64') : null;
+  if (shIsHeic(b.mime, buf)) {
+    try {
+      const converted = await shHeicToJpeg(buf);
+      buf = converted.buffer;
+      thumb = converted.thumb;
+      mime = converted.mime;
+    } catch (e) {
+      console.error(e);
+      return res.status(400).json({ error: e.status === 400 ? e.message : 'Could not read that iPhone photo (HEIC). Export it as JPG and try again.' });
+    }
+  }
   if (!thumb || thumb.length < 500) thumb = buf;
   const by = (req.portalUser && req.portalUser.name) || null;
   try {
