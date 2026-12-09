@@ -586,6 +586,7 @@ function extraPortalModules(req) {
   if (method === 'GET' && /^\/api\/stock\/barcode\/[^/]+$/.test(p)) {
     return ['stockinfo', 'picking', 'location', 'labels'];
   }
+  if (method === 'GET' && p === '/api/stock/warehouse-blocks') return ['stockinfo', 'picking'];
   if (method === 'GET' && p === '/api/stock/item') return ['stockinfo', 'picking'];
   if (method === 'GET' && /^\/api\/stock\/[^/]+\/retail-price$/.test(p)) return ['stockinfo', 'returns'];
   if (method === 'GET' && /^\/api\/stock\/[^/]+\/label-info$/.test(p)) return ['stockinfo', 'labels'];
@@ -1442,6 +1443,36 @@ app.get('/api/stock/barcode/:code', async (req, res) => {
   }
 });
  
+// Admin, HR, and management may set the warehouse-block flag.
+// Admin is the portal token role. HR and management are the same
+// department rule the staff login already uses. The body is not a role.
+async function portalCanSetWarehouseBlock(portalUser) {
+  if (!portalUser) return false;
+  if (portalUser.role === 'admin') return true;
+  try {
+    return await withConnection(async conn => {
+      const user = lower((await conn.execute(
+        `SELECT EMAIL FROM PORTAL_USERS WHERE USER_ID = :id AND ACTIVE = 1`,
+        { id: portalUser.userId }
+      )).rows)[0];
+      const email = user && String(user.email || '').trim();
+      if (!email) return false;
+      const employees = lower((await conn.execute(
+        `SELECT DEPARTMENT FROM staff_employees
+          WHERE ACTIVE = 1 AND EMAIL IS NOT NULL AND UPPER(TRIM(EMAIL)) = UPPER(TRIM(:email))`,
+        { email }
+      )).rows);
+      return employees.some(row => {
+        const role = deriveRoleFromDepartment(row.department);
+        return role === 'hr' || role === 'manager';
+      });
+    });
+  } catch (e) {
+    console.error('[warehouse-block] role check:', e.message);
+    return false;
+  }
+}
+
 /* ---------------------------------------------------------
    STOCK INFO: one search box, barcode or name, returns
    Stock Name / Barcode / Location / In Stock / retail Price in one shot.
@@ -1517,7 +1548,8 @@ app.get('/api/stock/info', async (req, res) => {
                    WHERE li.STOCKID IS NULL AND li.ITEM_NAME = s.NAME)
                 ) AS LOCATIONS,
                 (SELECT MAX(p.PRICE_NET) FROM STOCK_PRICES p
-                 WHERE p.STOCKID = s.STOCKID AND p.PRICEID = 1) AS RETAIL_PRICE
+                 WHERE p.STOCKID = s.STOCKID AND p.PRICEID = 1) AS RETAIL_PRICE,
+                NVL((SELECT b.ENABLED FROM WAREHOUSE_BLOCK_ITEMS b WHERE b.STOCKID = s.STOCKID), 'N') AS WAREHOUSE_BLOCK
          FROM VESTOCK s
          WHERE s.STOCKID IN (${idPlaceholders})`,
         idBinds
@@ -1525,7 +1557,75 @@ app.get('/api/stock/info', async (req, res) => {
       const byId = new Map(lower(detailResult.rows).map(r => [r.stockid, r]));
       return orderedIds.map(id => byId.get(id)).filter(Boolean);
     });
-    res.json({ items });
+    const canSet = await portalCanSetWarehouseBlock(req.portalUser);
+    res.json({ items, can_set_warehouse_block: canSet });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// Products an admin, HR, or management user has set to Yes.
+// Warehouse Goods In uses this list for Add with blocks.
+app.get('/api/stock/warehouse-blocks', async (req, res) => {
+  const q = String(req.query.q || '').trim();
+  const suppid = req.query.suppid || null;
+  const words = q.toLowerCase().split(/\s+/).filter(Boolean);
+  const binds = { suppid };
+  const nameClauses = words.map((w, i) => {
+    binds['w' + i] = w;
+    return `UPPER(s.NAME) LIKE '%' || UPPER(:w${i}) || '%'`;
+  });
+  const barcodeClause = words.length
+    ? `OR EXISTS (SELECT 1 FROM VEBARCODES b WHERE b.STOCKID = s.STOCKID AND (${words.map((_, i) => `UPPER(b.BARCODE) LIKE '%' || UPPER(:w${i}) || '%'`).join(' OR ')}))`
+    : '';
+  const filter = nameClauses.length ? `AND (${nameClauses.join(' AND ')} ${barcodeClause})` : '';
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT s.STOCKID, s.NAME, s.QUANTITY,
+              (SELECT MIN(b.BARCODE) FROM VEBARCODES b WHERE b.STOCKID = s.STOCKID) AS BARCODE,
+              (SELECT MAX(ss.PACKSIZE) FROM SUPPLIER_STOCK ss
+                WHERE ss.STOCKID = s.STOCKID AND ss.SUPPID = :suppid) AS PACK_SIZE
+         FROM WAREHOUSE_BLOCK_ITEMS w
+         JOIN VESTOCK s ON s.STOCKID = w.STOCKID
+        WHERE w.ENABLED = 'Y'
+        ${filter}
+        ORDER BY s.NAME
+        FETCH FIRST 80 ROWS ONLY`,
+      binds
+    ));
+    res.json({ items: lower(result.rows) });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+app.put('/api/stock/:stockid/warehouse-block', async (req, res) => {
+  const stockid = Number(req.params.stockid);
+  if (!Number.isInteger(stockid) || stockid <= 0) {
+    return res.status(400).json({ error: 'Choose a product' });
+  }
+  if (!req.body || typeof req.body.enabled !== 'boolean') {
+    return res.status(400).json({ error: 'enabled must be yes or no' });
+  }
+  if (!(await portalCanSetWarehouseBlock(req.portalUser))) {
+    return res.status(403).json({ error: 'Only admin, HR, or management can change this' });
+  }
+  const enabled = req.body.enabled ? 'Y' : 'N';
+  const updatedBy = req.portalUser && req.portalUser.name ? String(req.portalUser.name).slice(0, 100) : null;
+  try {
+    await withConnection(conn => conn.execute(
+      `MERGE INTO WAREHOUSE_BLOCK_ITEMS t
+       USING (SELECT :stockid AS STOCKID FROM dual) s
+          ON (t.STOCKID = s.STOCKID)
+        WHEN MATCHED THEN UPDATE SET ENABLED = :enabled, UPDATED_BY = :updated_by, UPDATED_AT = SYSTIMESTAMP
+        WHEN NOT MATCHED THEN INSERT (STOCKID, ENABLED, UPDATED_BY)
+          VALUES (:stockid, :enabled, :updated_by)`,
+      { stockid, enabled, updated_by: updatedBy },
+      { autoCommit: true }
+    ));
+    res.json({ ok: true, warehouse_block: enabled });
   } catch (e) {
     console.error(e);
     res.status(500).json({ error: e.message });
@@ -9794,6 +9894,36 @@ app.get('/api/suppliers/search', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
+async function ensureWarehouseGoodsInSchema() {
+  const statements = [
+    `ALTER TABLE GOODS_IN_SESSIONS ADD (SESSION_KIND VARCHAR2(20) DEFAULT 'INVOICE')`,
+    `CREATE TABLE WAREHOUSE_BLOCK_ITEMS (
+       STOCKID     NUMBER PRIMARY KEY,
+       ENABLED     CHAR(1) DEFAULT 'N' NOT NULL,
+       UPDATED_BY  VARCHAR2(100),
+       UPDATED_AT  TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+     )`
+  ];
+  await withConnection(async conn => {
+    for (const sql of statements) {
+      try {
+        await conn.execute(sql, {}, { autoCommit: true });
+      } catch (e) {
+        if (e.errorNum !== 1430 && e.errorNum !== 955) console.error('[warehouse-goods-in] schema:', e.message);
+      }
+    }
+    try {
+      await conn.execute(
+        `UPDATE GOODS_IN_SESSIONS SET SESSION_KIND = 'INVOICE' WHERE SESSION_KIND IS NULL`,
+        {},
+        { autoCommit: true }
+      );
+    } catch (e) {
+      if (e.errorNum !== 904) console.error('[warehouse-goods-in] kind backfill:', e.message);
+    }
+  });
+}
+
 async function ensureGoodsInFinishedByColumn() {
   const statements = [
     `ALTER TABLE GOODS_IN_SESSIONS ADD (FINISHED_BY VARCHAR2(200))`,
@@ -11327,14 +11457,21 @@ app.get('/api/goodsin/front-sheets/:id/file', async (req, res) => {
 // ---- List sessions (open ones for "Continue Existing Scan", or all) ----
 app.get('/api/goods-in/sessions', async (req, res) => {
   const status = (req.query.status || '').trim().toUpperCase();
+  const kind = String(req.query.kind || '').trim().toLowerCase() === 'warehouse' ? 'WAREHOUSE' : 'INVOICE';
+  const where = [`NVL(s.SESSION_KIND, 'INVOICE') = :kind`];
+  const binds = { kind };
+  if (status) {
+    where.push('s.STATUS = :status');
+    binds.status = status;
+  }
   try {
     const result = await withConnection(conn => conn.execute(
       `SELECT s.SESSION_ID, s.SUPPID, s.SUPPLIER_NAME, s.SCANNED_BY, s.STARTED_AT, s.STATUS, s.COMPLETED_AT, s.FINISHED_BY,
               (SELECT COUNT(*) FROM GOODS_IN_SCANNED_ITEMS i WHERE i.SESSION_ID = s.SESSION_ID) AS ITEM_COUNT
        FROM GOODS_IN_SESSIONS s
-       ${status ? 'WHERE s.STATUS = :status' : ''}
+       WHERE ${where.join(' AND ')}
        ORDER BY s.STARTED_AT DESC`,
-      status ? { status } : {}
+      binds
     ));
     res.json({ sessions: lower(result.rows) });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
@@ -11348,17 +11485,19 @@ app.post('/api/goods-in/sessions', async (req, res) => {
   }
   const placed = Number(req.body && req.body.placed_order_id);
   const placedOrderId = Number.isInteger(placed) && placed > 0 ? placed : null;
+  const sessionKind = String(req.body && req.body.kind || '').trim().toLowerCase() === 'warehouse' ? 'WAREHOUSE' : 'INVOICE';
   try {
     const sessionId = await withConnection(async conn => {
       const result = await conn.execute(
-        `INSERT INTO GOODS_IN_SESSIONS (SUPPID, SUPPLIER_NAME, SCANNED_BY, PLACED_ORDER_ID)
-         VALUES (:suppid, :supplier_name, :scanned_by, :placed_order_id)
+        `INSERT INTO GOODS_IN_SESSIONS (SUPPID, SUPPLIER_NAME, SCANNED_BY, PLACED_ORDER_ID, SESSION_KIND)
+         VALUES (:suppid, :supplier_name, :scanned_by, :placed_order_id, :session_kind)
          RETURNING SESSION_ID INTO :out_id`,
         {
           suppid: suppid || null,
           supplier_name,
           scanned_by,
           placed_order_id: { val: placedOrderId, type: oracledb.NUMBER },
+          session_kind: sessionKind,
           out_id: { dir: oracledb.BIND_OUT, type: oracledb.NUMBER }
         },
         { autoCommit: true }
@@ -19170,6 +19309,7 @@ initPool()
     await ensureSupplierCreditNoteTables();
     await ensureFrontSheetTables();
     await ensureGoodsInFinishedByColumn();
+    await ensureWarehouseGoodsInSchema();
     await ensureSupplierOrdersPlacedTable();
     await ensureGoodsInInvoiceTables();
     await ensureLabelTemplatesTable();
