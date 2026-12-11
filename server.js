@@ -16660,6 +16660,62 @@ app.post('/api/whatsapp/flyer-images', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
+// only_image shows up to eight lines. WhatsApp refuses a line break inside
+// one template value (error 132018), so each line is its own {{n}} and the
+// line break lives in the approved template. Unused lines are a zero-width
+// space, which keeps the parameter count at eight without printing a character.
+const ONLY_IMAGE_LINE_SLOTS = 8;
+function onlyImageBodyLines(text) {
+  const lines = String(text || '').split(/\r\n|\r|\n/).map(line =>
+    line.replace(/\t/g, ' ').replace(/ {5,}/g, '    ').trim()
+  ).filter(Boolean);
+  const slots = [];
+  for (let i = 0; i < ONLY_IMAGE_LINE_SLOTS; i++) slots.push(lines[i] || '\u200b');
+  if (lines.length > ONLY_IMAGE_LINE_SLOTS) {
+    const tail = lines.slice(ONLY_IMAGE_LINE_SLOTS - 1).join(' · ').replace(/ {5,}/g, '    ');
+    slots[ONLY_IMAGE_LINE_SLOTS - 1] = tail;
+  }
+  return slots;
+}
+// Decode the attached picture and hand WhatsApp a PNG of those pixels when
+// it still fits the 5MB image cap. A JPEG that is already compressed gets
+// compressed again by WhatsApp and comes out soft. A PNG is one compression,
+// done by WhatsApp, from the picture that was attached. Photos larger than
+// 2048px on the long side are scaled with Lanczos first so WhatsApp is not
+// left to squash a huge file.
+async function prepareOnlyImageUpload(buffer, mimeType, filename) {
+  const fallback = {
+    buffer,
+    mimeType: mimeType === 'image/jpg' ? 'image/jpeg' : (mimeType || 'image/jpeg'),
+    filename: filename || 'image'
+  };
+  let sharp;
+  try { sharp = require('sharp'); } catch (e) { return fallback; }
+  try {
+    const meta = await sharp(buffer, { failOn: 'none' }).metadata();
+    const longest = Math.max(meta.width || 0, meta.height || 0);
+    let pipeline = sharp(buffer, { failOn: 'none' }).rotate();
+    if (longest > 2048) {
+      pipeline = pipeline.resize({
+        width: 2048, height: 2048, fit: 'inside', withoutEnlargement: true, kernel: 'lanczos3'
+      });
+    }
+    const png = await pipeline.png({ compressionLevel: 9 }).toBuffer();
+    const base = String(filename || 'image').replace(/\.[^.]+$/, '') || 'image';
+    if (png.length <= 5 * 1024 * 1024) {
+      return { buffer: png, mimeType: 'image/png', filename: base + '.png' };
+    }
+    const jpeg = await sharp(buffer, { failOn: 'none' }).rotate()
+      .resize({ width: 1920, height: 1920, fit: 'inside', withoutEnlargement: true, kernel: 'lanczos3' })
+      .jpeg({ quality: 95, chromaSubsampling: '4:4:4', progressive: false })
+      .toBuffer();
+    return { buffer: jpeg, mimeType: 'image/jpeg', filename: base + '.jpg' };
+  } catch (e) {
+    console.error('[whatsapp only_image] picture prepare failed, sending the original file', e.message);
+    return fallback;
+  }
+}
+
 // ---- Send: uploads the attachment (if any) to Meta once, then fires one
 // approved-template message per contact across every selected list, and
 // reports back a per-contact result so the sender can see exactly who it
@@ -16776,13 +16832,21 @@ app.post('/api/whatsapp/send', async (req, res) => {
     // of re-uploading the same file per contact.
     let mediaId = null;
     if (mediaKind) {
-      const buffer = Buffer.from(attachment.data, 'base64');
+      let fileBuffer = Buffer.from(attachment.data, 'base64');
+      let fileMime = attachment.mimeType || 'application/octet-stream';
+      let fileName = attachment.filename || 'attachment';
+      if (kind === 'only_image') {
+        const prepared = await prepareOnlyImageUpload(fileBuffer, fileMime, fileName);
+        fileBuffer = prepared.buffer;
+        fileMime = prepared.mimeType;
+        fileName = prepared.filename;
+      }
       const form = new FormData();
       form.append('messaging_product', 'whatsapp');
       form.append(
         'file',
-        new Blob([buffer], { type: attachment.mimeType || 'application/octet-stream' }),
-        attachment.filename || 'attachment'
+        new Blob([fileBuffer], { type: fileMime }),
+        fileName
       );
       const uploadData = await whatsappApi('/media', { method: 'POST', body: form }, channel);
       mediaId = uploadData.id;
@@ -16797,7 +16861,10 @@ app.post('/api/whatsapp/send', async (req, res) => {
         parameters: [{ type: 'document', document: { id: mediaId, filename: attachment.filename || 'document' } }]
       });
     }
-    components.push({ type: 'body', parameters: [{ type: 'text', text }] });
+    const bodyParameters = kind === 'only_image'
+      ? onlyImageBodyLines(text).map(line => ({ type: 'text', text: line }))
+      : [{ type: 'text', text }];
+    components.push({ type: 'body', parameters: bodyParameters });
 
     const results = [];
     for (const c of contacts) {
@@ -16815,7 +16882,11 @@ app.post('/api/whatsapp/send', async (req, res) => {
         }, channel);
         results.push({ contact_id: c.contact_id, name: c.name, phone: c.phone, ok: true });
       } catch (e) {
-        results.push({ contact_id: c.contact_id, name: c.name, phone: c.phone, ok: false, error: e.message });
+        let errorText = e.message;
+        if (kind === 'only_image' && /132000|132018|parameter/i.test(errorText)) {
+          errorText += ' The only_image template body needs {{1}} through {{8}}, each variable on its own line. WhatsApp refuses a line break inside a single variable.';
+        }
+        results.push({ contact_id: c.contact_id, name: c.name, phone: c.phone, ok: false, error: errorText });
       }
     }
     res.json({ results });
