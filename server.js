@@ -15991,9 +15991,9 @@ app.post('/api/management/locations/:id/check', managementAuthMiddleware, async 
                                     flyer template — only read when
                                     WHATSAPP_TEMPLATE_IMAGE_COLOUR isn't set.
      WHATSAPP_TEMPLATE_ONLY_IMAGE — approved template name for the Only image
-                                    send (header is an image, body variable
-                                    is a number). Defaults to "only_image"
-                                    when this isn't set.
+                                    send (header is an image, body {{1}} is
+                                    the typed message). Defaults to
+                                    "only_image" when this isn't set.
      WHATSAPP_TEMPLATE_LANGUAGE_ONLY_IMAGE — language that only_image was
                                     approved under. The template in WhatsApp
                                     Manager is "English", which is "en", not
@@ -16679,14 +16679,13 @@ app.post('/api/whatsapp/send', async (req, res) => {
   // 'text' ignores any attachment; 'image'/'document' require one and it
   // must match the chosen type, so a stray file can't slip through as the
   // wrong header kind. 'only_image' is the only_image template: an image
-  // header and no typed message.
+  // header, with the typed message filling {{1}}.
   const kind = ['text', 'image', 'document', 'only_image'].includes(messageType) ? messageType : 'text';
-  if (kind !== 'only_image' && !text) {
-    // The text, document, and flyer templates all have a {{1}} body
-    // variable that the typed message fills — Meta rejects a template
-    // send with that parameter left blank, so a message is required even
-    // when there's an attachment (a short caption line works fine).
-    // only_image does not take a typed message.
+  if (!text) {
+    // Every approved template here has a {{1}} body variable that the
+    // typed message fills — Meta rejects a template send with that
+    // parameter left blank, so a message is required even when there's
+    // an attachment (a short caption line works fine).
     return res.status(400).json({ error: 'Write a message — it fills the template, so it\'s required even when attaching a file' });
   }
   const listIds = Array.isArray(list_ids) ? list_ids.filter(Boolean) : [];
@@ -16798,11 +16797,7 @@ app.post('/api/whatsapp/send', async (req, res) => {
         parameters: [{ type: 'document', document: { id: mediaId, filename: attachment.filename || 'document' } }]
       });
     }
-    // only_image's {{1}} is a number variable. Meta still wants it as a
-    // text parameter, and rejects the send if it is missing or not digits.
-    // There is no message box for this type, so the value is always 1.
-    const bodyText = kind === 'only_image' ? '1' : text;
-    components.push({ type: 'body', parameters: [{ type: 'text', text: bodyText }] });
+    components.push({ type: 'body', parameters: [{ type: 'text', text }] });
 
     const results = [];
     for (const c of contacts) {
