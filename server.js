@@ -15990,6 +15990,14 @@ app.post('/api/management/locations/:id/check', managementAuthMiddleware, async 
      WHATSAPP_TEMPLATE_IMAGE     — legacy/back-compat name for the colour
                                     flyer template — only read when
                                     WHATSAPP_TEMPLATE_IMAGE_COLOUR isn't set.
+     WHATSAPP_TEMPLATE_ONLY_IMAGE — approved template name for the Only image
+                                    send (header is an image, body variable
+                                    is a number). Defaults to "only_image"
+                                    when this isn't set.
+     WHATSAPP_TEMPLATE_LANGUAGE_ONLY_IMAGE — language that only_image was
+                                    approved under. The template in WhatsApp
+                                    Manager is "English", which is "en", not
+                                    "en_GB". Defaults to "en".
      WHATSAPP_TEMPLATE_LANGUAGE  — language code the templates were submitted
                                     in, e.g. "en_GB" (defaults to en_GB below).
                                     Used for every template type unless
@@ -16667,26 +16675,30 @@ app.post('/api/whatsapp/send', async (req, res) => {
   }
   const { message, attachment, list_ids, messageType, flyer } = req.body || {};
   const text = (message || '').trim();
-  if (!text) {
-    // The approved templates below all have a {{1}} body variable that the
-    // typed message fills — Meta rejects a template send with that
-    // parameter left blank, so a message is required even when there's
-    // an attachment (a short caption line works fine).
+  // messageType picks which approved template (and header type) is used.
+  // 'text' ignores any attachment; 'image'/'document' require one and it
+  // must match the chosen type, so a stray file can't slip through as the
+  // wrong header kind. 'only_image' is the only_image template: an image
+  // header and no typed message.
+  const kind = ['text', 'image', 'document', 'only_image'].includes(messageType) ? messageType : 'text';
+  if (kind !== 'only_image' && !text) {
+    // The text, document, and flyer templates all have a {{1}} body
+    // variable that the typed message fills — Meta rejects a template
+    // send with that parameter left blank, so a message is required even
+    // when there's an attachment (a short caption line works fine).
+    // only_image does not take a typed message.
     return res.status(400).json({ error: 'Write a message — it fills the template, so it\'s required even when attaching a file' });
   }
   const listIds = Array.isArray(list_ids) ? list_ids.filter(Boolean) : [];
   if (listIds.length === 0) {
     return res.status(400).json({ error: 'Select at least one contact list to send to' });
   }
-  // messageType picks which approved template (and header type) is used.
-  // 'text' ignores any attachment; 'image'/'document' require one and it
-  // must match the chosen type, so a stray file can't slip through as the
-  // wrong header kind.
-  const kind = ['text', 'image', 'document'].includes(messageType) ? messageType : 'text';
   if (kind !== 'text' && !(attachment && attachment.data)) {
-    return res.status(400).json({ error: `Attach a ${kind} to send a ${kind} message, or switch the message type to Text` });
+    return res.status(400).json({ error: kind === 'only_image'
+      ? 'Attach an image to send'
+      : `Attach a ${kind} to send a ${kind} message, or switch the message type to Text` });
   }
-  if (kind === 'image' && attachment && !((attachment.mimeType || '').startsWith('image/'))) {
+  if ((kind === 'image' || kind === 'only_image') && attachment && !((attachment.mimeType || '').startsWith('image/'))) {
     return res.status(400).json({ error: 'The attached file is not an image — attach an image or switch message type' });
   }
   // An image send is always one of two approved flyers — 'colour'
@@ -16697,17 +16709,22 @@ app.post('/api/whatsapp/send', async (req, res) => {
   if (kind === 'image' && !flyerKind) {
     return res.status(400).json({ error: 'Choose which flyer to send — Wholesale Colour Flyer or Wholesale Veg Flyer' });
   }
-  const mediaKind = kind === 'text' ? null : kind;
+  const mediaKind = kind === 'text' ? null : (kind === 'only_image' ? 'image' : kind);
   const templateEnvKey =
+    kind === 'only_image' ? 'WHATSAPP_TEMPLATE_ONLY_IMAGE' :
     flyerKind === 'colour' ? 'WHATSAPP_TEMPLATE_IMAGE_COLOUR' :
     flyerKind === 'veg' ? 'WHATSAPP_TEMPLATE_IMAGE_VEG' :
     mediaKind === 'document' ? 'WHATSAPP_TEMPLATE_DOCUMENT' :
     'WHATSAPP_TEMPLATE_TEXT';
   // The colour flyer's template env var predates the colour/veg split — an
   // existing setup that only ever set WHATSAPP_TEMPLATE_IMAGE keeps working
-  // without needing a new env var added for that flyer.
-  const templateName = process.env[templateEnvKey]
-    || (flyerKind === 'colour' ? process.env.WHATSAPP_TEMPLATE_IMAGE : undefined);
+  // without needing a new env var added for that flyer. only_image was
+  // created under that exact name, so it sends even when the env var is
+  // unset.
+  const templateName = kind === 'only_image'
+    ? (process.env.WHATSAPP_TEMPLATE_ONLY_IMAGE || 'only_image')
+    : (process.env[templateEnvKey]
+      || (flyerKind === 'colour' ? process.env.WHATSAPP_TEMPLATE_IMAGE : undefined));
   if (!templateName) {
     return res.status(500).json({ error: `No approved template configured for this send — set the ${templateEnvKey} environment variable to your approved template name.` });
   }
@@ -16720,14 +16737,19 @@ app.post('/api/whatsapp/send', async (req, res) => {
   // shared WHATSAPP_TEMPLATE_LANGUAGE (itself defaulting to en_GB) when a
   // per-type one isn't set.
   const languageEnvKey =
+    kind === 'only_image' ? 'WHATSAPP_TEMPLATE_LANGUAGE_ONLY_IMAGE' :
     flyerKind === 'colour' ? 'WHATSAPP_TEMPLATE_LANGUAGE_IMAGE_COLOUR' :
     flyerKind === 'veg' ? 'WHATSAPP_TEMPLATE_LANGUAGE_IMAGE_VEG' :
     mediaKind === 'document' ? 'WHATSAPP_TEMPLATE_LANGUAGE_DOCUMENT' :
     'WHATSAPP_TEMPLATE_LANGUAGE_TEXT';
-  const languageCode = process.env[languageEnvKey]
-    || (flyerKind === 'colour' ? process.env.WHATSAPP_TEMPLATE_LANGUAGE_IMAGE : undefined)
-    || process.env.WHATSAPP_TEMPLATE_LANGUAGE
-    || 'en_GB';
+  // only_image was submitted as "English" (language code en). The other
+  // templates stay on their own language, which defaults to en_GB.
+  const languageCode = kind === 'only_image'
+    ? (process.env.WHATSAPP_TEMPLATE_LANGUAGE_ONLY_IMAGE || 'en')
+    : (process.env[languageEnvKey]
+      || (flyerKind === 'colour' ? process.env.WHATSAPP_TEMPLATE_LANGUAGE_IMAGE : undefined)
+      || process.env.WHATSAPP_TEMPLATE_LANGUAGE
+      || 'en_GB');
   try {
     const placeholders = listIds.map((_, i) => `:id${i}`).join(',');
     const binds = {};
@@ -16776,7 +16798,11 @@ app.post('/api/whatsapp/send', async (req, res) => {
         parameters: [{ type: 'document', document: { id: mediaId, filename: attachment.filename || 'document' } }]
       });
     }
-    components.push({ type: 'body', parameters: [{ type: 'text', text }] });
+    // only_image's {{1}} is a number variable. Meta still wants it as a
+    // text parameter, and rejects the send if it is missing or not digits.
+    // There is no message box for this type, so the value is always 1.
+    const bodyText = kind === 'only_image' ? '1' : text;
+    components.push({ type: 'body', parameters: [{ type: 'text', text: bodyText }] });
 
     const results = [];
     for (const c of contacts) {
