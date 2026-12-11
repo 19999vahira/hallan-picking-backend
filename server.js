@@ -6837,7 +6837,7 @@ const GEMINI_TEXT_MODEL = (process.env.GEMINI_CONTENT_MODEL || 'gemini-3.5-flash
 // Set GEMINI_IMAGE_MODEL / GEMINI_IMAGE_FALLBACK on Render to change them (an old GEMINI_IMAGE_MODEL value there overrides this default).
 const GEMINI_IMAGE_MODEL = (process.env.GEMINI_IMAGE_MODEL || 'gemini-3-pro-image').trim();
 const GEMINI_IMAGE_FALLBACK = (process.env.GEMINI_IMAGE_FALLBACK || '').trim();   // empty = only GEMINI_IMAGE_MODEL is ever used
-const GEMINI_IMAGE_REQUEST_SIZE = (() => { const v = (process.env.SH_IMAGE_REQUEST_SIZE || '2K').trim().toUpperCase(); return (v === '1K' || v === '') ? '2K' : v; })();   // 1K costs the same as 2K but blurs small print, so 1K is raised to 2K   // size Gemini draws at (1K / 2K / 4K); it is scaled down to the final size afterwards
+const GEMINI_IMAGE_REQUEST_SIZE = (() => { const v = (process.env.SH_IMAGE_REQUEST_SIZE || '1K').trim().toUpperCase(); return (v === '2K' || v === '4K') ? v : '1K'; })();   // 1K is the default so one picture fits the free 512MB instance. Set SH_IMAGE_REQUEST_SIZE=2K or 4K only on a larger instance. The saved picture is still the 1200px canvas.
 const GEMINI_CONTENT_GROUNDING = !['0', 'false', 'no', 'off'].includes(String(process.env.GEMINI_CONTENT_GROUNDING || '1').trim().toLowerCase());
 const SH_GEN_MAX_PER_REQUEST = 2;
 const shGenInFlight = new Set();
@@ -7603,7 +7603,13 @@ async function shGenText(p, r, photos) {
 const SH_IMG_CANVAS = Math.max(600, Number(process.env.SH_IMAGE_SIZE) || 1200);
 const SH_IMG_FILL = Math.min(0.95, Math.max(0.5, Number(process.env.SH_IMAGE_FILL) || 0.85));
 let sharpLib = null;
-try { sharpLib = require('sharp'); }
+try {
+  sharpLib = require('sharp');
+  // One thread and no decoded-image cache. The free Render instance has 512MB,
+  // and the default thread pool plus a cached 2K decode is what crosses that.
+  sharpLib.cache(false);
+  sharpLib.concurrency(1);
+}
 catch (e) { console.warn('[shopify] the "sharp" package is not installed, so product pictures are NOT size-normalised. Run: npm install sharp'); }
 let heicConvert = null;
 try { heicConvert = require('heic-convert'); }
@@ -8112,8 +8118,9 @@ async function shEditFrontPhoto(p, front, opts) {
       console.log('[shopify][PICLOG] ' + budget.tag + ' -- TRY ' + attempt + ' picture came from: ' + model + ' using the ' + cur_prompt_kind + ' (picture requests used so far in this run: ' + (SH_IMG_MAX_REQUESTS - budget.left) + ')');
       const norm = await shNormalizePack(raw.buffer);
       final = norm || raw;
-      // The check reads a SHARPER copy (2000 px) so tiny print is judged fairly; the published picture stays at the standard size.
-      checkImg = SH_IMG_CHECK_ON ? ((await shNormalizePack(raw.buffer, 2000)) || final) : final;
+      // The check reads the 1200px picture that will be published. A second 2000px
+      // copy of the Gemini image is what pushed the free 512MB instance over its limit.
+      checkImg = final;
       if (!norm && sharpLib) warnings.push('the picture could not be set to the standard size (pack edges not found)');
     } catch (e) {
       lastErr = e;
