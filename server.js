@@ -16660,11 +16660,12 @@ app.post('/api/whatsapp/flyer-images', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
-// only_image shows up to eight lines. WhatsApp refuses a line break inside
+// only_image shows up to four lines. WhatsApp refuses a line break inside
 // one template value (error 132018), so each line is its own {{n}} and the
-// line break lives in the approved template. Unused lines are a zero-width
-// space, which keeps the parameter count at eight without printing a character.
-const ONLY_IMAGE_LINE_SLOTS = 8;
+// line break lives in the approved template. The approved body is {{1}}
+// through {{4}}, so the send always passes four values. Unused lines are a
+// zero-width space, which keeps that count without printing a character.
+const ONLY_IMAGE_LINE_SLOTS = 4;
 function onlyImageBodyLines(text) {
   const lines = String(text || '').split(/\r\n|\r|\n/).map(line =>
     line.replace(/\t/g, ' ').replace(/ {5,}/g, '    ').trim()
@@ -16884,7 +16885,7 @@ app.post('/api/whatsapp/send', async (req, res) => {
       } catch (e) {
         let errorText = e.message;
         if (kind === 'only_image' && /132000|132018|parameter/i.test(errorText)) {
-          errorText += ' The only_image template body needs {{1}} through {{8}}, each variable on its own line. WhatsApp refuses a line break inside a single variable.';
+          errorText += ' The only_image template body needs {{1}} through {{4}}, each variable on its own line. WhatsApp refuses a line break inside a single variable.';
         }
         results.push({ contact_id: c.contact_id, name: c.name, phone: c.phone, ok: false, error: errorText });
       }
