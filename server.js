@@ -16121,9 +16121,9 @@ app.post('/api/management/locations/:id/check', managementAuthMiddleware, async 
                                     flyer template — only read when
                                     WHATSAPP_TEMPLATE_IMAGE_COLOUR isn't set.
      WHATSAPP_TEMPLATE_ONLY_IMAGE — approved template name for the Only image
-                                    send (header is an image, body {{1}} is
-                                    the typed message). Defaults to
-                                    "only_image1" when this isn't set.
+                                    send (header is an image, body {{1}}
+                                    through {{4}} are the typed lines).
+                                    Defaults to "only_image1" when this isn't set.
      WHATSAPP_TEMPLATE_LANGUAGE_ONLY_IMAGE — language that only_image was
                                     approved under. The template in WhatsApp
                                     Manager is "English", which is "en", not
@@ -16790,13 +16790,14 @@ app.post('/api/whatsapp/flyer-images', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
-// only_image shows up to five lines. WhatsApp refuses a line break inside
+// only_image shows up to four lines. WhatsApp refuses a line break inside
 // one template value (error 132018), so each line is its own {{n}} and the
 // line break lives in the approved template. The approved template is
-// only_image1 and its body variables are {{1}} through {{5}}, so the send
-// always passes five values. Unused lines are a zero-width space, which
+// only_image1. Its body is the fixed word Hi, then {{1}} through {{4}},
+// then "Thank you for choosing us!!" and "Hallan Cash & Carry". The send
+// always passes four values. Unused lines are a zero-width space, which
 // keeps that count without printing a character.
-const ONLY_IMAGE_LINE_SLOTS = 5;
+const ONLY_IMAGE_LINE_SLOTS = 4;
 function onlyImageBodyLines(text) {
   const lines = String(text || '').split(/\r\n|\r|\n/).map(line =>
     line.replace(/\t/g, ' ').replace(/ {5,}/g, '    ').trim()
@@ -16866,8 +16867,8 @@ app.post('/api/whatsapp/send', async (req, res) => {
   // messageType picks which approved template (and header type) is used.
   // 'text' ignores any attachment; 'image'/'document' require one and it
   // must match the chosen type, so a stray file can't slip through as the
-  // wrong header kind. 'only_image' is the only_image template: an image
-  // header, with the typed message filling {{1}}.
+  // wrong header kind. 'only_image' is the only_image1 template: an image
+  // header, with each typed line filling {{1}} through {{4}}.
   const kind = ['text', 'image', 'document', 'only_image'].includes(messageType) ? messageType : 'text';
   if (!text) {
     // Every approved template here has a {{1}} body variable that the
@@ -17016,7 +17017,7 @@ app.post('/api/whatsapp/send', async (req, res) => {
       } catch (e) {
         let errorText = e.message;
         if (kind === 'only_image' && /132000|132018|parameter/i.test(errorText)) {
-          errorText += ' The only_image1 template needs {{1}} through {{5}}. WhatsApp refuses a line break inside a single variable.';
+          errorText += ' The only_image1 template needs {{1}} through {{4}}. WhatsApp refuses a line break inside a single variable.';
         }
         results.push({ contact_id: c.contact_id, name: c.name, phone: c.phone, ok: false, error: errorText });
       }
