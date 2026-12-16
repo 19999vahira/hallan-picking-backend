@@ -11959,8 +11959,8 @@ app.delete('/api/goods-in/sessions/:id', async (req, res) => {
 //     QUEUE_ID       NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
 //     FILE_NAME      VARCHAR2(255) NOT NULL,
 //     CSV_CONTENT    CLOB NOT NULL,
-//     IMPORT_TYPE    VARCHAR2(20) DEFAULT 'RETAIL' NOT NULL, -- RETAIL (price update) or RECEIPT (goods-in receipt note)
-//     SUPPLIER_NAME  VARCHAR2(255),                          -- only used by RECEIPT imports, to search the Supplier List picker
+//     IMPORT_TYPE    VARCHAR2(20) DEFAULT 'RETAIL' NOT NULL, -- RETAIL (price update), RECEIPT (goods-in receipt note), or SUPPLIER (set main supplier)
+//     SUPPLIER_NAME  VARCHAR2(255),                          -- used by RECEIPT and SUPPLIER imports, to search the Supplier List picker
 //     CREATED_AT     TIMESTAMP DEFAULT SYSTIMESTAMP,
 //     CONSUMED_AT    TIMESTAMP,
 //     STATUS         VARCHAR2(20) DEFAULT 'QUEUED' NOT NULL,
@@ -11972,7 +11972,7 @@ app.delete('/api/goods-in/sessions/:id', async (req, res) => {
 //   ALTER TABLE VECTOR_IMPORT_QUEUE ADD (IMPORT_TYPE VARCHAR2(20) DEFAULT 'RETAIL' NOT NULL);
 //   ALTER TABLE VECTOR_IMPORT_QUEUE ADD (SUPPLIER_NAME VARCHAR2(255));
 // STATUS moves QUEUED -> PULLED -> IMPORTING -> COMPLETED / FAILED, so the
-// person who clicked "Retail CSV" / "Quantity CSV" can see it happen instead
+// person who clicked "Retail CSV" / "Quantity CSV" / "SET MAIN SUPPLIER" can see it happen instead
 // of just staring at a downloaded file with no idea whether the till has
 // even noticed it yet.
 // Extracted so the Wholesale Pricing schedule runner (see further down)
@@ -12003,6 +12003,9 @@ app.post('/api/vector-import/queue', async (req, res) => {
     const importType = (type || 'RETAIL').toUpperCase();
     if (importType === 'RECEIPT' && !supplier_name) {
       return res.status(400).json({ error: 'supplier_name is required for RECEIPT imports' });
+    }
+    if (importType === 'SUPPLIER' && !supplier_name) {
+      return res.status(400).json({ error: 'supplier_name is required for SUPPLIER imports' });
     }
     const queueId = await withConnection(conn => queueVectorImport(conn, { file_name, csv_content, type, supplier_name }));
     res.json({ ok: true, queue_id: queueId });
