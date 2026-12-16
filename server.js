@@ -4728,6 +4728,89 @@ app.get('/api/location/shelves/:shelfId/replenishment/last-print', async (req, r
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
+// One clock for the warehouse picking list. An edit moves CHANGED_AT.
+// Opening the list does not. After an hour with no edit, quantities go
+// back to 0. The first time this table appears, the clock starts at now
+// so a list already in progress is not wiped on deploy.
+const WAREHOUSE_LIST_TYPE = 'WAREHOUSE';
+
+async function ensurePickListActivity() {
+  try {
+    await withConnection(conn => conn.execute(
+      `CREATE TABLE PICK_LIST_ACTIVITY (
+         LIST_TYPE   VARCHAR2(30) PRIMARY KEY,
+         CHANGED_AT  TIMESTAMP DEFAULT SYSTIMESTAMP NOT NULL
+       )`,
+      {},
+      { autoCommit: true }
+    ));
+  } catch (e) {
+    if (e.errorNum !== 955) console.error('[pick-list-activity] schema error:', e.message);
+  }
+}
+
+async function categoryListType(categoryId) {
+  if (categoryId === undefined || categoryId === null || categoryId === '') return '';
+  const result = await withConnection(conn => conn.execute(
+    `SELECT LIST_TYPE FROM PICK_CATEGORIES WHERE CATEGORY_ID = :id`,
+    { id: categoryId }
+  ));
+  const rows = lower(result.rows);
+  return rows.length ? String(rows[0].list_type || '') : '';
+}
+
+async function itemListType(itemRowId) {
+  const result = await withConnection(conn => conn.execute(
+    `SELECT c.LIST_TYPE
+     FROM PICK_CATEGORY_ITEMS i
+     JOIN PICK_CATEGORIES c ON c.CATEGORY_ID = i.CATEGORY_ID
+     WHERE i.ITEM_ROW_ID = :id`,
+    { id: itemRowId }
+  ));
+  const rows = lower(result.rows);
+  return rows.length ? String(rows[0].list_type || '') : '';
+}
+
+// Moves the warehouse clock only. Any other list type is ignored, and a
+// failure here does not change the write that already committed.
+async function noteWarehouseListChangeSafe(listType) {
+  try {
+    await noteWarehouseListChange(await listType);
+  } catch (e) {
+    console.error('[warehouse-list-idle] could not record edit:', e.message);
+  }
+}
+
+async function noteWarehouseListChange(listType) {
+  if (String(listType || '').toUpperCase() !== WAREHOUSE_LIST_TYPE) return;
+  try {
+    await withConnection(conn => conn.execute(
+      `MERGE INTO PICK_LIST_ACTIVITY a
+       USING (SELECT :listType AS LIST_TYPE FROM dual) d
+       ON (a.LIST_TYPE = d.LIST_TYPE)
+       WHEN MATCHED THEN UPDATE SET a.CHANGED_AT = SYSTIMESTAMP
+       WHEN NOT MATCHED THEN INSERT (LIST_TYPE, CHANGED_AT) VALUES (d.LIST_TYPE, SYSTIMESTAMP)`,
+      { listType: WAREHOUSE_LIST_TYPE },
+      { autoCommit: true }
+    ));
+  } catch (e) {
+    console.error('[warehouse-list-idle] could not record edit:', e.message);
+  }
+}
+
+async function readWarehouseListActivity() {
+  const result = await withConnection(conn => conn.execute(
+    `SELECT CHANGED_AT,
+            CASE WHEN CHANGED_AT <= SYSTIMESTAMP - INTERVAL '1' HOUR THEN 1 ELSE 0 END AS IDLE
+     FROM PICK_LIST_ACTIVITY
+     WHERE LIST_TYPE = :listType`,
+    { listType: WAREHOUSE_LIST_TYPE }
+  ));
+  const rows = lower(result.rows);
+  if (!rows.length) return null;
+  return { changed_at: rows[0].changed_at, idle: Number(rows[0].idle) === 1 };
+}
+
 // ---- Categories: list ----
 app.get('/api/categories', async (req, res) => {
   try {
@@ -4757,6 +4840,7 @@ app.post('/api/categories', async (req, res) => {
       },
       { autoCommit: true }
     ));
+    await noteWarehouseListChange(list_type || WAREHOUSE_LIST_TYPE);
     res.json({ new_id: result.outBinds.new_id[0] });
   } catch (e) {
     console.error(e);
@@ -4777,6 +4861,7 @@ app.put('/api/categories/:id', async (req, res) => {
       { category_name: category_name.trim(), id },
       { autoCommit: true }
     ));
+    await noteWarehouseListChangeSafe(categoryListType(id));
     res.json({ ok: true });
   } catch (e) {
     console.error(e);
@@ -4787,6 +4872,9 @@ app.put('/api/categories/:id', async (req, res) => {
 // ---- Categories: delete (also removes every item filed under it) ----
 app.delete('/api/categories/:id', async (req, res) => {
   const { id } = req.params;
+  let listType = '';
+  try { listType = await categoryListType(id); }
+  catch (e) { console.error('[warehouse-list-idle] could not read list type:', e.message); }
   try {
     await withConnection(async conn => {
       await conn.execute(
@@ -4798,7 +4886,39 @@ app.delete('/api/categories/:id', async (req, res) => {
         { id }, { autoCommit: true }
       );
     });
+    await noteWarehouseListChange(listType);
     res.json({ ok: true });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ---- Categories: warehouse picking list idle check. One hour with no
+//      warehouse edit sets every warehouse quantity back to 0. Item rows
+//      and categories stay. A missing clock is started at now and does
+//      not empty the list. ----
+app.get('/api/categories/warehouse-list-idle', async (req, res) => {
+  try {
+    let activity = await readWarehouseListActivity();
+    if (!activity) {
+      await noteWarehouseListChange(WAREHOUSE_LIST_TYPE);
+      activity = await readWarehouseListActivity();
+      return res.json({ emptied: false, changed_at: activity ? activity.changed_at : null });
+    }
+    if (!activity.idle) {
+      return res.json({ emptied: false, changed_at: activity.changed_at });
+    }
+    await withConnection(conn => conn.execute(
+      `UPDATE PICK_CATEGORY_ITEMS
+       SET QTY_REQUIRED = 0
+       WHERE CATEGORY_ID IN (SELECT CATEGORY_ID FROM PICK_CATEGORIES WHERE LIST_TYPE = 'WAREHOUSE')`,
+      {},
+      { autoCommit: true }
+    ));
+    await noteWarehouseListChange(WAREHOUSE_LIST_TYPE);
+    activity = await readWarehouseListActivity();
+    res.json({ emptied: true, changed_at: activity ? activity.changed_at : null });
   } catch (e) {
     console.error(e);
     res.status(500).json({ error: e.message });
@@ -4819,6 +4939,7 @@ app.post('/api/categories/clear-warehouse-items', async (req, res) => {
        WHERE CATEGORY_ID IN (SELECT CATEGORY_ID FROM PICK_CATEGORIES WHERE LIST_TYPE = 'WAREHOUSE')`,
       {}, { autoCommit: true }
     ));
+    await noteWarehouseListChange(WAREHOUSE_LIST_TYPE);
     res.json({ ok: true });
   } catch (e) {
     console.error(e);
@@ -4880,6 +5001,7 @@ app.post('/api/items', async (req, res) => {
       },
       { autoCommit: true }
     ));
+    await noteWarehouseListChangeSafe(categoryListType(category_id));
     res.json({ new_id: result.outBinds.new_id[0] });
   } catch (e) {
     console.error(e);
@@ -4897,6 +5019,7 @@ app.put('/api/items/:id', async (req, res) => {
       { qty_required, id },
       { autoCommit: true }
     ));
+    await noteWarehouseListChangeSafe(itemListType(id));
     res.json({ ok: true });
   } catch (e) {
     console.error(e);
@@ -4907,12 +5030,16 @@ app.put('/api/items/:id', async (req, res) => {
 // ---- Items: delete ----
 app.delete('/api/items/:id', async (req, res) => {
   const { id } = req.params;
+  let listType = '';
+  try { listType = await itemListType(id); }
+  catch (e) { console.error('[warehouse-list-idle] could not read list type:', e.message); }
   try {
     await withConnection(conn => conn.execute(
       `DELETE FROM PICK_CATEGORY_ITEMS WHERE ITEM_ROW_ID = :id`,
       { id },
       { autoCommit: true }
     ));
+    await noteWarehouseListChange(listType);
     res.json({ ok: true });
   } catch (e) {
     console.error(e);
@@ -19493,6 +19620,7 @@ initPool()
     await ensureInvoiceSupplierChecksTable();
     await ensureNewItemListsTable();
     await ensureWarehouseDamageTables();
+    await ensurePickListActivity();
     await ensureWarehouseDamagePriceColumns();
     await ensureWarehouseDamageLocationColumn();
     await ensureWarehouseDamageWriteoffColumns();
