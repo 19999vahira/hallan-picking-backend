@@ -628,7 +628,8 @@ function isPortalFullyExempt(req) {
   if (req.path === '/health') return true;
   // Shop-floor Scan Goods (portal.hallans.co.uk/scangoods). It has its own
   // username and password, checked inside those routes. It cannot carry a
-  // picking-sheets portal token, so the portal login and IP gate must not run.
+  // picking-sheets portal token, so the portal login must not run. The
+  // allowed-IP list still applies, in the middleware just below.
   if (req.path === '/api/scan-portal' || req.path.startsWith('/api/scan-portal/')) return true;
   if (req.path === '/api/portal/login') return true;
   if (req.path === '/api/portal/login/verify') return true;
@@ -797,6 +798,12 @@ app.use((req, res, next) => {
 });
 app.use((req, res, next) => {
   if (!req.path.startsWith('/api/') || isPortalFullyExempt(req) || isPortalSelfServiceRoute(req)) return next();
+  return portalIpGate(req, res, next);
+});
+// Scan Goods stays out of the portal login above, but it uses the same
+// allowed-IP list as the rest of the portal.
+app.use((req, res, next) => {
+  if (req.path !== '/api/scan-portal' && !req.path.startsWith('/api/scan-portal/')) return next();
   return portalIpGate(req, res, next);
 });
 app.use((req, res, next) => {
