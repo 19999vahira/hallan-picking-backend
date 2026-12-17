@@ -626,6 +626,10 @@ function portalModulesForRequest(req) {
 //    a browser — they carry no staff login token and can't be made to
 function isPortalFullyExempt(req) {
   if (req.path === '/health') return true;
+  // Shop-floor Scan Goods (portal.hallans.co.uk/scangoods). It has its own
+  // username and password, checked inside those routes. It cannot carry a
+  // picking-sheets portal token, so the portal login and IP gate must not run.
+  if (req.path === '/api/scan-portal' || req.path.startsWith('/api/scan-portal/')) return true;
   if (req.path === '/api/portal/login') return true;
   if (req.path === '/api/portal/login/verify') return true;
   if (req.path.startsWith('/api/staff/')) return true;
@@ -10298,6 +10302,33 @@ async function ensureWarehouseGoodsInSchema() {
   });
 }
 
+async function ensureScanGoodsPortalSchema() {
+  const statements = [
+    `CREATE TABLE SCAN_GOODS_USERS (
+       USER_ID       NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+       USERNAME      VARCHAR2(40) NOT NULL,
+       DISPLAY_NAME  VARCHAR2(80) NOT NULL,
+       PASSWORD_HASH VARCHAR2(200) NOT NULL,
+       ACTIVE        NUMBER DEFAULT 1 NOT NULL,
+       CREATED_AT    TIMESTAMP DEFAULT SYSTIMESTAMP,
+       LAST_SEEN_AT  TIMESTAMP
+     )`,
+    `CREATE UNIQUE INDEX SCAN_GOODS_USERS_UNAME ON SCAN_GOODS_USERS (UPPER(USERNAME))`,
+    `ALTER TABLE GOODS_IN_SESSIONS ADD (SCAN_USER_ID NUMBER)`,
+    `ALTER TABLE GOODS_IN_SESSIONS ADD (SCAN_USERNAME VARCHAR2(40))`,
+    `ALTER TABLE GOODS_IN_SCANNED_ITEMS ADD (LINE_KIND VARCHAR2(10) DEFAULT 'GOOD')`
+  ];
+  await withConnection(async conn => {
+    for (const sql of statements) {
+      try {
+        await conn.execute(sql, {}, { autoCommit: true });
+      } catch (e) {
+        if (e.errorNum !== 955 && e.errorNum !== 1430) console.error('[scan-portal] schema:', e.message);
+      }
+    }
+  });
+}
+
 async function ensureGoodsInFinishedByColumn() {
   const statements = [
     `ALTER TABLE GOODS_IN_SESSIONS ADD (FINISHED_BY VARCHAR2(200))`,
@@ -11840,7 +11871,7 @@ app.get('/api/goods-in/sessions', async (req, res) => {
   }
   try {
     const result = await withConnection(conn => conn.execute(
-      `SELECT s.SESSION_ID, s.SUPPID, s.SUPPLIER_NAME, s.SCANNED_BY, s.STARTED_AT, s.STATUS, s.COMPLETED_AT, s.FINISHED_BY,
+      `SELECT s.SESSION_ID, s.SUPPID, s.SUPPLIER_NAME, s.SCANNED_BY, s.SCAN_USERNAME, s.STARTED_AT, s.STATUS, s.COMPLETED_AT, s.FINISHED_BY,
               (SELECT COUNT(*) FROM GOODS_IN_SCANNED_ITEMS i WHERE i.SESSION_ID = s.SESSION_ID) AS ITEM_COUNT
        FROM GOODS_IN_SESSIONS s
        WHERE ${where.join(' AND ')}
@@ -11863,8 +11894,8 @@ app.post('/api/goods-in/sessions', async (req, res) => {
   try {
     const sessionId = await withConnection(async conn => {
       const result = await conn.execute(
-        `INSERT INTO GOODS_IN_SESSIONS (SUPPID, SUPPLIER_NAME, SCANNED_BY, PLACED_ORDER_ID, SESSION_KIND)
-         VALUES (:suppid, :supplier_name, :scanned_by, :placed_order_id, :session_kind)
+        `INSERT INTO GOODS_IN_SESSIONS (SUPPID, SUPPLIER_NAME, SCANNED_BY, PLACED_ORDER_ID, SESSION_KIND, SCAN_USER_ID, SCAN_USERNAME)
+         VALUES (:suppid, :supplier_name, :scanned_by, :placed_order_id, :session_kind, :scan_user_id, :scan_username)
          RETURNING SESSION_ID INTO :out_id`,
         {
           suppid: suppid || null,
@@ -11872,6 +11903,8 @@ app.post('/api/goods-in/sessions', async (req, res) => {
           scanned_by,
           placed_order_id: { val: placedOrderId, type: oracledb.NUMBER },
           session_kind: sessionKind,
+          scan_user_id: { val: null, type: oracledb.NUMBER },
+          scan_username: { val: null, type: oracledb.STRING },
           out_id: { dir: oracledb.BIND_OUT, type: oracledb.NUMBER }
         },
         { autoCommit: true }
@@ -11888,14 +11921,14 @@ app.get('/api/goods-in/sessions/:id', async (req, res) => {
   try {
     const data = await withConnection(async conn => {
       const sessionResult = await conn.execute(
-        `SELECT SESSION_ID, SUPPID, SUPPLIER_NAME, SCANNED_BY, STARTED_AT, STATUS, COMPLETED_AT, FINISHED_BY
+        `SELECT SESSION_ID, SUPPID, SUPPLIER_NAME, SCANNED_BY, SCAN_USERNAME, STARTED_AT, STATUS, COMPLETED_AT, FINISHED_BY
          FROM GOODS_IN_SESSIONS WHERE SESSION_ID = :id`,
         { id: req.params.id }
       );
       const sessions = lower(sessionResult.rows);
       if (sessions.length === 0) return null;
       const itemsResult = await conn.execute(
-        `SELECT ITEM_ID, STOCKID, ITEM_NAME, BARCODE, PACK_SIZE, EXPIRY_DATE, QUANTITY, SCANNED_AT
+        `SELECT ITEM_ID, STOCKID, ITEM_NAME, BARCODE, PACK_SIZE, EXPIRY_DATE, QUANTITY, SCANNED_AT, NVL(LINE_KIND, 'GOOD') AS LINE_KIND
          FROM GOODS_IN_SCANNED_ITEMS WHERE SESSION_ID = :id ORDER BY ITEM_ID`,
         { id: req.params.id }
       );
@@ -11932,20 +11965,21 @@ app.get('/api/goods-in/scan-lookup/:code', async (req, res) => {
 //      it happens the instant the person taps "Add" on a scanned item, not
 //      batched at the end, so nothing is lost if the session is interrupted. ----
 app.post('/api/goods-in/sessions/:id/items', async (req, res) => {
-  const { stockid, item_name, barcode, pack_size, expiry_date, quantity } = req.body || {};
+  const { stockid, item_name, barcode, pack_size, expiry_date, quantity, line_kind } = req.body || {};
   if (!item_name || !quantity) {
     return res.status(400).json({ error: 'item_name and quantity are required' });
   }
+  const lineKind = String(line_kind || 'GOOD').trim().toUpperCase() === 'DAMAGE' ? 'DAMAGE' : 'GOOD';
   try {
     const itemId = await withConnection(async conn => {
       const result = await conn.execute(
-        `INSERT INTO GOODS_IN_SCANNED_ITEMS (SESSION_ID, STOCKID, ITEM_NAME, BARCODE, PACK_SIZE, EXPIRY_DATE, QUANTITY)
-         VALUES (:session_id, :stockid, :item_name, :barcode, :pack_size, TO_DATE(:expiry_date, 'YYYY-MM-DD'), :quantity)
+        `INSERT INTO GOODS_IN_SCANNED_ITEMS (SESSION_ID, STOCKID, ITEM_NAME, BARCODE, PACK_SIZE, EXPIRY_DATE, QUANTITY, LINE_KIND)
+         VALUES (:session_id, :stockid, :item_name, :barcode, :pack_size, TO_DATE(:expiry_date, 'YYYY-MM-DD'), :quantity, :line_kind)
          RETURNING ITEM_ID INTO :out_id`,
         {
           session_id: req.params.id, stockid: stockid || null, item_name,
           barcode: barcode || null, pack_size: pack_size || null,
-          expiry_date: expiry_date || null, quantity,
+          expiry_date: expiry_date || null, quantity, line_kind: lineKind,
           out_id: { dir: oracledb.BIND_OUT, type: oracledb.NUMBER }
         },
         { autoCommit: true }
@@ -12116,6 +12150,442 @@ app.delete('/api/goods-in/sessions/:id', async (req, res) => {
       await conn.execute(`DELETE FROM GOODS_IN_SCANNED_ITEMS WHERE SESSION_ID = :id`, { id: req.params.id });
       await conn.execute(`DELETE FROM GOODS_IN_SESSIONS WHERE SESSION_ID = :id`, { id: req.params.id }, { autoCommit: true });
     });
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+/* ---------------------------------------------------------
+   SHOP SCAN GOODS (portal.hallans.co.uk/scangoods)
+   Staff sign in with a user id created on Home / Invoices / Scan Goods.
+   A sign-in goes stale after 15 minutes without a request. The office
+   screens keep using the normal portal login.
+   --------------------------------------------------------- */
+function scanUserIdOk(value) {
+  return /^[A-Za-z0-9._-]{2,40}$/.test(String(value || ''));
+}
+function cleanExpiryDate(value) {
+  if (value == null || String(value).trim() === '') return { date: null };
+  const s = String(value).trim().slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return { error: 'That date does not look right' };
+  const parts = s.split('-').map(Number);
+  const dt = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2]));
+  if (dt.getUTCFullYear() !== parts[0] || dt.getUTCMonth() !== parts[1] - 1 || dt.getUTCDate() !== parts[2]) {
+    return { error: 'That is not a real date' };
+  }
+  return { date: s };
+}
+function cleanScanQuantity(value) {
+  const quantity = parseInt(value, 10);
+  if (!Number.isInteger(quantity) || quantity < 1 || quantity > 999999) return null;
+  return quantity;
+}
+function scanLineKind(value) {
+  return String(value || 'GOOD').trim().toUpperCase() === 'DAMAGE' ? 'DAMAGE' : 'GOOD';
+}
+
+async function scanPortalAuth(req, res, next) {
+  const header = req.headers.authorization || '';
+  const token = header.startsWith('Bearer ') ? header.slice(7) : '';
+  if (!token) return res.status(401).json({ error: 'Sign in again', scanAuthRequired: true });
+  let payload;
+  try {
+    payload = jwt.verify(token, JWT_SECRET);
+    if (payload.type !== 'scangoods') throw new Error('wrong token type');
+  } catch (e) {
+    return res.status(401).json({ error: 'Sign in again', scanAuthRequired: true });
+  }
+  try {
+    const row = await withConnection(async conn => {
+      const result = await conn.execute(
+        `SELECT USER_ID, USERNAME, DISPLAY_NAME, ACTIVE,
+                CASE WHEN LAST_SEEN_AT IS NULL OR LAST_SEEN_AT < SYSTIMESTAMP - INTERVAL '15' MINUTE THEN 1 ELSE 0 END AS IS_IDLE,
+                CASE WHEN LAST_SEEN_AT IS NULL OR LAST_SEEN_AT < SYSTIMESTAMP - INTERVAL '1' MINUTE THEN 1 ELSE 0 END AS NEEDS_TOUCH
+           FROM SCAN_GOODS_USERS
+          WHERE USER_ID = :id`,
+        { id: payload.userId }
+      );
+      const user = lower(result.rows)[0];
+      if (!user || Number(user.active) !== 1) return { missing: true };
+      if (Number(user.is_idle) === 1) return { idle: true };
+      if (Number(user.needs_touch) === 1) {
+        await conn.execute(
+          `UPDATE SCAN_GOODS_USERS SET LAST_SEEN_AT = SYSTIMESTAMP WHERE USER_ID = :id`,
+          { id: user.user_id },
+          { autoCommit: true }
+        );
+      }
+      return { user };
+    });
+    if (!row || row.missing) return res.status(401).json({ error: 'Sign in again', scanAuthRequired: true });
+    if (row.idle) return res.status(401).json({ error: 'Signed out after 15 minutes of inactivity', scanAuthRequired: true, idle: true });
+    req.scanUser = { userId: row.user.user_id, username: row.user.username, name: row.user.display_name };
+    next();
+  } catch (e) {
+    console.error('scanPortalAuth', e);
+    res.status(500).json({ error: 'Could not check this sign-in' });
+  }
+}
+
+app.get('/api/goods-in/scan-users', async (req, res) => {
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT USER_ID, USERNAME, DISPLAY_NAME, CREATED_AT
+         FROM SCAN_GOODS_USERS
+        WHERE ACTIVE = 1
+        ORDER BY UPPER(DISPLAY_NAME), UPPER(USERNAME)`
+    ));
+    res.json({ users: lower(result.rows) });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/goods-in/scan-users', async (req, res) => {
+  const username = String((req.body && req.body.username) || '').trim();
+  const name = String((req.body && req.body.name) || '').trim();
+  const password = String((req.body && req.body.password) || '');
+  if (!scanUserIdOk(username)) return res.status(400).json({ error: 'User id must be 2–40 letters or numbers' });
+  if (name.length < 2 || name.length > 80) return res.status(400).json({ error: 'Enter the person\'s name' });
+  if (password.length < 4 || password.length > 100) return res.status(400).json({ error: 'Password must be at least 4 characters' });
+  try {
+    const hash = await bcrypt.hash(password, 10);
+    const userId = await withConnection(async conn => {
+      const existing = lower((await conn.execute(
+        `SELECT USER_ID, ACTIVE FROM SCAN_GOODS_USERS WHERE UPPER(USERNAME) = UPPER(:username)`,
+        { username }
+      )).rows)[0];
+      if (existing && Number(existing.active) === 1) return { conflict: true };
+      if (existing) {
+        await conn.execute(
+          `UPDATE SCAN_GOODS_USERS
+              SET DISPLAY_NAME = :name, PASSWORD_HASH = :hash, ACTIVE = 1, LAST_SEEN_AT = NULL
+            WHERE USER_ID = :id`,
+          { name, hash, id: existing.user_id },
+          { autoCommit: true }
+        );
+        return { userId: existing.user_id };
+      }
+      const created = await conn.execute(
+        `INSERT INTO SCAN_GOODS_USERS (USERNAME, DISPLAY_NAME, PASSWORD_HASH)
+         VALUES (:username, :name, :hash)
+         RETURNING USER_ID INTO :out_id`,
+        {
+          username, name, hash,
+          out_id: { dir: oracledb.BIND_OUT, type: oracledb.NUMBER }
+        },
+        { autoCommit: true }
+      );
+      return { userId: created.outBinds.out_id[0] };
+    });
+    if (userId.conflict) return res.status(409).json({ error: 'That user id is already in use' });
+    res.json({ user_id: userId.userId });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.delete('/api/goods-in/scan-users/:id', async (req, res) => {
+  try {
+    const removed = await withConnection(async conn => {
+      const result = await conn.execute(
+        `UPDATE SCAN_GOODS_USERS SET ACTIVE = 0, LAST_SEEN_AT = NULL WHERE USER_ID = :id AND ACTIVE = 1`,
+        { id: req.params.id },
+        { autoCommit: true }
+      );
+      return result.rowsAffected;
+    });
+    if (!removed) return res.status(404).json({ error: 'User not found' });
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/scan-portal/login', async (req, res) => {
+  const username = String((req.body && req.body.username) || '').trim();
+  const password = String((req.body && req.body.password) || '');
+  if (!username || !password) return res.status(400).json({ error: 'Enter your user id and password' });
+  try {
+    const user = await withConnection(conn => conn.execute(
+      `SELECT USER_ID, USERNAME, DISPLAY_NAME, PASSWORD_HASH, ACTIVE
+         FROM SCAN_GOODS_USERS
+        WHERE UPPER(USERNAME) = UPPER(:username)`,
+      { username }
+    ).then(result => lower(result.rows)[0]));
+    let passwordOk = false;
+    if (user && Number(user.active) === 1 && user.password_hash) {
+      try { passwordOk = await bcrypt.compare(password, String(user.password_hash)); }
+      catch (compareErr) { passwordOk = false; }
+    }
+    if (!user || !passwordOk) return res.status(401).json({ error: 'User id or password is not recognised' });
+    await withConnection(conn => conn.execute(
+      `UPDATE SCAN_GOODS_USERS SET LAST_SEEN_AT = SYSTIMESTAMP WHERE USER_ID = :id`,
+      { id: user.user_id },
+      { autoCommit: true }
+    ));
+    const token = jwt.sign(
+      { type: 'scangoods', userId: user.user_id, username: user.username, name: user.display_name },
+      JWT_SECRET,
+      { expiresIn: '16h' }
+    );
+    res.json({
+      token,
+      user: { user_id: user.user_id, username: user.username, name: user.display_name }
+    });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.get('/api/scan-portal/me', scanPortalAuth, (req, res) => {
+  res.json({ user: { user_id: req.scanUser.userId, username: req.scanUser.username, name: req.scanUser.name } });
+});
+
+app.get('/api/scan-portal/sessions', scanPortalAuth, async (req, res) => {
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT s.SESSION_ID, s.SUPPID, s.SUPPLIER_NAME, s.SCANNED_BY, s.SCAN_USERNAME,
+              TO_CHAR(s.STARTED_AT, 'YYYY-MM-DD HH24:MI') AS STARTED_AT, s.STATUS,
+              (SELECT COUNT(*) FROM GOODS_IN_SCANNED_ITEMS i WHERE i.SESSION_ID = s.SESSION_ID) AS ITEM_COUNT,
+              (SELECT COUNT(*) FROM GOODS_IN_SCANNED_ITEMS i WHERE i.SESSION_ID = s.SESSION_ID AND NVL(i.LINE_KIND, 'GOOD') = 'DAMAGE') AS DAMAGE_COUNT
+         FROM GOODS_IN_SESSIONS s
+        WHERE NVL(s.SESSION_KIND, 'INVOICE') = 'INVOICE' AND s.STATUS = 'OPEN'
+        ORDER BY s.STARTED_AT DESC`
+    ));
+    res.json({ sessions: lower(result.rows) });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/scan-portal/sessions', scanPortalAuth, async (req, res) => {
+  const supplierName = String((req.body && req.body.supplier_name) || '').trim();
+  if (!supplierName) return res.status(400).json({ error: 'Pick a supplier' });
+  const suppidNum = Number(req.body && req.body.suppid);
+  const suppid = Number.isInteger(suppidNum) && suppidNum > 0 ? suppidNum : null;
+  try {
+    const sessionId = await withConnection(async conn => {
+      const result = await conn.execute(
+        `INSERT INTO GOODS_IN_SESSIONS (SUPPID, SUPPLIER_NAME, SCANNED_BY, SESSION_KIND, SCAN_USER_ID, SCAN_USERNAME)
+         VALUES (:suppid, :supplier_name, :scanned_by, 'INVOICE', :scan_user_id, :scan_username)
+         RETURNING SESSION_ID INTO :out_id`,
+        {
+          suppid: { val: suppid, type: oracledb.NUMBER },
+          supplier_name: supplierName.slice(0, 200),
+          scanned_by: String(req.scanUser.name || '').slice(0, 200),
+          scan_user_id: req.scanUser.userId,
+          scan_username: String(req.scanUser.username || '').slice(0, 40),
+          out_id: { dir: oracledb.BIND_OUT, type: oracledb.NUMBER }
+        },
+        { autoCommit: true }
+      );
+      return result.outBinds.out_id[0];
+    });
+    res.json({ session_id: sessionId });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.get('/api/scan-portal/sessions/:id', scanPortalAuth, async (req, res) => {
+  try {
+    const data = await withConnection(async conn => {
+      const sessionResult = await conn.execute(
+        `SELECT SESSION_ID, SUPPID, SUPPLIER_NAME, SCANNED_BY, SCAN_USERNAME,
+                TO_CHAR(STARTED_AT, 'YYYY-MM-DD HH24:MI') AS STARTED_AT, STATUS
+           FROM GOODS_IN_SESSIONS WHERE SESSION_ID = :id`,
+        { id: req.params.id }
+      );
+      const sessions = lower(sessionResult.rows);
+      if (!sessions.length) return null;
+      const itemsResult = await conn.execute(
+        `SELECT ITEM_ID, STOCKID, ITEM_NAME, BARCODE, PACK_SIZE,
+                TO_CHAR(EXPIRY_DATE, 'YYYY-MM-DD') AS EXPIRY_DATE,
+                QUANTITY, NVL(LINE_KIND, 'GOOD') AS LINE_KIND
+           FROM GOODS_IN_SCANNED_ITEMS WHERE SESSION_ID = :id ORDER BY ITEM_ID`,
+        { id: req.params.id }
+      );
+      return { session: sessions[0], items: lower(itemsResult.rows) };
+    });
+    if (!data) return res.status(404).json({ error: 'Scan not found' });
+    res.json(data);
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.get('/api/scan-portal/suppliers', scanPortalAuth, async (req, res) => {
+  const q = String(req.query.q || '').trim();
+  if (q.length < 2) return res.json({ items: [] });
+  try {
+    const words = q.toLowerCase().split(/\s+/).filter(Boolean).slice(0, 5);
+    const binds = {};
+    const matchExprs = words.map((w, i) => {
+      binds['w' + i] = w;
+      return `CASE WHEN UPPER(NAME) LIKE '%' || UPPER(:w${i}) || '%' THEN 1 ELSE 0 END`;
+    });
+    const orClauses = words.map((w, i) => `UPPER(NAME) LIKE '%' || UPPER(:w${i}) || '%'`).join(' OR ');
+    const result = await withConnection(conn => conn.execute(
+      `SELECT SUPPID, NAME FROM (
+         SELECT SUPPID, NAME, (${matchExprs.join(' + ')}) AS MATCH_COUNT
+           FROM SUPPLIERS WHERE ${orClauses}
+       )
+       ORDER BY MATCH_COUNT DESC, NAME
+       FETCH FIRST 20 ROWS ONLY`,
+      binds
+    ));
+    res.json({ items: lower(result.rows) });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.get('/api/scan-portal/lookup/:code', scanPortalAuth, async (req, res) => {
+  const code = String(req.params.code || '').trim();
+  const suppid = req.query.suppid || null;
+  if (!code) return res.json({ item: null });
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT s.STOCKID, s.NAME, b.BARCODE, s.QUANTITY AS CURRENT_STOCK, ss.PACKSIZE AS PACK_SIZE
+         FROM VEBARCODES b
+         JOIN VESTOCK s ON s.STOCKID = b.STOCKID
+         LEFT JOIN SUPPLIER_STOCK ss ON ss.STOCKID = s.STOCKID AND ss.SUPPID = :suppid
+        WHERE b.BARCODE = :code`,
+      { code, suppid }
+    ));
+    const rows = lower(result.rows);
+    if (rows.length > 1) return res.json({ item: null, items: rows });
+    res.json({ item: rows[0] || null });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.get('/api/scan-portal/search', scanPortalAuth, async (req, res) => {
+  const q = String(req.query.q || '').trim();
+  if (q.length < 2) return res.json({ items: [] });
+  try {
+    const words = q.toLowerCase().split(/\s+/).filter(Boolean).slice(0, 5);
+    const binds = { suppid: req.query.suppid || null };
+    const orClauses = words.map((w, i) => {
+      binds['w' + i] = w;
+      return `UPPER(s.NAME) LIKE '%' || UPPER(:w${i}) || '%'`;
+    }).join(' AND ');
+    const result = await withConnection(conn => conn.execute(
+      `SELECT s.STOCKID, s.NAME, s.QUANTITY AS CURRENT_STOCK,
+              (SELECT MIN(b.BARCODE) FROM VEBARCODES b WHERE b.STOCKID = s.STOCKID) AS BARCODE,
+              ss.PACKSIZE AS PACK_SIZE
+         FROM VESTOCK s
+         LEFT JOIN SUPPLIER_STOCK ss ON ss.STOCKID = s.STOCKID AND ss.SUPPID = :suppid
+        WHERE ${orClauses}
+        ORDER BY s.NAME
+        FETCH FIRST 25 ROWS ONLY`,
+      binds
+    ));
+    res.json({ items: lower(result.rows) });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+async function scanPortalSaveItem(req, res, existingId) {
+  const kind = scanLineKind(req.body && req.body.line_kind);
+  const quantity = cleanScanQuantity(req.body && req.body.quantity);
+  if (!quantity) return res.status(400).json({ error: 'Enter a quantity' });
+  const expiry = cleanExpiryDate(req.body && req.body.expiry_date);
+  if (expiry.error) return res.status(400).json({ error: expiry.error });
+  if (!existingId && kind !== 'DAMAGE' && !expiry.date) return res.status(400).json({ error: 'Pick the expiry date' });
+  try {
+    const saved = await withConnection(async conn => {
+      if (existingId) {
+        const current = lower((await conn.execute(
+          `SELECT i.ITEM_ID, NVL(i.LINE_KIND, 'GOOD') AS LINE_KIND, s.STATUS
+             FROM GOODS_IN_SCANNED_ITEMS i
+             JOIN GOODS_IN_SESSIONS s ON s.SESSION_ID = i.SESSION_ID
+            WHERE i.ITEM_ID = :id`,
+          { id: existingId }
+        )).rows)[0];
+        if (!current) return { missing: true };
+        if (String(current.status || '').toUpperCase() !== 'OPEN') return { closed: true };
+        const itemKind = scanLineKind(current.line_kind);
+        if (itemKind !== 'DAMAGE' && !expiry.date) return { needsDate: true };
+        await conn.execute(
+          `UPDATE GOODS_IN_SCANNED_ITEMS
+              SET EXPIRY_DATE = TO_DATE(:expiry_date, 'YYYY-MM-DD'), QUANTITY = :quantity
+            WHERE ITEM_ID = :id`,
+          { expiry_date: expiry.date, quantity, id: existingId },
+          { autoCommit: true }
+        );
+        return { itemId: Number(existingId) };
+      }
+      const itemName = String((req.body && req.body.item_name) || '').trim();
+      if (!itemName) return { needsName: true };
+      const open = lower((await conn.execute(
+        `SELECT STATUS FROM GOODS_IN_SESSIONS WHERE SESSION_ID = :id`,
+        { id: req.params.id }
+      )).rows)[0];
+      if (!open) return { missing: true };
+      if (String(open.status || '').toUpperCase() !== 'OPEN') return { closed: true };
+      const stockid = Number(req.body && req.body.stockid);
+      const result = await conn.execute(
+        `INSERT INTO GOODS_IN_SCANNED_ITEMS (SESSION_ID, STOCKID, ITEM_NAME, BARCODE, PACK_SIZE, EXPIRY_DATE, QUANTITY, LINE_KIND)
+         VALUES (:session_id, :stockid, :item_name, :barcode, :pack_size, TO_DATE(:expiry_date, 'YYYY-MM-DD'), :quantity, :line_kind)
+         RETURNING ITEM_ID INTO :out_id`,
+        {
+          session_id: req.params.id,
+          stockid: { val: Number.isInteger(stockid) && stockid > 0 ? stockid : null, type: oracledb.NUMBER },
+          item_name: itemName.slice(0, 200),
+          barcode: String((req.body && req.body.barcode) || '').trim().slice(0, 80) || null,
+          pack_size: String((req.body && req.body.pack_size) || '').trim().slice(0, 40) || null,
+          expiry_date: expiry.date,
+          quantity,
+          line_kind: kind,
+          out_id: { dir: oracledb.BIND_OUT, type: oracledb.NUMBER }
+        },
+        { autoCommit: true }
+      );
+      return { itemId: result.outBinds.out_id[0] };
+    });
+    if (saved.missing) return res.status(404).json({ error: 'Scan not found' });
+    if (saved.closed) return res.status(400).json({ error: 'This scan is already finished' });
+    if (saved.needsDate) return res.status(400).json({ error: 'Pick the expiry date' });
+    if (saved.needsName) return res.status(400).json({ error: 'Pick a product' });
+    res.json({ item_id: saved.itemId });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+}
+
+app.post('/api/scan-portal/sessions/:id/items', scanPortalAuth, (req, res) => scanPortalSaveItem(req, res, null));
+app.put('/api/scan-portal/items/:id', scanPortalAuth, (req, res) => scanPortalSaveItem(req, res, req.params.id));
+
+app.delete('/api/scan-portal/items/:id', scanPortalAuth, async (req, res) => {
+  try {
+    const removed = await withConnection(async conn => {
+      const current = lower((await conn.execute(
+        `SELECT i.ITEM_ID, s.STATUS
+           FROM GOODS_IN_SCANNED_ITEMS i
+           JOIN GOODS_IN_SESSIONS s ON s.SESSION_ID = i.SESSION_ID
+          WHERE i.ITEM_ID = :id`,
+        { id: req.params.id }
+      )).rows)[0];
+      if (!current) return { missing: true };
+      if (String(current.status || '').toUpperCase() !== 'OPEN') return { closed: true };
+      await conn.execute(
+        `DELETE FROM GOODS_IN_SCANNED_ITEMS WHERE ITEM_ID = :id`,
+        { id: req.params.id },
+        { autoCommit: true }
+      );
+      return { ok: true };
+    });
+    if (removed.missing) return res.status(404).json({ error: 'Item not found' });
+    if (removed.closed) return res.status(400).json({ error: 'This scan is already finished' });
+    res.json({ ok: true });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/scan-portal/sessions/:id/complete', scanPortalAuth, async (req, res) => {
+  try {
+    const saved = await withConnection(async conn => {
+      const session = lower((await conn.execute(
+        `SELECT SESSION_ID, PLACED_ORDER_ID FROM GOODS_IN_SESSIONS WHERE SESSION_ID = :id`,
+        { id: req.params.id }
+      )).rows)[0];
+      if (!session) return false;
+      await conn.execute(
+        `UPDATE GOODS_IN_SESSIONS
+            SET STATUS = 'COMPLETED', COMPLETED_AT = SYSTIMESTAMP, FINISHED_BY = :finished_by
+          WHERE SESSION_ID = :id`,
+        { id: req.params.id, finished_by: String(req.scanUser.name || '').slice(0, 200) }
+      );
+      if (session.placed_order_id) {
+        await conn.execute(
+          `UPDATE SUPPLIER_ORDERS_PLACED SET SCAN_CLOSED = 'Y' WHERE ORDER_ID = :order_id`,
+          { order_id: session.placed_order_id }
+        );
+      }
+      await conn.commit();
+      return true;
+    });
+    if (!saved) return res.status(404).json({ error: 'Scan not found' });
     res.json({ ok: true });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
@@ -19781,6 +20251,7 @@ initPool()
     await ensureSupplierCreditNoteTables();
     await ensureFrontSheetTables();
     await ensureGoodsInFinishedByColumn();
+    await ensureScanGoodsPortalSchema();
     await ensureWarehouseGoodsInSchema();
     await ensureSupplierOrdersPlacedTable();
     await ensureGoodsInInvoiceTables();
