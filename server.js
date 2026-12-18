@@ -10323,7 +10323,9 @@ async function ensureScanGoodsPortalSchema() {
     `CREATE UNIQUE INDEX SCAN_GOODS_USERS_UNAME ON SCAN_GOODS_USERS (UPPER(USERNAME))`,
     `ALTER TABLE GOODS_IN_SESSIONS ADD (SCAN_USER_ID NUMBER)`,
     `ALTER TABLE GOODS_IN_SESSIONS ADD (SCAN_USERNAME VARCHAR2(40))`,
-    `ALTER TABLE GOODS_IN_SCANNED_ITEMS ADD (LINE_KIND VARCHAR2(10) DEFAULT 'GOOD')`
+    `ALTER TABLE GOODS_IN_SCANNED_ITEMS ADD (LINE_KIND VARCHAR2(10) DEFAULT 'GOOD')`,
+    `ALTER TABLE GOODS_IN_SCANNED_ITEMS ADD (SCANNED_BY VARCHAR2(200))`,
+    `ALTER TABLE GOODS_IN_SCANNED_ITEMS ADD (SCAN_USERNAME VARCHAR2(40))`
   ];
   await withConnection(async conn => {
     for (const sql of statements) {
@@ -11935,7 +11937,8 @@ app.get('/api/goods-in/sessions/:id', async (req, res) => {
       const sessions = lower(sessionResult.rows);
       if (sessions.length === 0) return null;
       const itemsResult = await conn.execute(
-        `SELECT ITEM_ID, STOCKID, ITEM_NAME, BARCODE, PACK_SIZE, EXPIRY_DATE, QUANTITY, SCANNED_AT, NVL(LINE_KIND, 'GOOD') AS LINE_KIND
+        `SELECT ITEM_ID, STOCKID, ITEM_NAME, BARCODE, PACK_SIZE, EXPIRY_DATE, QUANTITY, SCANNED_AT, NVL(LINE_KIND, 'GOOD') AS LINE_KIND,
+                SCANNED_BY, SCAN_USERNAME
          FROM GOODS_IN_SCANNED_ITEMS WHERE SESSION_ID = :id ORDER BY ITEM_ID`,
         { id: req.params.id }
       );
@@ -12515,8 +12518,8 @@ async function scanPortalSaveItem(req, res, existingId) {
       if (String(open.status || '').toUpperCase() !== 'OPEN') return { closed: true };
       const stockid = Number(req.body && req.body.stockid);
       const result = await conn.execute(
-        `INSERT INTO GOODS_IN_SCANNED_ITEMS (SESSION_ID, STOCKID, ITEM_NAME, BARCODE, PACK_SIZE, EXPIRY_DATE, QUANTITY, LINE_KIND)
-         VALUES (:session_id, :stockid, :item_name, :barcode, :pack_size, TO_DATE(:expiry_date, 'YYYY-MM-DD'), :quantity, :line_kind)
+        `INSERT INTO GOODS_IN_SCANNED_ITEMS (SESSION_ID, STOCKID, ITEM_NAME, BARCODE, PACK_SIZE, EXPIRY_DATE, QUANTITY, LINE_KIND, SCANNED_BY, SCAN_USERNAME)
+         VALUES (:session_id, :stockid, :item_name, :barcode, :pack_size, TO_DATE(:expiry_date, 'YYYY-MM-DD'), :quantity, :line_kind, :scanned_by, :scan_username)
          RETURNING ITEM_ID INTO :out_id`,
         {
           session_id: req.params.id,
@@ -12527,6 +12530,8 @@ async function scanPortalSaveItem(req, res, existingId) {
           expiry_date: expiry.date,
           quantity,
           line_kind: kind,
+          scanned_by: String((req.scanUser && req.scanUser.name) || '').slice(0, 200),
+          scan_username: String((req.scanUser && req.scanUser.username) || '').slice(0, 40),
           out_id: { dir: oracledb.BIND_OUT, type: oracledb.NUMBER }
         },
         { autoCommit: true }
