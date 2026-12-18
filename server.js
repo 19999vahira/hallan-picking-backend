@@ -12397,10 +12397,14 @@ app.get('/api/scan-portal/sessions/:id', scanPortalAuth, async (req, res) => {
       const sessions = lower(sessionResult.rows);
       if (!sessions.length) return null;
       const itemsResult = await conn.execute(
-        `SELECT ITEM_ID, STOCKID, ITEM_NAME, BARCODE, PACK_SIZE,
-                TO_CHAR(EXPIRY_DATE, 'YYYY-MM-DD') AS EXPIRY_DATE,
-                QUANTITY, NVL(LINE_KIND, 'GOOD') AS LINE_KIND
-           FROM GOODS_IN_SCANNED_ITEMS WHERE SESSION_ID = :id ORDER BY ITEM_ID`,
+        `SELECT i.ITEM_ID, i.STOCKID, i.ITEM_NAME, i.BARCODE, i.PACK_SIZE,
+                TO_CHAR(i.EXPIRY_DATE, 'YYYY-MM-DD') AS EXPIRY_DATE,
+                i.QUANTITY, NVL(i.LINE_KIND, 'GOOD') AS LINE_KIND,
+                s.QUANTITY AS CURRENT_STOCK
+           FROM GOODS_IN_SCANNED_ITEMS i
+           LEFT JOIN VESTOCK s ON s.STOCKID = i.STOCKID
+          WHERE i.SESSION_ID = :id
+          ORDER BY i.ITEM_ID`,
         { id: req.params.id }
       );
       return { session: sessions[0], items: lower(itemsResult.rows) };
