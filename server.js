@@ -12400,8 +12400,11 @@ app.get('/api/scan-portal/sessions/:id', scanPortalAuth, async (req, res) => {
         `SELECT i.ITEM_ID, i.STOCKID, i.ITEM_NAME, i.BARCODE, i.PACK_SIZE,
                 TO_CHAR(i.EXPIRY_DATE, 'YYYY-MM-DD') AS EXPIRY_DATE,
                 i.QUANTITY, NVL(i.LINE_KIND, 'GOOD') AS LINE_KIND,
-                s.QUANTITY AS CURRENT_STOCK
+                s.QUANTITY AS CURRENT_STOCK,
+                (SELECT MIN(ss.CATNO) FROM SUPPLIER_STOCK ss
+                  WHERE ss.STOCKID = i.STOCKID AND ss.SUPPID = g.SUPPID) AS CATNO
            FROM GOODS_IN_SCANNED_ITEMS i
+           JOIN GOODS_IN_SESSIONS g ON g.SESSION_ID = i.SESSION_ID
            LEFT JOIN VESTOCK s ON s.STOCKID = i.STOCKID
           WHERE i.SESSION_ID = :id
           ORDER BY i.ITEM_ID`,
@@ -12444,7 +12447,7 @@ app.get('/api/scan-portal/lookup/:code', scanPortalAuth, async (req, res) => {
   if (!code) return res.json({ item: null });
   try {
     const result = await withConnection(conn => conn.execute(
-      `SELECT s.STOCKID, s.NAME, b.BARCODE, s.QUANTITY AS CURRENT_STOCK, ss.PACKSIZE AS PACK_SIZE
+      `SELECT s.STOCKID, s.NAME, b.BARCODE, s.QUANTITY AS CURRENT_STOCK, ss.PACKSIZE AS PACK_SIZE, ss.CATNO
          FROM VEBARCODES b
          JOIN VESTOCK s ON s.STOCKID = b.STOCKID
          LEFT JOIN SUPPLIER_STOCK ss ON ss.STOCKID = s.STOCKID AND ss.SUPPID = :suppid
@@ -12470,7 +12473,7 @@ app.get('/api/scan-portal/search', scanPortalAuth, async (req, res) => {
     const result = await withConnection(conn => conn.execute(
       `SELECT s.STOCKID, s.NAME, s.QUANTITY AS CURRENT_STOCK,
               (SELECT MIN(b.BARCODE) FROM VEBARCODES b WHERE b.STOCKID = s.STOCKID) AS BARCODE,
-              ss.PACKSIZE AS PACK_SIZE
+              ss.PACKSIZE AS PACK_SIZE, ss.CATNO
          FROM VESTOCK s
          LEFT JOIN SUPPLIER_STOCK ss ON ss.STOCKID = s.STOCKID AND ss.SUPPID = :suppid
         WHERE ${orClauses}
