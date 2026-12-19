@@ -16791,6 +16791,14 @@ app.post('/api/management/locations/:id/check', managementAuthMiddleware, async 
                                     approved under. The template in WhatsApp
                                     Manager is "English", which is "en", not
                                     "en_GB". Defaults to "en".
+     WHATSAPP_TEMPLATE_ONLY_VIDEO — approved template name for the Only video
+                                    send (header is a video, body {{1}}
+                                    through {{6}} are the typed lines).
+                                    Defaults to "only_video" when this isn't set.
+     WHATSAPP_TEMPLATE_LANGUAGE_ONLY_VIDEO — language that only_video was
+                                    approved under. The template in WhatsApp
+                                    Manager is "English", which is "en", not
+                                    "en_GB". Defaults to "en".
      WHATSAPP_TEMPLATE_LANGUAGE  — language code the templates were submitted
                                     in, e.g. "en_GB" (defaults to en_GB below).
                                     Used for every template type unless
@@ -17473,6 +17481,35 @@ function onlyImageBodyLines(text) {
   }
   return slots;
 }
+// only_video shows up to six lines. WhatsApp refuses a line break inside
+// one template value (error 132018), so each line is its own {{n}} and the
+// line break lives in the approved template. The approved template is
+// only_video. Its body is {{1}} through {{6}}, then "Thank you for choosing
+// us!!" and "Hallan Cash & Carry". The send always passes six values.
+// Unused lines are a zero-width space, which keeps that count without
+// printing a character.
+const ONLY_VIDEO_LINE_SLOTS = 6;
+const ONLY_VIDEO_MAX_BYTES = 16 * 1024 * 1024;
+function onlyVideoBodyLines(text) {
+  const lines = String(text || '').split(/\r\n|\r|\n/).map(line =>
+    line.replace(/\t/g, ' ').replace(/ {5,}/g, '    ').trim()
+  ).filter(Boolean);
+  const slots = [];
+  for (let i = 0; i < ONLY_VIDEO_LINE_SLOTS; i++) slots.push(lines[i] || '\u200b');
+  if (lines.length > ONLY_VIDEO_LINE_SLOTS) {
+    const tail = lines.slice(ONLY_VIDEO_LINE_SLOTS - 1).join(' · ').replace(/ {5,}/g, '    ');
+    slots[ONLY_VIDEO_LINE_SLOTS - 1] = tail;
+  }
+  return slots;
+}
+function onlyVideoMime(attachment) {
+  const mime = String(attachment && attachment.mimeType || '').toLowerCase();
+  const name = String(attachment && attachment.filename || '').toLowerCase();
+  if (mime === 'video/mp4' || mime === 'video/3gpp') return mime;
+  if (name.endsWith('.mp4')) return 'video/mp4';
+  if (name.endsWith('.3gp') || name.endsWith('.3gpp')) return 'video/3gpp';
+  return '';
+}
 // Decode the attached picture and hand WhatsApp a PNG of those pixels when
 // it still fits the 5MB image cap. A JPEG that is already compressed gets
 // compressed again by WhatsApp and comes out soft. A PNG is one compression,
@@ -17532,7 +17569,9 @@ app.post('/api/whatsapp/send', async (req, res) => {
   // must match the chosen type, so a stray file can't slip through as the
   // wrong header kind. 'only_image' is the only_image1 template: an image
   // header, with each typed line filling {{1}} through {{4}}.
-  const kind = ['text', 'image', 'document', 'only_image'].includes(messageType) ? messageType : 'text';
+  // 'only_video' is the only_video template: a video header, with each
+  // typed line filling {{1}} through {{6}}.
+  const kind = ['text', 'image', 'document', 'only_image', 'only_video'].includes(messageType) ? messageType : 'text';
   if (!text) {
     // Every approved template here has a {{1}} body variable that the
     // typed message fills — Meta rejects a template send with that
@@ -17547,10 +17586,23 @@ app.post('/api/whatsapp/send', async (req, res) => {
   if (kind !== 'text' && !(attachment && attachment.data)) {
     return res.status(400).json({ error: kind === 'only_image'
       ? 'Attach an image to send'
+      : kind === 'only_video'
+      ? 'Attach a video to send'
       : `Attach a ${kind} to send a ${kind} message, or switch the message type to Text` });
   }
   if ((kind === 'image' || kind === 'only_image') && attachment && !((attachment.mimeType || '').startsWith('image/'))) {
     return res.status(400).json({ error: 'The attached file is not an image — attach an image or switch message type' });
+  }
+  if (kind === 'only_video' && attachment) {
+    const videoMime = onlyVideoMime(attachment);
+    if (!videoMime) {
+      return res.status(400).json({ error: 'The attached file is not an MP4 or 3GP video — attach a video or switch message type' });
+    }
+    attachment.mimeType = videoMime;
+    const videoBytes = Buffer.from(attachment.data, 'base64').length;
+    if (videoBytes > ONLY_VIDEO_MAX_BYTES) {
+      return res.status(400).json({ error: 'That video is too large — WhatsApp allows up to 16MB for a video' });
+    }
   }
   // An image send is always one of two approved flyers — 'colour'
   // (wholesale_colour_flyer) or 'veg' (veg_flyer) — each its own Meta
@@ -17560,9 +17612,10 @@ app.post('/api/whatsapp/send', async (req, res) => {
   if (kind === 'image' && !flyerKind) {
     return res.status(400).json({ error: 'Choose which flyer to send — Wholesale Colour Flyer or Wholesale Veg Flyer' });
   }
-  const mediaKind = kind === 'text' ? null : (kind === 'only_image' ? 'image' : kind);
+  const mediaKind = kind === 'text' ? null : (kind === 'only_image' ? 'image' : (kind === 'only_video' ? 'video' : kind));
   const templateEnvKey =
     kind === 'only_image' ? 'WHATSAPP_TEMPLATE_ONLY_IMAGE' :
+    kind === 'only_video' ? 'WHATSAPP_TEMPLATE_ONLY_VIDEO' :
     flyerKind === 'colour' ? 'WHATSAPP_TEMPLATE_IMAGE_COLOUR' :
     flyerKind === 'veg' ? 'WHATSAPP_TEMPLATE_IMAGE_VEG' :
     mediaKind === 'document' ? 'WHATSAPP_TEMPLATE_DOCUMENT' :
@@ -17571,9 +17624,12 @@ app.post('/api/whatsapp/send', async (req, res) => {
   // existing setup that only ever set WHATSAPP_TEMPLATE_IMAGE keeps working
   // without needing a new env var added for that flyer. only_image was
   // created under that exact name, so it sends even when the env var is
-  // unset.
+  // unset. only_video was created as "only_video" and likewise sends when
+  // its env var is unset.
   const templateName = kind === 'only_image'
     ? (process.env.WHATSAPP_TEMPLATE_ONLY_IMAGE || 'only_image1')
+    : kind === 'only_video'
+    ? (process.env.WHATSAPP_TEMPLATE_ONLY_VIDEO || 'only_video')
     : (process.env[templateEnvKey]
       || (flyerKind === 'colour' ? process.env.WHATSAPP_TEMPLATE_IMAGE : undefined));
   if (!templateName) {
@@ -17589,14 +17645,17 @@ app.post('/api/whatsapp/send', async (req, res) => {
   // per-type one isn't set.
   const languageEnvKey =
     kind === 'only_image' ? 'WHATSAPP_TEMPLATE_LANGUAGE_ONLY_IMAGE' :
+    kind === 'only_video' ? 'WHATSAPP_TEMPLATE_LANGUAGE_ONLY_VIDEO' :
     flyerKind === 'colour' ? 'WHATSAPP_TEMPLATE_LANGUAGE_IMAGE_COLOUR' :
     flyerKind === 'veg' ? 'WHATSAPP_TEMPLATE_LANGUAGE_IMAGE_VEG' :
     mediaKind === 'document' ? 'WHATSAPP_TEMPLATE_LANGUAGE_DOCUMENT' :
     'WHATSAPP_TEMPLATE_LANGUAGE_TEXT';
-  // only_image was submitted as "English" (language code en). The other
-  // templates stay on their own language, which defaults to en_GB.
+  // only_image and only_video were submitted as "English" (language code en).
+  // The other templates stay on their own language, which defaults to en_GB.
   const languageCode = kind === 'only_image'
     ? (process.env.WHATSAPP_TEMPLATE_LANGUAGE_ONLY_IMAGE || 'en')
+    : kind === 'only_video'
+    ? (process.env.WHATSAPP_TEMPLATE_LANGUAGE_ONLY_VIDEO || 'en')
     : (process.env[languageEnvKey]
       || (flyerKind === 'colour' ? process.env.WHATSAPP_TEMPLATE_LANGUAGE_IMAGE : undefined)
       || process.env.WHATSAPP_TEMPLATE_LANGUAGE
@@ -17651,6 +17710,8 @@ app.post('/api/whatsapp/send', async (req, res) => {
     const components = [];
     if (mediaId && mediaKind === 'image') {
       components.push({ type: 'header', parameters: [{ type: 'image', image: { id: mediaId } }] });
+    } else if (mediaId && mediaKind === 'video') {
+      components.push({ type: 'header', parameters: [{ type: 'video', video: { id: mediaId } }] });
     } else if (mediaId && mediaKind === 'document') {
       components.push({
         type: 'header',
@@ -17659,6 +17720,8 @@ app.post('/api/whatsapp/send', async (req, res) => {
     }
     const bodyParameters = kind === 'only_image'
       ? onlyImageBodyLines(text).map(line => ({ type: 'text', text: line }))
+      : kind === 'only_video'
+      ? onlyVideoBodyLines(text).map(line => ({ type: 'text', text: line }))
       : [{ type: 'text', text }];
     components.push({ type: 'body', parameters: bodyParameters });
 
@@ -17681,6 +17744,9 @@ app.post('/api/whatsapp/send', async (req, res) => {
         let errorText = e.message;
         if (kind === 'only_image' && /132000|132018|parameter/i.test(errorText)) {
           errorText += ' The only_image1 template needs {{1}} through {{4}}. WhatsApp refuses a line break inside a single variable.';
+        }
+        if (kind === 'only_video' && /132000|132018|parameter/i.test(errorText)) {
+          errorText += ' The only_video template needs {{1}} through {{6}}. WhatsApp refuses a line break inside a single variable.';
         }
         results.push({ contact_id: c.contact_id, name: c.name, phone: c.phone, ok: false, error: errorText });
       }
