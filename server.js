@@ -14480,6 +14480,43 @@ app.get('/api/retail/lists', async (req, res) => {
   }
 });
  
+async function clearRetailLists(closedOnly) {
+  const statusSql = closedOnly ? `STATUS = 'CLOSED'` : `NVL(STATUS, 'OPEN') <> 'CLOSED'`;
+  return withConnection(async conn => {
+    await conn.execute(
+      `DELETE FROM RETAIL_LIST_ITEMS
+        WHERE LIST_ID IN (SELECT LIST_ID FROM RETAIL_LISTS WHERE ${statusSql})`
+    );
+    const deleted = await conn.execute(
+      `DELETE FROM RETAIL_LISTS WHERE ${statusSql}`
+    );
+    await conn.commit();
+    return deleted.rowsAffected || 0;
+  });
+}
+
+// ---- Lists: clear every Making List row that is not closed ----
+app.post('/api/retail/lists/clear-making', async (req, res) => {
+  try {
+    const deleted = await clearRetailLists(false);
+    res.json({ ok: true, deleted });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ---- Lists: clear every closed History row ----
+app.post('/api/retail/lists/clear-history', async (req, res) => {
+  try {
+    const deleted = await clearRetailLists(true);
+    res.json({ ok: true, deleted });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
 // ---- Lists: create ----
 app.post('/api/retail/lists', async (req, res) => {
   const { list_name, created_by } = req.body;
