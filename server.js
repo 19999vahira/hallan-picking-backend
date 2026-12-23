@@ -21,7 +21,7 @@ const frontSheetPdf = require('./front-sheet-pdf');
 const Busboy = require('busboy');
 
 
-const PORTAL_PUBLIC_BASE_URL = (process.env.WHATSAPP_PUBLIC_BASE_URL || process.env.RENDER_EXTERNAL_URL || 'https://hallan-picking-backend.onrender.com').replace(/\/$/, '');
+const PORTAL_PUBLIC_BASE_URL = (process.env.WHATSAPP_PUBLIC_BASE_URL || process.env.RENDER_EXTERNAL_URL || 'https://hallan-picking-backend-6y6a.onrender.com').replace(/\/$/, '');
 
 // ---- Restaurant order XML export (pull-based) ----
 // Render can't reach the shop's local network directly (no port forwarding
