@@ -11,6 +11,7 @@ const oracledb = require('oracledb');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { spawn } = require('child_process');
 const AdmZip = require('adm-zip');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
@@ -20710,6 +20711,185 @@ async function respondFrontSheetUpload(req, res) {
 app.post('/api/invoices/front-sheets/upload', respondFrontSheetUpload);
 app.post('/api/goodsin/scan-sheets/upload', respondFrontSheetUpload);
 
+/* ---------------------------------------------------------
+   PROMOTIONS
+   Python (promotions_analysis.py) reads VESALES and writes
+   PROMOTION_* tables. These routes only read those tables, or
+   start that Python job. Prices and flyers stay unchanged.
+   --------------------------------------------------------- */
+async function ensurePromotionTables() {
+  const statements = [
+    `CREATE TABLE PROMOTION_RUNS (
+       RUN_ID       NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+       STARTED_AT   TIMESTAMP DEFAULT SYSTIMESTAMP,
+       FINISHED_AT  TIMESTAMP,
+       STATUS       VARCHAR2(20) DEFAULT 'RUNNING' NOT NULL,
+       MESSAGE      VARCHAR2(400),
+       ITEM_COUNT   NUMBER DEFAULT 0,
+       SALES_FROM   DATE,
+       SALES_TO     DATE
+     )`,
+    `CREATE TABLE PROMOTION_ITEMS (
+       ITEM_ID          NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+       RUN_ID           NUMBER NOT NULL,
+       STOCKID          NUMBER,
+       ITEM_NAME        VARCHAR2(300) NOT NULL,
+       DEPARTMENT_NAME  VARCHAR2(200),
+       QTY_ON_HAND      NUMBER,
+       QTY_SOLD_7       NUMBER,
+       QTY_SOLD_14      NUMBER,
+       QTY_SOLD_28      NUMBER,
+       WEEKS_COVER      NUMBER,
+       RETAIL_PRICE     NUMBER,
+       SUGGESTION       VARCHAR2(20) NOT NULL,
+       REASON           VARCHAR2(400),
+       SCORE            NUMBER
+     )`,
+    `CREATE TABLE PROMOTION_DEPTS (
+       DEPT_ROW_ID      NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+       RUN_ID           NUMBER NOT NULL,
+       DEPARTMENT_NAME  VARCHAR2(200) NOT NULL,
+       ITEM_COUNT       NUMBER,
+       QTY_SOLD_28      NUMBER,
+       QTY_ON_HAND      NUMBER
+     )`,
+    `CREATE INDEX PROMOTION_ITEMS_RUN_IX ON PROMOTION_ITEMS (RUN_ID, SUGGESTION)`,
+    `CREATE INDEX PROMOTION_DEPTS_RUN_IX ON PROMOTION_DEPTS (RUN_ID)`
+  ];
+  for (const sql of statements) {
+    try {
+      await withConnection(conn => conn.execute(sql, {}, { autoCommit: true }));
+    } catch (e) {
+      if (e.errorNum !== 955 && e.errorNum !== 1408) console.error('[promotions] schema:', e.message);
+    }
+  }
+}
+
+let promotionRunInFlight = null;
+
+function pythonCommand() {
+  return process.platform === 'win32' ? 'python' : 'python3';
+}
+
+function runPromotionsAnalysis() {
+  if (promotionRunInFlight) return promotionRunInFlight;
+  promotionRunInFlight = new Promise((resolve, reject) => {
+    const script = path.join(__dirname, 'promotions_analysis.py');
+    const child = spawn(pythonCommand(), [script], {
+      cwd: __dirname,
+      env: process.env,
+      windowsHide: true
+    });
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error('Promotions analysis timed out'));
+    }, 90000);
+    child.stdout.on('data', chunk => { stdout += chunk.toString(); });
+    child.stderr.on('data', chunk => { stderr += chunk.toString(); });
+    child.on('error', err => {
+      clearTimeout(timer);
+      reject(new Error(err.code === 'ENOENT'
+        ? 'Python is not installed on this server, so the sales analysis cannot run'
+        : err.message));
+    });
+    child.on('close', code => {
+      clearTimeout(timer);
+      if (code === 0) resolve({ ok: true, output: stdout.trim() });
+      else reject(new Error((stderr || stdout || 'Promotions analysis failed').trim()));
+    });
+  }).finally(() => {
+    promotionRunInFlight = null;
+  });
+  return promotionRunInFlight;
+}
+
+async function latestPromotionRun() {
+  const result = await withConnection(conn => conn.execute(
+    `SELECT RUN_ID, STARTED_AT, FINISHED_AT, STATUS, MESSAGE, ITEM_COUNT, SALES_FROM, SALES_TO
+       FROM PROMOTION_RUNS
+      WHERE STATUS = 'OK'
+      ORDER BY RUN_ID DESC
+      FETCH FIRST 1 ROW ONLY`
+  ));
+  return lower(result.rows)[0] || null;
+}
+
+async function promotionsDashboardPayload() {
+  const run = await latestPromotionRun();
+  if (!run) {
+    return { run: null, summary: { promote: 0, protect: 0, watch: 0 }, departments: [], items: { promote: [], protect: [], watch: [] } };
+  }
+  const data = await withConnection(async conn => {
+    const itemsResult = await conn.execute(
+      `SELECT STOCKID, ITEM_NAME, DEPARTMENT_NAME, QTY_ON_HAND, QTY_SOLD_7, QTY_SOLD_14, QTY_SOLD_28,
+              WEEKS_COVER, RETAIL_PRICE, SUGGESTION, REASON, SCORE
+         FROM PROMOTION_ITEMS
+        WHERE RUN_ID = :runId
+        ORDER BY SUGGESTION, SCORE DESC, ITEM_NAME`,
+      { runId: run.run_id }
+    );
+    const deptResult = await conn.execute(
+      `SELECT DEPARTMENT_NAME, ITEM_COUNT, QTY_SOLD_28, QTY_ON_HAND
+         FROM PROMOTION_DEPTS
+        WHERE RUN_ID = :runId
+        ORDER BY QTY_SOLD_28 DESC, DEPARTMENT_NAME`,
+      { runId: run.run_id }
+    );
+    return { items: lower(itemsResult.rows), departments: lower(deptResult.rows) };
+  });
+  const grouped = { promote: [], protect: [], watch: [] };
+  data.items.forEach(item => {
+    const key = String(item.suggestion || '').toLowerCase();
+    if (grouped[key]) grouped[key].push(item);
+  });
+  return {
+    run,
+    summary: {
+      promote: grouped.promote.length,
+      protect: grouped.protect.length,
+      watch: grouped.watch.length
+    },
+    departments: data.departments,
+    items: grouped
+  };
+}
+
+app.get('/api/promotions/dashboard', requirePortalAdmin, async (req, res) => {
+  try {
+    let payload = await promotionsDashboardPayload();
+    const stale = !payload.run || !payload.run.finished_at
+      || (Date.now() - new Date(payload.run.finished_at).getTime()) > 6 * 60 * 60 * 1000;
+    if (stale && req.query.refresh !== '0') {
+      try {
+        await runPromotionsAnalysis();
+        payload = await promotionsDashboardPayload();
+      } catch (runErr) {
+        if (!payload.run) {
+          return res.status(503).json({ error: runErr.message || 'Could not run the sales analysis' });
+        }
+        payload.warning = runErr.message;
+      }
+    }
+    res.json(payload);
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+app.post('/api/promotions/run', requirePortalAdmin, async (req, res) => {
+  try {
+    const result = await runPromotionsAnalysis();
+    const payload = await promotionsDashboardPayload();
+    res.json({ ok: true, output: result.output, ...payload });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message || 'Could not run the sales analysis' });
+  }
+});
+
 initPool()
   .then(async () => {
     await ensureReturnsTables();
@@ -20750,6 +20930,7 @@ initPool()
     await ensureWholesaleWaFlyerPrefs();
     await ensureWholesaleFlyerWebpageScheduleTable();
     await ensureWholesaleOfferTables();
+    await ensurePromotionTables();
     // Closes off any WhatsApp schedule left mid-send by a restart/redeploy —
     // see recoverStaleWholesaleWhatsappRuns. Best-effort: a hiccup here must
     // never stop the server from starting.
