@@ -1,9 +1,9 @@
 """
-Hallan Promotions analysis.
+Hallan Data Analysis.
 
 Reads Vector sales already copied into Oracle (VESALES, VESTOCK, VEDEPTS,
 STOCK_PRICES), scores each product, and writes the latest suggestions into
-PROMOTION_* tables. The picking-sheets Promotions screen reads those tables
+PROMOTION_* tables. The picking-sheets Data Analysis screen reads those tables
 through the Node API. This script does not change till prices or publish a flyer.
 
 Run:
@@ -20,7 +20,14 @@ import os
 import sys
 from datetime import datetime
 
-import oracledb
+try:
+    import oracledb
+except ImportError:
+    print(
+        "ERROR Python package oracledb is not installed. Run: pip install -r requirements-promotions.txt",
+        file=sys.stderr,
+    )
+    sys.exit(1)
 
 # How many days of sales history the scores use.
 LOOKBACK_DAYS = 28

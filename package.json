@@ -4,7 +4,8 @@
   "description": "Backend API for Hallan Picking Sheets - connects directly to Oracle Autonomous DB",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "postinstall": "node install-promotions-python.js"
   },
   "dependencies": {
     "@napi-rs/canvas": "^1.2.1",

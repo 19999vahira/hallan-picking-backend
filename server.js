@@ -12,6 +12,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
+const { ensurePythonOracleDriver, findPython } = require('./install-promotions-python');
 const AdmZip = require('adm-zip');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
@@ -20768,12 +20769,28 @@ async function ensurePromotionTables() {
 let promotionRunInFlight = null;
 
 function pythonCommand() {
-  return process.platform === 'win32' ? 'python' : 'python3';
+  return findPython() || (process.platform === 'win32' ? 'python' : 'python3');
+}
+
+function promotionsErrorMessage(raw) {
+  const text = String(raw || '').trim();
+  if (/No module named ['"]oracledb['"]/.test(text)) {
+    return 'The sales analysis needs the Python Oracle package on this server.';
+  }
+  if (text.includes('Traceback')) {
+    const last = text.split('\n').map(line => line.trim()).filter(Boolean).pop();
+    return last || 'Data analysis failed';
+  }
+  return text || 'Data analysis failed';
 }
 
 function runPromotionsAnalysis() {
   if (promotionRunInFlight) return promotionRunInFlight;
   promotionRunInFlight = new Promise((resolve, reject) => {
+    if (!ensurePythonOracleDriver()) {
+      reject(new Error('The sales analysis needs Python and the oracledb package on this server.'));
+      return;
+    }
     const script = path.join(__dirname, 'promotions_analysis.py');
     const child = spawn(pythonCommand(), [script], {
       cwd: __dirname,
@@ -20784,7 +20801,7 @@ function runPromotionsAnalysis() {
     let stderr = '';
     const timer = setTimeout(() => {
       child.kill();
-      reject(new Error('Promotions analysis timed out'));
+      reject(new Error('Data analysis timed out'));
     }, 90000);
     child.stdout.on('data', chunk => { stdout += chunk.toString(); });
     child.stderr.on('data', chunk => { stderr += chunk.toString(); });
@@ -20797,7 +20814,7 @@ function runPromotionsAnalysis() {
     child.on('close', code => {
       clearTimeout(timer);
       if (code === 0) resolve({ ok: true, output: stdout.trim() });
-      else reject(new Error((stderr || stdout || 'Promotions analysis failed').trim()));
+      else reject(new Error(promotionsErrorMessage(stderr || stdout || 'Data analysis failed')));
     });
   }).finally(() => {
     promotionRunInFlight = null;
