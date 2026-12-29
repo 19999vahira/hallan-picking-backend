@@ -656,6 +656,10 @@ function isPortalFullyExempt(req) {
   // can't carry a portal login token, so it must bypass auth/IP/module
   // checks entirely, same as the other machine-to-machine endpoints above.
   if (req.path === '/api/whatsapp/webhook') return true;
+  // Loyalty app customers add a WhatsApp number from their phones. They
+  // cannot carry a portal token or sit on a shop IP, so this one write
+  // path is public. It stores a pending opt-in and returns no contact list.
+  if (req.method === 'POST' && req.path === '/api/loyalty/whatsapp-optin') return true;
   // Public PDF library links (used as WhatsApp template "Visit Website"
   // button URLs) — Meta's servers and customers' phones fetch these
   // directly with no portal login of any kind, so this must bypass
@@ -17643,6 +17647,251 @@ function requireWhatsappSignature(req, res, next) {
   next();
 }
 
+const LOYALTY_PROMOTIONS_LIST_NAME = 'Loyalty Promotions';
+const loyaltyOptinHits = new Map();
+
+function loyaltyWhatsappPhone(value) {
+  let digits = String(value || '').replace(/\D/g, '');
+  if (digits.startsWith('00')) digits = digits.slice(2);
+  if (digits.startsWith('0')) digits = '44' + digits.slice(1);
+  if (digits.length < 10 || digits.length > 15) return null;
+  return digits;
+}
+
+function loyaltyOptinRateLimited(ip, phone) {
+  const now = Date.now();
+  const windowMs = 60 * 60 * 1000;
+  const keys = ['ip:' + ip, 'phone:' + phone];
+  for (const key of keys) {
+    const recent = (loyaltyOptinHits.get(key) || []).filter(stamp => now - stamp < windowMs);
+    const limit = key.startsWith('ip:') ? 8 : 3;
+    if (recent.length >= limit) {
+      loyaltyOptinHits.set(key, recent);
+      return true;
+    }
+    recent.push(now);
+    loyaltyOptinHits.set(key, recent);
+  }
+  return false;
+}
+
+async function ensureLoyaltyWhatsappTables() {
+  const statements = [
+    `CREATE TABLE LOYALTY_WHATSAPP_OPTINS (
+       OPTIN_ID    NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+       PHONE       VARCHAR2(30) NOT NULL,
+       NAME        VARCHAR2(200),
+       CARD_TEXT   VARCHAR2(80),
+       STATUS      VARCHAR2(20) DEFAULT 'pending' NOT NULL,
+       CREATED_AT  TIMESTAMP DEFAULT SYSTIMESTAMP,
+       UPDATED_AT  TIMESTAMP DEFAULT SYSTIMESTAMP,
+       ACCEPTED_AT TIMESTAMP
+     )`,
+    `CREATE UNIQUE INDEX LOYALTY_WA_OPTINS_PHONE_UX ON LOYALTY_WHATSAPP_OPTINS (PHONE)`,
+    `CREATE TABLE LOYALTY_MAGAZINES (
+       MAGAZINE_ID  NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+       TEMPLATE_KEY VARCHAR2(40) NOT NULL,
+       ITEMS_JSON   CLOB NOT NULL,
+       IMAGE_DATA   CLOB,
+       CREATED_BY   NUMBER,
+       CREATED_AT   TIMESTAMP DEFAULT SYSTIMESTAMP
+     )`
+  ];
+  for (const sql of statements) {
+    try {
+      await withConnection(conn => conn.execute(sql, {}, { autoCommit: true }));
+    } catch (e) {
+      if (e.errorNum !== 955 && e.errorNum !== 1408) console.error('[loyalty-whatsapp] schema:', e.message);
+    }
+  }
+  try {
+    await withConnection(async conn => {
+      const existing = await conn.execute(
+        `SELECT LIST_ID FROM WHATSAPP_LISTS WHERE NAME = :name`,
+        { name: LOYALTY_PROMOTIONS_LIST_NAME }
+      );
+      if (!existing.rows.length) {
+        await conn.execute(
+          `INSERT INTO WHATSAPP_LISTS (NAME) VALUES (:name)`,
+          { name: LOYALTY_PROMOTIONS_LIST_NAME },
+          { autoCommit: true }
+        );
+      }
+    });
+  } catch (e) {
+    if (e.errorNum !== 942) console.error('[loyalty-whatsapp] list:', e.message);
+  }
+}
+
+async function loyaltyPromotionsListId(conn) {
+  const result = await conn.execute(
+    `SELECT LIST_ID FROM WHATSAPP_LISTS WHERE NAME = :name`,
+    { name: LOYALTY_PROMOTIONS_LIST_NAME }
+  );
+  const row = lower(result.rows)[0];
+  if (row) return row.list_id;
+  const inserted = await conn.execute(
+    `INSERT INTO WHATSAPP_LISTS (NAME) VALUES (:name) RETURNING LIST_ID INTO :new_id`,
+    { name: LOYALTY_PROMOTIONS_LIST_NAME, new_id: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT } },
+    { autoCommit: true }
+  );
+  return inserted.outBinds.new_id[0];
+}
+
+async function sendLoyaltyOptinTemplate(phone) {
+  const templateName = process.env.WHATSAPP_TEMPLATE_LOYALTY_OPTIN;
+  if (!templateName) {
+    throw new Error('The loyalty Accept template is not configured. Set WHATSAPP_TEMPLATE_LOYALTY_OPTIN to the approved template name.');
+  }
+  if (!whatsappConfigured('api')) {
+    throw new Error('WhatsApp is not configured on the server yet — add WHATSAPP_ACCESS_TOKEN and WHATSAPP_PHONE_NUMBER_ID as environment variables.');
+  }
+  const languageCode = process.env.WHATSAPP_TEMPLATE_LANGUAGE_LOYALTY_OPTIN
+    || process.env.WHATSAPP_TEMPLATE_LANGUAGE
+    || 'en_GB';
+  await whatsappApi('/messages', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      messaging_product: 'whatsapp',
+      to: phone,
+      type: 'template',
+      template: { name: templateName, language: { code: languageCode } }
+    })
+  }, 'api');
+}
+
+function loyaltyReplyText(msg) {
+  const body = extractInboundBody(msg);
+  const payload = (msg && msg.button && (msg.button.payload || msg.button.text))
+    || (msg && msg.interactive && msg.interactive.button_reply && (msg.interactive.button_reply.id || msg.interactive.button_reply.title))
+    || '';
+  return String(payload || body || '').trim();
+}
+
+function loyaltyReplyIsAccept(text) {
+  return /^(ok|okay|accept|yes|y)$/i.test(String(text || '').trim());
+}
+
+function loyaltyReplyIsStop(text) {
+  return /^(stop|stopall|unsubscribe|cancel)$/i.test(String(text || '').trim());
+}
+
+async function sendLoyaltySessionText(phone, text) {
+  await whatsappApi('/messages', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      messaging_product: 'whatsapp',
+      to: phone,
+      type: 'text',
+      text: { body: text }
+    })
+  }, 'api');
+}
+
+async function handleLoyaltyWhatsappReply(phone, msg) {
+  const text = loyaltyReplyText(msg);
+  const cleanPhone = loyaltyWhatsappPhone(phone) || String(phone || '').replace(/\D/g, '');
+  if (!cleanPhone) return false;
+  return withConnection(async conn => {
+    const found = await conn.execute(
+      `SELECT OPTIN_ID, NAME, STATUS FROM LOYALTY_WHATSAPP_OPTINS WHERE PHONE = :phone`,
+      { phone: cleanPhone }
+    );
+    const row = lower(found.rows)[0];
+    if (!row) return false;
+    if (loyaltyReplyIsStop(text) && (row.status === 'pending' || row.status === 'accepted')) {
+      const listId = await loyaltyPromotionsListId(conn);
+      await conn.execute(
+        `DELETE FROM WHATSAPP_CONTACTS WHERE LIST_ID = :listId AND PHONE = :phone`,
+        { listId, phone: cleanPhone },
+        { autoCommit: true }
+      );
+      await conn.execute(
+        `UPDATE LOYALTY_WHATSAPP_OPTINS SET STATUS = 'stopped', UPDATED_AT = SYSTIMESTAMP WHERE OPTIN_ID = :id`,
+        { id: row.optin_id },
+        { autoCommit: true }
+      );
+      await sendLoyaltySessionText(cleanPhone, 'You have been removed from the Hallan promotional magazine list.');
+      return true;
+    }
+    if (row.status === 'pending' && loyaltyReplyIsAccept(text)) {
+      const listId = await loyaltyPromotionsListId(conn);
+      const existing = await conn.execute(
+        `SELECT CONTACT_ID FROM WHATSAPP_CONTACTS WHERE LIST_ID = :listId AND PHONE = :phone`,
+        { listId, phone: cleanPhone }
+      );
+      if (!existing.rows.length) {
+        await conn.execute(
+          `INSERT INTO WHATSAPP_CONTACTS (LIST_ID, NAME, PHONE) VALUES (:listId, :name, :phone)`,
+          { listId, name: (row.name || 'Loyalty customer').slice(0, 200), phone: cleanPhone },
+          { autoCommit: true }
+        );
+      }
+      await conn.execute(
+        `UPDATE LOYALTY_WHATSAPP_OPTINS
+            SET STATUS = 'accepted', ACCEPTED_AT = SYSTIMESTAMP, UPDATED_AT = SYSTIMESTAMP
+          WHERE OPTIN_ID = :id`,
+        { id: row.optin_id },
+        { autoCommit: true }
+      );
+      await sendLoyaltySessionText(cleanPhone, 'You are on the Hallan promotional magazine list. We will send the weekly magazine on WhatsApp.');
+      return true;
+    }
+    return false;
+  });
+}
+
+app.post('/api/loyalty/whatsapp-optin', async (req, res) => {
+  const phone = loyaltyWhatsappPhone(req.body && req.body.phone);
+  const name = String((req.body && req.body.name) || '').trim().slice(0, 200);
+  const card = String((req.body && req.body.card) || '').trim().slice(0, 80);
+  if (!phone) {
+    return res.status(400).json({ error: 'Enter a valid WhatsApp number, including the UK mobile.' });
+  }
+  if (loyaltyOptinRateLimited(getClientIp(req), phone)) {
+    return res.status(429).json({ error: 'Too many WhatsApp requests. Try again later.' });
+  }
+  try {
+    const current = await withConnection(conn => conn.execute(
+      `SELECT STATUS FROM LOYALTY_WHATSAPP_OPTINS WHERE PHONE = :phone`,
+      { phone }
+    ));
+    const existing = lower(current.rows)[0];
+    if (existing && existing.status === 'accepted') {
+      return res.json({ ok: true, status: 'accepted', message: 'This number is already on the promotional magazine list.' });
+    }
+    await withConnection(async conn => {
+      if (existing) {
+        await conn.execute(
+          `UPDATE LOYALTY_WHATSAPP_OPTINS
+              SET NAME = :name, CARD_TEXT = :card, STATUS = 'pending', UPDATED_AT = SYSTIMESTAMP
+            WHERE PHONE = :phone`,
+          { name: name || null, card: card || null, phone },
+          { autoCommit: true }
+        );
+      } else {
+        await conn.execute(
+          `INSERT INTO LOYALTY_WHATSAPP_OPTINS (PHONE, NAME, CARD_TEXT, STATUS)
+           VALUES (:phone, :name, :card, 'pending')`,
+          { phone, name: name || null, card: card || null },
+          { autoCommit: true }
+        );
+      }
+    });
+    await sendLoyaltyOptinTemplate(phone);
+    res.json({
+      ok: true,
+      status: 'pending',
+      message: 'Hallan has sent a WhatsApp message. Tap Accept or reply OK.'
+    });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message || 'Could not send the WhatsApp Accept message.' });
+  }
+});
+
 app.post('/api/whatsapp/webhook', requireWhatsappSignature, (req, res) => {
   console.log('WhatsApp webhook event:', JSON.stringify(req.body));
   // Respond 200 immediately — Meta retries (and eventually disables the
@@ -17684,18 +17933,26 @@ app.post('/api/whatsapp/webhook', requireWhatsappSignature, (req, res) => {
         const waProfileName = contactEntry && contactEntry.profile && contactEntry.profile.name;
         forwardInboundMessage(from, msg, waProfileName).catch(e => console.error('forwardInboundMessage error:', e.message));
 
-        withConnection(conn => getWhatsappAutoreplyText(conn))
-          .catch(e => { console.error('Failed to load autoreply text, using default:', e.message); return DEFAULT_WHATSAPP_AUTOREPLY_TEXT; })
-          .then(autoreplyText => whatsappApi('/messages', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              messaging_product: 'whatsapp',
-              to: from,
-              type: 'text',
-              text: { body: autoreplyText }
-            })
-          }, channel))
+        handleLoyaltyWhatsappReply(from, msg)
+          .catch(e => {
+            console.error('Loyalty WhatsApp reply handling failed for', from, e.message);
+            return false;
+          })
+          .then(handled => {
+            if (handled) return null;
+            return withConnection(conn => getWhatsappAutoreplyText(conn))
+              .catch(e => { console.error('Failed to load autoreply text, using default:', e.message); return DEFAULT_WHATSAPP_AUTOREPLY_TEXT; })
+              .then(autoreplyText => whatsappApi('/messages', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  messaging_product: 'whatsapp',
+                  to: from,
+                  type: 'text',
+                  text: { body: autoreplyText }
+                })
+              }, channel));
+          })
           .catch(e => console.error('Auto-reply send failed for', from, e.message));
       }
     }
@@ -20907,6 +21164,76 @@ app.post('/api/promotions/run', requirePortalAdmin, async (req, res) => {
   }
 });
 
+app.get('/api/promotions/magazines', requirePortalAdmin, async (req, res) => {
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT MAGAZINE_ID, TEMPLATE_KEY, ITEMS_JSON, CREATED_BY, CREATED_AT
+         FROM LOYALTY_MAGAZINES
+        ORDER BY MAGAZINE_ID DESC
+        FETCH FIRST 20 ROWS ONLY`
+    ));
+    const items = [];
+    for (const row of lower(result.rows)) {
+      const raw = typeof row.items_json === 'string' ? row.items_json : await row.items_json.getData();
+      let parsed = [];
+      try { parsed = JSON.parse(raw); } catch (e) { parsed = []; }
+      items.push({
+        magazine_id: row.magazine_id,
+        template_key: row.template_key,
+        items: parsed,
+        created_by: row.created_by,
+        created_at: row.created_at
+      });
+    }
+    res.json({ items });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message || 'Could not load magazines' });
+  }
+});
+
+app.post('/api/promotions/magazines', requirePortalAdmin, async (req, res) => {
+  const templateKey = String((req.body && req.body.template_key) || '').trim();
+  const items = Array.isArray(req.body && req.body.items) ? req.body.items : [];
+  const imageData = req.body && req.body.image_data;
+  if (!['cover', 'grid', 'department'].includes(templateKey)) {
+    return res.status(400).json({ error: 'Choose a magazine template' });
+  }
+  if (!items.length) {
+    return res.status(400).json({ error: 'Add at least one analysis item to the magazine' });
+  }
+  const snapshot = items.slice(0, 12).map(item => ({
+    stockid: item && item.stockid != null ? item.stockid : null,
+    item_name: String((item && item.item_name) || '').slice(0, 300),
+    department_name: String((item && item.department_name) || '').slice(0, 200),
+    retail_price: item && item.retail_price != null ? Number(item.retail_price) : null,
+    suggestion: String((item && item.suggestion) || '').slice(0, 20)
+  })).filter(item => item.item_name);
+  if (!snapshot.length) {
+    return res.status(400).json({ error: 'Add at least one analysis item to the magazine' });
+  }
+  try {
+    const itemsJson = JSON.stringify(snapshot);
+    const result = await withConnection(conn => conn.execute(
+      `INSERT INTO LOYALTY_MAGAZINES (TEMPLATE_KEY, ITEMS_JSON, IMAGE_DATA, CREATED_BY)
+       VALUES (:templateKey, :itemsJson, :imageData, :createdBy)
+       RETURNING MAGAZINE_ID INTO :new_id`,
+      {
+        templateKey,
+        itemsJson: { val: itemsJson, type: oracledb.CLOB },
+        imageData: imageData ? { val: String(imageData), type: oracledb.CLOB } : null,
+        createdBy: req.portalUser && req.portalUser.userId,
+        new_id: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT }
+      },
+      { autoCommit: true }
+    ));
+    res.json({ ok: true, magazine_id: result.outBinds.new_id[0], items: snapshot });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message || 'Could not save the magazine' });
+  }
+});
+
 initPool()
   .then(async () => {
     await ensureReturnsTables();
@@ -20948,6 +21275,7 @@ initPool()
     await ensureWholesaleFlyerWebpageScheduleTable();
     await ensureWholesaleOfferTables();
     await ensurePromotionTables();
+    await ensureLoyaltyWhatsappTables();
     // Closes off any WhatsApp schedule left mid-send by a restart/redeploy —
     // see recoverStaleWholesaleWhatsappRuns. Best-effort: a hiccup here must
     // never stop the server from starting.
