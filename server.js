@@ -17497,7 +17497,7 @@ app.post('/api/whatsapp/forward-phone', async (req, res) => {
 function extractInboundBody(msg) {
   const type = msg.type || 'unknown';
   if (type === 'text' && msg.text && msg.text.body) return msg.text.body;
-  if (type === 'button' && msg.button && msg.button.text) return msg.button.text;
+  if (type === 'button' && msg.button && (msg.button.text || msg.button.payload)) return msg.button.text || msg.button.payload;
   if (type === 'interactive' && msg.interactive) {
     const br = msg.interactive.button_reply;
     const lr = msg.interactive.list_reply;
@@ -17761,12 +17761,31 @@ async function sendLoyaltyOptinTemplate(phone) {
   }, 'api');
 }
 
+function inboundSenderPhone(msg, contacts) {
+  const contact = (contacts || []).find(c =>
+    (msg && msg.from && c.wa_id && String(c.wa_id).replace(/\D/g, '') === String(msg.from).replace(/\D/g, ''))
+    || (msg && msg.from_user_id && c.user_id && c.user_id === msg.from_user_id)
+  ) || (contacts || [])[0] || null;
+  const raw = (msg && msg.from) || (contact && contact.wa_id) || '';
+  const digits = String(raw).replace(/\D/g, '');
+  if (digits.length >= 10 && digits.length <= 15) return digits;
+  return String((msg && (msg.from_user_id || msg.from)) || (contact && (contact.user_id || contact.wa_id)) || '').trim();
+}
+
+function loyaltyReplyCandidates(msg) {
+  const values = [
+    msg && msg.button && msg.button.text,
+    msg && msg.button && msg.button.payload,
+    msg && msg.interactive && msg.interactive.button_reply && msg.interactive.button_reply.title,
+    msg && msg.interactive && msg.interactive.button_reply && msg.interactive.button_reply.id,
+    msg && msg.text && msg.text.body,
+    extractInboundBody(msg || {})
+  ];
+  return [...new Set(values.map(value => String(value || '').trim()).filter(Boolean))];
+}
+
 function loyaltyReplyText(msg) {
-  const body = extractInboundBody(msg);
-  const payload = (msg && msg.button && (msg.button.payload || msg.button.text))
-    || (msg && msg.interactive && msg.interactive.button_reply && (msg.interactive.button_reply.id || msg.interactive.button_reply.title))
-    || '';
-  return String(payload || body || '').trim();
+  return loyaltyReplyCandidates(msg)[0] || '';
 }
 
 function loyaltyReplyIsAccept(text) {
@@ -17775,6 +17794,32 @@ function loyaltyReplyIsAccept(text) {
 
 function loyaltyReplyIsStop(text) {
   return /^(stop|stopall|unsubscribe|cancel)$/i.test(String(text || '').trim());
+}
+
+function loyaltyMessageIsAccept(msg) {
+  return loyaltyReplyCandidates(msg).some(loyaltyReplyIsAccept);
+}
+
+function loyaltyMessageIsStop(msg) {
+  return loyaltyReplyCandidates(msg).some(loyaltyReplyIsStop);
+}
+
+async function findLoyaltyOptin(conn, phone) {
+  const cleanPhone = loyaltyWhatsappPhone(phone) || String(phone || '').replace(/\D/g, '');
+  if (!cleanPhone) return null;
+  const exact = await conn.execute(
+    `SELECT OPTIN_ID, NAME, STATUS, PHONE FROM LOYALTY_WHATSAPP_OPTINS WHERE PHONE = :phone`,
+    { phone: cleanPhone }
+  );
+  const exactRow = lower(exact.rows)[0];
+  if (exactRow) return exactRow;
+  const tail = cleanPhone.slice(-10);
+  if (tail.length < 10) return null;
+  const fuzzy = await conn.execute(
+    `SELECT OPTIN_ID, NAME, STATUS, PHONE FROM LOYALTY_WHATSAPP_OPTINS WHERE PHONE LIKE :tail`,
+    { tail: '%' + tail }
+  );
+  return lower(fuzzy.rows)[0] || null;
 }
 
 async function sendLoyaltySessionText(phone, text) {
@@ -17791,17 +17836,12 @@ async function sendLoyaltySessionText(phone, text) {
 }
 
 async function handleLoyaltyWhatsappReply(phone, msg) {
-  const text = loyaltyReplyText(msg);
-  const cleanPhone = loyaltyWhatsappPhone(phone) || String(phone || '').replace(/\D/g, '');
-  if (!cleanPhone) return false;
   return withConnection(async conn => {
-    const found = await conn.execute(
-      `SELECT OPTIN_ID, NAME, STATUS FROM LOYALTY_WHATSAPP_OPTINS WHERE PHONE = :phone`,
-      { phone: cleanPhone }
-    );
-    const row = lower(found.rows)[0];
+    const row = await findLoyaltyOptin(conn, phone);
     if (!row) return false;
-    if (loyaltyReplyIsStop(text) && (row.status === 'pending' || row.status === 'accepted')) {
+    const cleanPhone = loyaltyWhatsappPhone(row.phone) || String(row.phone || '').replace(/\D/g, '');
+    if (!cleanPhone) return false;
+    if (loyaltyMessageIsStop(msg) && (row.status === 'pending' || row.status === 'accepted')) {
       const listId = await loyaltyPromotionsListId(conn);
       await conn.execute(
         `DELETE FROM WHATSAPP_CONTACTS WHERE LIST_ID = :listId AND PHONE = :phone`,
@@ -17816,7 +17856,7 @@ async function handleLoyaltyWhatsappReply(phone, msg) {
       await sendLoyaltySessionText(cleanPhone, 'You have been removed from the Hallan promotional magazine list.');
       return true;
     }
-    if (row.status === 'pending' && loyaltyReplyIsAccept(text)) {
+    if (row.status === 'pending' && loyaltyMessageIsAccept(msg)) {
       const listId = await loyaltyPromotionsListId(conn);
       const existing = await conn.execute(
         `SELECT CONTACT_ID FROM WHATSAPP_CONTACTS WHERE LIST_ID = :listId AND PHONE = :phone`,
@@ -17900,60 +17940,56 @@ app.post('/api/whatsapp/webhook', requireWhatsappSignature, (req, res) => {
   res.sendStatus(200);
 
   try {
-    const entry = (req.body.entry || [])[0];
-    const change = (entry && entry.changes || [])[0];
-    const value = change && change.value;
-    const messages = (value && value.messages) || [];
-    // Which of our two numbers this message actually arrived on — Meta
-    // includes this on every message so one shared webhook URL can serve
-    // both the API-only number and the coexistence number at once.
-    const incomingPhoneNumberId = value && value.metadata && value.metadata.phone_number_id;
-    const channel = whatsappChannelForPhoneNumberId(incomingPhoneNumberId) || 'api';
-    // Meta includes the sender's own WhatsApp display name alongside the
-    // messages array (matched by wa_id), which is nicer to forward on than
-    // a bare phone number when there's no saved contact for it.
-    const contacts = (value && value.contacts) || [];
-    // `messages` is only present on genuine incoming customer messages —
-    // delivery/read status updates and template approval events use a
-    // different payload shape (`statuses`, not `messages`), so this
-    // condition alone keeps the save + auto-reply from firing on those.
-    for (const msg of messages) {
-      const from = msg.from;
-      if (!from) continue;
-      saveInboundMessage(from, msg, channel).catch(e => console.error('saveInboundMessage error:', e.message));
+    for (const entry of (req.body.entry || [])) {
+      for (const change of (entry.changes || [])) {
+        const value = change && change.value;
+        const messages = (value && value.messages) || [];
+        // Which of our two numbers this message actually arrived on — Meta
+        // includes this on every message so one shared webhook URL can serve
+        // both the API-only number and the coexistence number at once.
+        const incomingPhoneNumberId = value && value.metadata && value.metadata.phone_number_id;
+        const channel = whatsappChannelForPhoneNumberId(incomingPhoneNumberId) || 'api';
+        // Meta includes the sender's own WhatsApp display name alongside the
+        // messages array (matched by wa_id), which is nicer to forward on than
+        // a bare phone number when there's no saved contact for it.
+        const contacts = (value && value.contacts) || [];
+        // `messages` is only present on genuine incoming customer messages —
+        // delivery/read status updates and template approval events use a
+        // different payload shape (`statuses`, not `messages`), so this
+        // condition alone keeps the save + auto-reply from firing on those.
+        for (const msg of messages) {
+          const from = inboundSenderPhone(msg, contacts);
+          if (!from) continue;
+          saveInboundMessage(from, msg, channel).catch(e => console.error('saveInboundMessage error:', e.message));
 
-      // Auto-reply, and forwarding to a real monitored number, only on the
-      // API-only number. The coexistence number is actively used by a
-      // person in the WhatsApp Business app, so it's genuinely monitored —
-      // sending the "not monitored" bounce-back (or a forward notification)
-      // there would be pointless. Messages to the coexistence number are
-      // still saved above so they show up in the portal's Replies tab.
-      if (channel === 'api') {
-        const contactEntry = contacts.find(c => c.wa_id === from);
-        const waProfileName = contactEntry && contactEntry.profile && contactEntry.profile.name;
-        forwardInboundMessage(from, msg, waProfileName).catch(e => console.error('forwardInboundMessage error:', e.message));
-
-        handleLoyaltyWhatsappReply(from, msg)
-          .catch(e => {
-            console.error('Loyalty WhatsApp reply handling failed for', from, e.message);
-            return false;
-          })
-          .then(handled => {
-            if (handled) return null;
-            return withConnection(conn => getWhatsappAutoreplyText(conn))
-              .catch(e => { console.error('Failed to load autoreply text, using default:', e.message); return DEFAULT_WHATSAPP_AUTOREPLY_TEXT; })
-              .then(autoreplyText => whatsappApi('/messages', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  messaging_product: 'whatsapp',
-                  to: from,
-                  type: 'text',
-                  text: { body: autoreplyText }
-                })
-              }, channel));
-          })
-          .catch(e => console.error('Auto-reply send failed for', from, e.message));
+          // Accept / STOP must run even if Meta tagged the tap on the other
+          // configured number. Auto-reply and forwarding stay on the API number.
+          handleLoyaltyWhatsappReply(from, msg)
+            .catch(e => {
+              console.error('Loyalty WhatsApp reply handling failed for', from, e.message);
+              return false;
+            })
+            .then(handled => {
+              if (channel !== 'api') return null;
+              const contactEntry = contacts.find(c => String(c.wa_id || '').replace(/\D/g, '') === String(from).replace(/\D/g, ''));
+              const waProfileName = contactEntry && contactEntry.profile && contactEntry.profile.name;
+              forwardInboundMessage(from, msg, waProfileName).catch(e => console.error('forwardInboundMessage error:', e.message));
+              if (handled) return null;
+              return withConnection(conn => getWhatsappAutoreplyText(conn))
+                .catch(e => { console.error('Failed to load autoreply text, using default:', e.message); return DEFAULT_WHATSAPP_AUTOREPLY_TEXT; })
+                .then(autoreplyText => whatsappApi('/messages', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    messaging_product: 'whatsapp',
+                    to: from,
+                    type: 'text',
+                    text: { body: autoreplyText }
+                  })
+                }, channel));
+            })
+            .catch(e => console.error('Auto-reply send failed for', from, e.message));
+        }
       }
     }
   } catch (e) {
