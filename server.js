@@ -21130,6 +21130,93 @@ async function promotionsDashboardPayload() {
   };
 }
 
+async function magazinePhotoDataUrl(relPath) {
+  const rel = shPhotoRel(relPath);
+  if (!rel) return { url: '', pending: false };
+  try {
+    const local = await drivePhotos.download(rel);
+    if (!local || !local.buffer) {
+      await shQueuePhotoFetch(rel);
+      return { url: '', pending: true };
+    }
+    const jpeg = await shPortalJpeg(local.buffer);
+    const body = jpeg || local.buffer;
+    const mime = jpeg ? 'image/jpeg' : (local.mime || 'image/jpeg');
+    const url = 'data:' + mime + ';base64,' + Buffer.from(body).toString('base64');
+    await shReleaseShownCopy(rel);
+    return { url, pending: false };
+  } catch (e) {
+    console.error('[magazine] picture ' + rel + ':', e.message);
+    return { url: '', pending: true };
+  }
+}
+
+async function magazinePhotoRelForStock(id) {
+  const content = await withConnection(async conn => lower((await conn.execute(
+    `SELECT IMAGE_DRIVE_FILE_ID, EDITED_DRIVE_FILE_ID FROM SHOPIFY_CONTENT WHERE STOCKID = :id`,
+    { id }
+  )).rows)[0] || null);
+  if (content) {
+    const edited = shPhotoRel(content.edited_drive_file_id);
+    const original = shPhotoRel(content.image_drive_file_id);
+    if (edited) return edited;
+    if (original) return original;
+  }
+  const photo = await withConnection(async conn => lower((await conn.execute(
+    `SELECT DRIVE_FILE_ID, THUMB_DRIVE_FILE_ID FROM SHOPIFY_PHOTOS
+      WHERE STOCKID = :id
+      ORDER BY CASE ROLE WHEN 'front' THEN 0 WHEN 'back' THEN 1 WHEN 'nutrition' THEN 2 WHEN 'side' THEN 3 ELSE 4 END, ID
+      FETCH FIRST 1 ROW ONLY`,
+    { id }
+  )).rows)[0] || null);
+  if (photo) {
+    const full = shPhotoRel(photo.drive_file_id);
+    const thumb = shPhotoRel(photo.thumb_drive_file_id);
+    if (full) return full;
+    if (thumb) return thumb;
+  }
+  const till = 'till/' + id + '.jpg';
+  const tillFile = await drivePhotos.download(till);
+  if (tillFile && tillFile.buffer) return till;
+  return '';
+}
+
+app.get('/api/promotions/product-images', requirePortalAdmin, async (req, res) => {
+  const raw = String(req.query.ids || '').trim();
+  const ids = [...new Set(raw.split(/[,\s]+/).map(Number).filter(Number.isFinite))];
+  if (!ids.length) return res.status(400).json({ error: 'ids is required (comma-separated stock ids)' });
+  if (ids.length > 40) return res.status(400).json({ error: 'At most 40 ids per request' });
+  try {
+    const binds = {};
+    const inList = ids.map((id, i) => { binds['p' + i] = id; return ':p' + i; }).join(',');
+    const deptRows = await withConnection(async conn => lower((await conn.execute(
+      `SELECT s.STOCKID, d.NAME AS DEPARTMENT_NAME
+         FROM VESTOCK s
+         LEFT JOIN VEDEPTS d ON d.DEPTID = s.DEPTID
+        WHERE s.STOCKID IN (${inList})`,
+      binds
+    )).rows));
+    const departments = {};
+    deptRows.forEach(row => { departments[row.stockid] = row.department_name || ''; });
+    const images = {};
+    const pending = [];
+    for (const id of ids) {
+      const rel = await magazinePhotoRelForStock(id);
+      if (!rel) {
+        images[id] = '';
+        continue;
+      }
+      const got = await magazinePhotoDataUrl(rel);
+      images[id] = got.url || '';
+      if (got.pending) pending.push(id);
+    }
+    res.json({ images, departments, pending });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message || 'Could not load product pictures' });
+  }
+});
+
 app.get('/api/promotions/dashboard', requirePortalAdmin, async (req, res) => {
   try {
     let payload = await promotionsDashboardPayload();
