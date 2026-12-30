@@ -14423,27 +14423,32 @@ app.post('/api/retail/block-sets/:id/release', async (req, res) => {
       const current = await loadRetailBlockSet(conn, req.params.id);
       if (!current) return null;
       const releaseAll = !!(req.body && req.body.all);
-      const hasDepartment = !!(req.body && Object.prototype.hasOwnProperty.call(req.body, 'department'));
-      const department = hasDepartment ? retailBlockDepartmentKey(req.body.department) : '';
+      const hasDepartments = Array.isArray(req.body && req.body.departments);
+      const hasDepartment = !hasDepartments && !!(req.body && Object.prototype.hasOwnProperty.call(req.body, 'department'));
+      const departments = hasDepartments
+        ? [...new Set(req.body.departments.map(value => retailBlockDepartmentKey(value)))]
+        : (hasDepartment ? [retailBlockDepartmentKey(req.body.department)] : []);
       const ids = Array.isArray(req.body && req.body.item_ids) ? req.body.item_ids.map(Number).filter(n => Number.isInteger(n) && n > 0) : [];
-      if (!releaseAll && !hasDepartment && !ids.length) throw retailBlockHttpError('Choose items to release', 400);
+      if (!releaseAll && !departments.length && !ids.length) throw retailBlockHttpError('Choose items to release', 400);
       if (releaseAll) {
         await conn.execute(
           `UPDATE RETAIL_BLOCK_ITEMS SET BLOCKED = 'N' WHERE SET_ID = :id`,
           { id: req.params.id }
         );
-      } else if (hasDepartment) {
-        await conn.execute(
-          `UPDATE RETAIL_BLOCK_ITEMS
-              SET BLOCKED = 'N'
-            WHERE SET_ID = :id
-              AND BLOCKED = 'Y'
-              AND (
-                (:department IS NULL AND (DEPARTMENT IS NULL OR TRIM(DEPARTMENT) IS NULL))
-                OR TRIM(DEPARTMENT) = :department
-              )`,
-          { id: req.params.id, department: department || null }
-        );
+      } else if (departments.length) {
+        for (const department of departments) {
+          await conn.execute(
+            `UPDATE RETAIL_BLOCK_ITEMS
+                SET BLOCKED = 'N'
+              WHERE SET_ID = :id
+                AND BLOCKED = 'Y'
+                AND (
+                  (:department IS NULL AND (DEPARTMENT IS NULL OR TRIM(DEPARTMENT) IS NULL))
+                  OR TRIM(DEPARTMENT) = :department
+                )`,
+            { id: req.params.id, department: department || null }
+          );
+        }
       } else {
         for (const itemId of ids) {
           await conn.execute(
