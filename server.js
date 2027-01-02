@@ -12447,6 +12447,99 @@ app.post('/api/scan-portal/sessions', scanPortalAuth, async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
+app.get('/api/scan-portal/ready-orders', scanPortalAuth, async (req, res) => {
+  try {
+    const result = await withConnection(conn => conn.execute(
+      `SELECT ORDER_ID, SUPPLIER_NAME,
+              TO_CHAR(SCANNING_YES_AT, 'YYYY-MM-DD') AS SCANNING_YES_AT
+         FROM SUPPLIER_ORDERS_PLACED
+        WHERE TRIM(NVL(START_SCANNING, 'N')) = 'Y'
+          AND NVL(SCAN_CLOSED, 'N') <> 'Y'
+          AND NOT (
+            EXISTS (
+              SELECT 1 FROM GOODS_IN_SESSIONS s
+              WHERE s.STATUS = 'COMPLETED'
+                AND UPPER(TRIM(s.SUPPLIER_NAME)) = UPPER(TRIM(SUPPLIER_ORDERS_PLACED.SUPPLIER_NAME))
+                AND s.COMPLETED_AT >= NVL(SUPPLIER_ORDERS_PLACED.SCANNING_YES_AT, SUPPLIER_ORDERS_PLACED.ORDERED_AT)
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM GOODS_IN_SESSIONS o
+              WHERE o.STATUS = 'OPEN'
+                AND UPPER(TRIM(o.SUPPLIER_NAME)) = UPPER(TRIM(SUPPLIER_ORDERS_PLACED.SUPPLIER_NAME))
+                AND o.STARTED_AT >= NVL(SUPPLIER_ORDERS_PLACED.SCANNING_YES_AT, SUPPLIER_ORDERS_PLACED.ORDERED_AT)
+            )
+          )
+        ORDER BY NVL(SCANNING_YES_AT, ORDERED_AT) DESC, ORDER_ID DESC`
+    ));
+    res.json({ orders: lower(result.rows) });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/scan-portal/ready-orders/:id/open', scanPortalAuth, async (req, res) => {
+  const orderId = Number(req.params.id);
+  if (!Number.isInteger(orderId) || orderId < 1) return res.status(400).json({ error: 'Choose an order.' });
+  try {
+    const opened = await withConnection(async conn => {
+      const order = lower((await conn.execute(
+        `SELECT ORDER_ID, SUPPLIER_NAME, START_SCANNING, SCAN_CLOSED
+           FROM SUPPLIER_ORDERS_PLACED
+          WHERE ORDER_ID = :id`,
+        { id: orderId }
+      )).rows)[0];
+      if (!order) return { missing: true };
+      if (String(order.start_scanning || '').trim().toUpperCase() !== 'Y') return { notReady: true };
+      if (String(order.scan_closed || 'N').trim().toUpperCase() === 'Y') return { closed: true };
+      const supplierName = String(order.supplier_name || '').trim();
+      if (!supplierName) return { noSupplier: true };
+      const existing = lower((await conn.execute(
+        `SELECT SESSION_ID
+           FROM GOODS_IN_SESSIONS
+          WHERE NVL(SESSION_KIND, 'INVOICE') = 'INVOICE'
+            AND STATUS = 'OPEN'
+            AND UPPER(TRIM(SUPPLIER_NAME)) = UPPER(TRIM(:supplier))
+          ORDER BY STARTED_AT DESC
+          FETCH FIRST 1 ROW ONLY`,
+        { supplier: supplierName }
+      )).rows)[0];
+      if (existing) {
+        await conn.execute(
+          `UPDATE GOODS_IN_SESSIONS SET PLACED_ORDER_ID = :orderId WHERE SESSION_ID = :id`,
+          { orderId, id: existing.session_id },
+          { autoCommit: true }
+        );
+        return { sessionId: existing.session_id };
+      }
+      const supplier = lower((await conn.execute(
+        `SELECT SUPPID, NAME FROM SUPPLIERS
+          WHERE UPPER(TRIM(NAME)) = UPPER(TRIM(:name))
+          FETCH FIRST 1 ROW ONLY`,
+        { name: supplierName }
+      )).rows)[0];
+      const created = await conn.execute(
+        `INSERT INTO GOODS_IN_SESSIONS (SUPPID, SUPPLIER_NAME, SCANNED_BY, PLACED_ORDER_ID, SESSION_KIND, SCAN_USER_ID, SCAN_USERNAME)
+         VALUES (:suppid, :supplier_name, :scanned_by, :placed_order_id, 'INVOICE', :scan_user_id, :scan_username)
+         RETURNING SESSION_ID INTO :out_id`,
+        {
+          suppid: { val: supplier && supplier.suppid ? supplier.suppid : null, type: oracledb.NUMBER },
+          supplier_name: supplierName.slice(0, 200),
+          scanned_by: String(req.scanUser.name || '').slice(0, 200),
+          placed_order_id: orderId,
+          scan_user_id: req.scanUser.userId,
+          scan_username: String(req.scanUser.username || '').slice(0, 40),
+          out_id: { dir: oracledb.BIND_OUT, type: oracledb.NUMBER }
+        },
+        { autoCommit: true }
+      );
+      return { sessionId: created.outBinds.out_id[0] };
+    });
+    if (opened.missing) return res.status(404).json({ error: 'Order not found.' });
+    if (opened.notReady) return res.status(400).json({ error: 'This order is not ready to scan.' });
+    if (opened.closed) return res.status(400).json({ error: 'This order is already scanned.' });
+    if (opened.noSupplier) return res.status(400).json({ error: 'This order has no supplier name.' });
+    res.json({ session_id: opened.sessionId });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
 app.get('/api/scan-portal/sessions/:id', scanPortalAuth, async (req, res) => {
   try {
     const data = await withConnection(async conn => {
