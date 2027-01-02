@@ -10739,138 +10739,161 @@ app.get('/api/goodsin/finished-sessions', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
+async function goodsInResolveSessionSupplier(conn, session, id) {
+  let suppid = session.suppid;
+  if (!suppid && session.supplier_name) {
+    const supplierResult = await conn.execute(
+      `SELECT sup.SUPPID
+         FROM SUPPLIERS sup
+        WHERE UPPER(TRIM(sup.NAME)) = UPPER(TRIM(:name))
+           OR (
+                LENGTH(TRIM(sup.NAME)) >= 3
+                AND (
+                  UPPER(TRIM(sup.NAME)) LIKE UPPER(TRIM(:name)) || '%'
+                  OR UPPER(TRIM(:name)) LIKE UPPER(TRIM(sup.NAME)) || '%'
+                )
+              )
+        ORDER BY
+          CASE WHEN EXISTS (
+            SELECT 1 FROM SUPPLIER_STOCK ss
+              JOIN GOODS_IN_SCANNED_ITEMS i ON i.STOCKID = ss.STOCKID
+             WHERE i.SESSION_ID = :id AND ss.SUPPID = sup.SUPPID
+          ) THEN 0 ELSE 1 END,
+          CASE WHEN UPPER(TRIM(sup.NAME)) = UPPER(TRIM(:name)) THEN 0 ELSE 1 END,
+          LENGTH(sup.NAME) DESC
+        FETCH FIRST 1 ROW ONLY`,
+      { name: session.supplier_name, id }
+    );
+    const supplier = lower(supplierResult.rows)[0];
+    if (supplier) suppid = supplier.suppid;
+  }
+  return suppid || null;
+}
+
+async function goodsInLoadInvoice(conn, id) {
+  const sessionResult = await conn.execute(
+    `SELECT s.SESSION_ID, s.SUPPID, s.SUPPLIER_NAME, s.STATUS,
+            TO_CHAR(s.COMPLETED_AT, 'YYYY-MM-DD') AS COMPLETED_ON,
+            TRIM(NVL(st.INVOICING_DONE, 'N')) AS INVOICING_DONE,
+            TRIM(NVL(st.PRICE_DONE, 'N')) AS PRICE_DONE,
+            TRIM(NVL(st.QTY_DONE, 'N')) AS QTY_DONE,
+            TRIM(NVL(st.FRONT_DONE, 'N')) AS FRONT_DONE,
+            TRIM(NVL(st.DISCREPANCY_DONE, 'N')) AS DISCREPANCY_DONE,
+            st.FRONT_SHEET_ID,
+            st.INVOICE_TOTAL,
+            TRIM(NVL(st.NEW_ITEMS_DONE, 'N')) AS NEW_ITEMS_DONE
+       FROM GOODS_IN_SESSIONS s
+       LEFT JOIN GOODS_IN_INVOICE_STAGE st ON st.SESSION_ID = s.SESSION_ID
+      WHERE s.SESSION_ID = :id`,
+    { id }
+  );
+  const session = lower(sessionResult.rows)[0];
+  if (!session) return null;
+  const suppid = await goodsInResolveSessionSupplier(conn, session, id);
+  const itemsResult = await conn.execute(
+    `SELECT i.ITEM_ID, i.STOCKID, i.ITEM_NAME, i.BARCODE, i.PACK_SIZE, i.QUANTITY,
+            NVL(ss.COST_NET, (
+              SELECT MAX(CASE WHEN gr.QTY IS NULL OR gr.QTY = 0 THEN NULL ELSE gr.NET_VALUE / gr.QTY END)
+                     KEEP (DENSE_RANK FIRST ORDER BY gr.POSTDATE DESC, gr.RECNOTEID DESC)
+                FROM GOODS_RECEIVED_NOTES gr
+               WHERE gr.STOCKID = i.STOCKID AND gr.SUPPID = :suppid AND gr.POSTDATE IS NOT NULL
+            )) AS PREVIOUS_COST,
+            NVL(ss.PACKSIZE, (
+              SELECT MAX(gr.PACK_SIZE) KEEP (DENSE_RANK FIRST ORDER BY gr.POSTDATE DESC, gr.RECNOTEID DESC)
+                FROM GOODS_RECEIVED_NOTES gr
+               WHERE gr.STOCKID = i.STOCKID AND gr.SUPPID = :suppid AND gr.POSTDATE IS NOT NULL
+            )) AS PACK_SIZE_PREVIOUS,
+            sp.PRICE_NET AS STOCK_RETAIL,
+            s.VATID,
+            d.NAME AS DEPARTMENT_NAME, NVL(d.MIN_MARGIN_PCT, 38) AS MIN_MARGIN_PCT,
+            ln.QTY_BOX AS SAVED_QTY_BOX, ln.QTY_PER_BOX AS SAVED_QTY_PER_BOX,
+            ln.BOX_PRICE AS SAVED_BOX_PRICE, ln.RETAIL_PRICE AS SAVED_RETAIL,
+            TRIM(NVL(ln.COST_EDITED, 'N')) AS COST_EDITED,
+            TRIM(NVL(ln.RETAIL_EDITED, 'N')) AS RETAIL_EDITED
+       FROM GOODS_IN_SCANNED_ITEMS i
+       LEFT JOIN VESTOCK s ON s.STOCKID = i.STOCKID
+       LEFT JOIN VEDEPTS d ON d.DEPTID = s.DEPTID
+       LEFT JOIN SUPPLIER_STOCK ss ON ss.STOCKID = i.STOCKID AND ss.SUPPID = :suppid
+       LEFT JOIN STOCK_PRICES sp ON sp.STOCKID = i.STOCKID AND sp.PRICEID = 1
+       LEFT JOIN GOODS_IN_INVOICE_LINES ln ON ln.SESSION_ID = i.SESSION_ID AND ln.ITEM_ID = i.ITEM_ID
+      WHERE i.SESSION_ID = :id
+      ORDER BY i.ITEM_ID`,
+    { id, suppid: suppid || null }
+  );
+  const lines = lower(itemsResult.rows).map(row => {
+    const costEdited = row.cost_edited === 'Y';
+    const scannedPack = row.pack_size == null || row.pack_size === '' ? null : Number(row.pack_size);
+    const previousPack = row.pack_size_previous == null ? null : Number(row.pack_size_previous);
+    const packForQty = (Number.isFinite(scannedPack) && scannedPack > 0) ? scannedPack : previousPack;
+    const qtyPer = (costEdited && row.saved_qty_per_box != null)
+      ? Number(row.saved_qty_per_box)
+      : (packForQty || 1);
+    const qtyBox = (costEdited && row.saved_qty_box != null)
+      ? Number(row.saved_qty_box)
+      : goodsInInvoiceQtyBox(row.quantity, packForQty);
+    const previous = row.previous_cost == null ? null : Number(row.previous_cost);
+    const boxPrice = costEdited
+      ? (row.saved_box_price == null ? null : Number(row.saved_box_price))
+      : (previous == null ? null : Math.round(previous * qtyPer * 100) / 100);
+    const retail = row.saved_retail == null
+      ? (row.stock_retail == null ? null : Number(row.stock_retail))
+      : Number(row.saved_retail);
+    return {
+      item_id: row.item_id,
+      stockid: row.stockid,
+      item_name: row.item_name,
+      barcode: row.barcode,
+      qty_box: qtyBox,
+      qty_per_box: qtyPer,
+      box_price: boxPrice,
+      retail_price: retail,
+      previous_cost: previous,
+      pack_size_previous: row.pack_size_previous == null ? null : Number(row.pack_size_previous),
+      department_name: row.department_name || '',
+      min_margin_pct: row.min_margin_pct == null ? 38 : Number(row.min_margin_pct),
+      cost_edited: row.cost_edited === 'Y' ? 'Y' : 'N',
+      retail_edited: row.retail_edited === 'Y' ? 'Y' : 'N',
+      vat: row.vatid == null || row.vatid === '' ? '' : (Number(row.vatid) === 1 ? 'VAT' : 'Non-VAT')
+    };
+  });
+  return {
+    session: {
+      session_id: session.session_id,
+      supplier_name: session.supplier_name,
+      completed_on: session.completed_on || '',
+      invoicing_done: session.invoicing_done === 'Y' ? 'Y' : 'N',
+      price_done: session.price_done === 'Y' ? 'Y' : 'N',
+      qty_done: session.qty_done === 'Y' ? 'Y' : 'N',
+      front_done: session.front_done === 'Y' ? 'Y' : 'N',
+      discrepancy_done: session.discrepancy_done === 'Y' ? 'Y' : 'N',
+      invoice_total: session.invoice_total == null || session.invoice_total === '' ? null : Number(session.invoice_total),
+      new_items_done: session.new_items_done === 'Y' ? 'Y' : 'N',
+      suppid
+    },
+    lines
+  };
+}
+
+function goodsInInvoiceNowTotal(lines) {
+  let sum = 0;
+  let any = false;
+  (lines || []).forEach(line => {
+    if (line.box_price == null || line.qty_box == null) return;
+    any = true;
+    sum += Number(line.box_price) * Number(line.qty_box);
+  });
+  return any ? Math.round(sum * 100) / 100 : null;
+}
+
 app.get('/api/goodsin/sessions/:id/invoice', async (req, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id < 1) return res.status(400).json({ error: 'Scan not found.' });
   try {
-    const data = await withConnection(async conn => {
-      const sessionResult = await conn.execute(
-        `SELECT s.SESSION_ID, s.SUPPID, s.SUPPLIER_NAME, s.STATUS,
-                TO_CHAR(s.COMPLETED_AT, 'YYYY-MM-DD') AS COMPLETED_ON,
-                TRIM(NVL(st.INVOICING_DONE, 'N')) AS INVOICING_DONE,
-                TRIM(NVL(st.PRICE_DONE, 'N')) AS PRICE_DONE,
-                TRIM(NVL(st.QTY_DONE, 'N')) AS QTY_DONE,
-                TRIM(NVL(st.FRONT_DONE, 'N')) AS FRONT_DONE,
-                TRIM(NVL(st.DISCREPANCY_DONE, 'N')) AS DISCREPANCY_DONE,
-                st.FRONT_SHEET_ID,
-                st.INVOICE_TOTAL,
-                TRIM(NVL(st.NEW_ITEMS_DONE, 'N')) AS NEW_ITEMS_DONE
-           FROM GOODS_IN_SESSIONS s
-           LEFT JOIN GOODS_IN_INVOICE_STAGE st ON st.SESSION_ID = s.SESSION_ID
-          WHERE s.SESSION_ID = :id`,
-        { id }
-      );
-      const session = lower(sessionResult.rows)[0];
-      if (!session) return null;
-      let suppid = session.suppid;
-      if (!suppid && session.supplier_name) {
-        const supplierResult = await conn.execute(
-          `SELECT sup.SUPPID
-             FROM SUPPLIERS sup
-            WHERE UPPER(TRIM(sup.NAME)) = UPPER(TRIM(:name))
-               OR (
-                    LENGTH(TRIM(sup.NAME)) >= 3
-                    AND (
-                      UPPER(TRIM(sup.NAME)) LIKE UPPER(TRIM(:name)) || '%'
-                      OR UPPER(TRIM(:name)) LIKE UPPER(TRIM(sup.NAME)) || '%'
-                    )
-                  )
-            ORDER BY
-              CASE WHEN EXISTS (
-                SELECT 1 FROM SUPPLIER_STOCK ss
-                  JOIN GOODS_IN_SCANNED_ITEMS i ON i.STOCKID = ss.STOCKID
-                 WHERE i.SESSION_ID = :id AND ss.SUPPID = sup.SUPPID
-              ) THEN 0 ELSE 1 END,
-              CASE WHEN UPPER(TRIM(sup.NAME)) = UPPER(TRIM(:name)) THEN 0 ELSE 1 END,
-              LENGTH(sup.NAME) DESC
-            FETCH FIRST 1 ROW ONLY`,
-          { name: session.supplier_name, id }
-        );
-        const supplier = lower(supplierResult.rows)[0];
-        if (supplier) suppid = supplier.suppid;
-      }
-      const itemsResult = await conn.execute(
-        `SELECT i.ITEM_ID, i.STOCKID, i.ITEM_NAME, i.BARCODE, i.PACK_SIZE, i.QUANTITY,
-                NVL(ss.COST_NET, (
-                  SELECT MAX(CASE WHEN gr.QTY IS NULL OR gr.QTY = 0 THEN NULL ELSE gr.NET_VALUE / gr.QTY END)
-                         KEEP (DENSE_RANK FIRST ORDER BY gr.POSTDATE DESC, gr.RECNOTEID DESC)
-                    FROM GOODS_RECEIVED_NOTES gr
-                   WHERE gr.STOCKID = i.STOCKID AND gr.SUPPID = :suppid AND gr.POSTDATE IS NOT NULL
-                )) AS PREVIOUS_COST,
-                NVL(ss.PACKSIZE, (
-                  SELECT MAX(gr.PACK_SIZE) KEEP (DENSE_RANK FIRST ORDER BY gr.POSTDATE DESC, gr.RECNOTEID DESC)
-                    FROM GOODS_RECEIVED_NOTES gr
-                   WHERE gr.STOCKID = i.STOCKID AND gr.SUPPID = :suppid AND gr.POSTDATE IS NOT NULL
-                )) AS PACK_SIZE_PREVIOUS,
-                sp.PRICE_NET AS STOCK_RETAIL,
-                d.NAME AS DEPARTMENT_NAME, NVL(d.MIN_MARGIN_PCT, 38) AS MIN_MARGIN_PCT,
-                ln.QTY_BOX AS SAVED_QTY_BOX, ln.QTY_PER_BOX AS SAVED_QTY_PER_BOX,
-                ln.BOX_PRICE AS SAVED_BOX_PRICE, ln.RETAIL_PRICE AS SAVED_RETAIL,
-                TRIM(NVL(ln.COST_EDITED, 'N')) AS COST_EDITED,
-                TRIM(NVL(ln.RETAIL_EDITED, 'N')) AS RETAIL_EDITED
-           FROM GOODS_IN_SCANNED_ITEMS i
-           LEFT JOIN VESTOCK s ON s.STOCKID = i.STOCKID
-           LEFT JOIN VEDEPTS d ON d.DEPTID = s.DEPTID
-           LEFT JOIN SUPPLIER_STOCK ss ON ss.STOCKID = i.STOCKID AND ss.SUPPID = :suppid
-           LEFT JOIN STOCK_PRICES sp ON sp.STOCKID = i.STOCKID AND sp.PRICEID = 1
-           LEFT JOIN GOODS_IN_INVOICE_LINES ln ON ln.SESSION_ID = i.SESSION_ID AND ln.ITEM_ID = i.ITEM_ID
-          WHERE i.SESSION_ID = :id
-          ORDER BY i.ITEM_ID`,
-        { id, suppid: suppid || null }
-      );
-      const lines = lower(itemsResult.rows).map(row => {
-        const costEdited = row.cost_edited === 'Y';
-        const scannedPack = row.pack_size == null || row.pack_size === '' ? null : Number(row.pack_size);
-        const previousPack = row.pack_size_previous == null ? null : Number(row.pack_size_previous);
-        const packForQty = (Number.isFinite(scannedPack) && scannedPack > 0) ? scannedPack : previousPack;
-        const qtyPer = (costEdited && row.saved_qty_per_box != null)
-          ? Number(row.saved_qty_per_box)
-          : (packForQty || 1);
-        const qtyBox = (costEdited && row.saved_qty_box != null)
-          ? Number(row.saved_qty_box)
-          : goodsInInvoiceQtyBox(row.quantity, packForQty);
-        const previous = row.previous_cost == null ? null : Number(row.previous_cost);
-        const boxPrice = costEdited
-          ? (row.saved_box_price == null ? null : Number(row.saved_box_price))
-          : (previous == null ? null : Math.round(previous * qtyPer * 100) / 100);
-        const retail = row.saved_retail == null
-          ? (row.stock_retail == null ? null : Number(row.stock_retail))
-          : Number(row.saved_retail);
-        return {
-          item_id: row.item_id,
-          stockid: row.stockid,
-          item_name: row.item_name,
-          barcode: row.barcode,
-          qty_box: qtyBox,
-          qty_per_box: qtyPer,
-          box_price: boxPrice,
-          retail_price: retail,
-          previous_cost: previous,
-          pack_size_previous: row.pack_size_previous == null ? null : Number(row.pack_size_previous),
-          department_name: row.department_name || '',
-          min_margin_pct: row.min_margin_pct == null ? 38 : Number(row.min_margin_pct),
-          cost_edited: row.cost_edited === 'Y' ? 'Y' : 'N',
-          retail_edited: row.retail_edited === 'Y' ? 'Y' : 'N'
-        };
-      });
-      return {
-        session: {
-          session_id: session.session_id,
-          supplier_name: session.supplier_name,
-          completed_on: session.completed_on || '',
-          invoicing_done: session.invoicing_done === 'Y' ? 'Y' : 'N',
-          price_done: session.price_done === 'Y' ? 'Y' : 'N',
-          qty_done: session.qty_done === 'Y' ? 'Y' : 'N',
-          front_done: session.front_done === 'Y' ? 'Y' : 'N',
-          discrepancy_done: session.discrepancy_done === 'Y' ? 'Y' : 'N',
-          invoice_total: session.invoice_total == null || session.invoice_total === '' ? null : Number(session.invoice_total),
-          new_items_done: session.new_items_done === 'Y' ? 'Y' : 'N'
-        },
-        lines
-      };
-    });
+    const data = await withConnection(conn => goodsInLoadInvoice(conn, id));
     if (!data) return res.status(404).json({ error: 'Scan not found.' });
-    res.json(data);
+    const session = { ...data.session };
+    delete session.suppid;
+    res.json({ session, lines: data.lines });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
@@ -10920,6 +10943,60 @@ app.put('/api/goodsin/sessions/:id/invoice-lines/:itemId', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
+app.get('/api/goodsin/sessions/:id/invoice-lines/:itemId/other-suppliers', async (req, res) => {
+  const id = Number(req.params.id);
+  const itemId = Number(req.params.itemId);
+  if (!Number.isInteger(id) || id < 1 || !Number.isInteger(itemId) || itemId < 1) {
+    return res.status(400).json({ error: 'Line not found.' });
+  }
+  try {
+    const data = await withConnection(async conn => {
+      const invoice = await goodsInLoadInvoice(conn, id);
+      if (!invoice) return null;
+      const line = invoice.lines.find(row => Number(row.item_id) === itemId);
+      if (!line) return { missing: true };
+      const selling = line.retail_price == null ? null : Number(line.retail_price);
+      if (!line.stockid) {
+        return {
+          item_name: line.item_name || '',
+          selling_price: selling,
+          suppliers: []
+        };
+      }
+      const currentSuppid = invoice.session.suppid;
+      const result = await conn.execute(
+        `SELECT ss.SUPPID, sup.NAME AS SUPPLIER_NAME,
+                NVL(ss.COST_NET, (
+                  SELECT MAX(CASE WHEN gr.QTY IS NULL OR gr.QTY = 0 THEN NULL ELSE gr.NET_VALUE / gr.QTY END)
+                         KEEP (DENSE_RANK FIRST ORDER BY gr.POSTDATE DESC, gr.RECNOTEID DESC)
+                    FROM GOODS_RECEIVED_NOTES gr
+                   WHERE gr.STOCKID = ss.STOCKID AND gr.SUPPID = ss.SUPPID AND gr.POSTDATE IS NOT NULL
+                )) AS COST_NET,
+                sp.PRICE_NET AS SELLING_PRICE
+           FROM SUPPLIER_STOCK ss
+           JOIN SUPPLIERS sup ON sup.SUPPID = ss.SUPPID
+           LEFT JOIN STOCK_PRICES sp ON sp.STOCKID = ss.STOCKID AND sp.PRICEID = 1
+          WHERE ss.STOCKID = :stockid
+            AND (:suppid IS NULL OR ss.SUPPID <> :suppid)
+          ORDER BY UPPER(sup.NAME), ss.SUPPID`,
+        { stockid: line.stockid, suppid: currentSuppid }
+      );
+      return {
+        item_name: line.item_name || '',
+        selling_price: selling,
+        suppliers: lower(result.rows).map(row => ({
+          supplier_name: row.supplier_name || '',
+          cost_price: row.cost_net == null ? null : Number(row.cost_net),
+          selling_price: row.selling_price == null ? selling : Number(row.selling_price)
+        }))
+      };
+    });
+    if (!data) return res.status(404).json({ error: 'Scan not found.' });
+    if (data.missing) return res.status(404).json({ error: 'Line not found.' });
+    res.json(data);
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
 app.put('/api/goodsin/sessions/:id/invoice-stage', async (req, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id < 1) return res.status(400).json({ error: 'Scan not found.' });
@@ -10948,6 +11025,17 @@ app.put('/api/goodsin/sessions/:id/invoice-stage', async (req, res) => {
         }
       }
       if (stage === 'invoicing') {
+        const invoice = await goodsInLoadInvoice(conn, id);
+        const actual = invoice && invoice.session ? invoice.session.invoice_total : null;
+        const now = invoice ? goodsInInvoiceNowTotal(invoice.lines) : null;
+        if (actual != null && now != null) {
+          const diff = Math.round((Number(actual) - Number(now)) * 100) / 100;
+          if (Math.abs(diff) > 2) {
+            const err = new Error('This invoice cannot be finished because the difference is too big.');
+            err.status = 400;
+            throw err;
+          }
+        }
         await conn.execute(
           `MERGE INTO GOODS_IN_INVOICE_STAGE t
            USING (SELECT :id AS SESSION_ID FROM DUAL) s
