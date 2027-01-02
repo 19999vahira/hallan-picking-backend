@@ -10412,7 +10412,9 @@ async function ensureSupplierOrdersPlacedTable() {
     `CREATE INDEX SUPPLIER_ORDERS_PLACED_AT_IX ON SUPPLIER_ORDERS_PLACED (ORDERED_AT)`,
     `ALTER TABLE SUPPLIER_ORDERS_PLACED ADD (START_SCANNING CHAR(1) DEFAULT 'N' NOT NULL)`,
     `ALTER TABLE SUPPLIER_ORDERS_PLACED ADD (SCANNING_YES_AT TIMESTAMP)`,
-    `ALTER TABLE SUPPLIER_ORDERS_PLACED ADD (SCAN_CLOSED CHAR(1) DEFAULT 'N')`
+    `ALTER TABLE SUPPLIER_ORDERS_PLACED ADD (SCAN_CLOSED CHAR(1) DEFAULT 'N')`,
+    `ALTER TABLE SUPPLIER_ORDERS_PLACED ADD (RECEIVED_BY VARCHAR2(200))`,
+    `ALTER TABLE SUPPLIER_ORDERS_PLACED ADD (PALLET_COUNT NUMBER)`
   ];
   await withConnection(async conn => {
     for (const sql of statements) {
@@ -10476,6 +10478,8 @@ app.get('/api/goodsin/placed-orders', async (req, res) => {
       `SELECT ORDER_ID, SUPPLIER_NAME, ORDERED_BY,
               TO_CHAR(ORDERED_AT, 'YYYY-MM-DD HH24:MI') AS ORDERED_AT,
               TO_CHAR(EXPECTED_ON, 'YYYY-MM-DD') AS EXPECTED_ON,
+              RECEIVED_BY,
+              PALLET_COUNT,
               NVL(START_SCANNING, 'N') AS START_SCANNING,
               TO_CHAR(SCANNING_YES_AT, 'YYYY-MM-DD') AS SCANNING_YES_AT
          FROM SUPPLIER_ORDERS_PLACED
@@ -10527,6 +10531,56 @@ app.put('/api/goodsin/placed-orders/:id/scanning', async (req, res) => {
     ));
     if (!result.rowsAffected) return res.status(404).json({ error: 'Order not found.' });
     res.json({ ok: true, order_id: id, start_scanning: on ? 'Y' : 'N' });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+function placedOrderPalletCount(value) {
+  if (value == null || value === '') return { count: null };
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < 0 || n > 9999) return { error: 'Enter a whole number of pallets.' };
+  return { count: n };
+}
+
+app.put('/api/goodsin/placed-orders/:id/received', async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id < 1) return res.status(400).json({ error: 'Order not found.' });
+  const received = String((req.body && req.body.received_by) || '').trim().slice(0, 200);
+  try {
+    const result = await withConnection(conn => conn.execute(
+      received
+        ? `UPDATE SUPPLIER_ORDERS_PLACED
+              SET RECEIVED_BY = :received
+            WHERE ORDER_ID = :id`
+        : `UPDATE SUPPLIER_ORDERS_PLACED
+              SET RECEIVED_BY = NULL
+            WHERE ORDER_ID = :id`,
+      received ? { id, received } : { id },
+      { autoCommit: true }
+    ));
+    if (!result.rowsAffected) return res.status(404).json({ error: 'Order not found.' });
+    res.json({ ok: true, order_id: id, received_by: received || null });
+  } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
+});
+
+app.put('/api/goodsin/placed-orders/:id/pallets', async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id < 1) return res.status(400).json({ error: 'Order not found.' });
+  const parsed = placedOrderPalletCount(req.body && req.body.pallet_count);
+  if (parsed.error) return res.status(400).json({ error: parsed.error });
+  try {
+    const result = await withConnection(conn => conn.execute(
+      parsed.count == null
+        ? `UPDATE SUPPLIER_ORDERS_PLACED
+              SET PALLET_COUNT = NULL
+            WHERE ORDER_ID = :id`
+        : `UPDATE SUPPLIER_ORDERS_PLACED
+              SET PALLET_COUNT = :pallets
+            WHERE ORDER_ID = :id`,
+      parsed.count == null ? { id } : { id, pallets: parsed.count },
+      { autoCommit: true }
+    ));
+    if (!result.rowsAffected) return res.status(404).json({ error: 'Order not found.' });
+    res.json({ ok: true, order_id: id, pallet_count: parsed.count });
   } catch (e) { console.error(e); res.status(500).json({ error: e.message }); }
 });
 
